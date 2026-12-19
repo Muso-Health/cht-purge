@@ -24,6 +24,14 @@ make pg-down
 Any other server works: point `CHT_PURGE_TEST_DATABASE_URL` at a database the
 tests may create and drop schemas in. CI always runs them.
 
+The Cloud Storage adapter tests need an emulator and are skipped without one:
+
+```sh
+make gcs-up       # fake-gcs-server on 127.0.0.1:54443
+make test-all     # every test, none skipped (with pg-up as well)
+make gcs-down
+```
+
 `release.sh` is linted with `shellcheck` and tested in `tests/deploy` against a
 fake `gcloud`; no test reaches Google Cloud. After changing runtime
 dependencies, run `make lock` to regenerate the hash-locked
@@ -69,12 +77,15 @@ dependencies, run `make lock` to regenerate the hash-locked
   `adapters/postgresql/migrations`. Never edit an applied migration.
 - *A reporting view or dashboard panel:* reporting views are a public contract:
   add views or columns, never rename or remove them, and add the new view to the
-  scale test in `tests/adapters/postgresql/test_reporting_views.py`. Change the
-  dashboard in `make grafana-preview`, export it as JSON (without the `id`
-  field), replace `deploy/grafana/dashboards/cht-purge.json` and keep every data
-  source reference as `${datasource}`. `tests/deploy/test_grafana.py` runs every
-  panel and alert query against PostgreSQL and refuses any query outside the
+  scale test in `tests/adapters/postgresql/test_reporting_views.py`. The
+  dashboard is generated: change `tools/grafana_dashboard.py`, run
+  `make grafana-dashboard`, and look at it in `make grafana-preview`. Keep every
+  data source reference as `${datasource}`. `tests/deploy/test_grafana.py`
+  fails when the committed JSON differs from the generator's, runs every panel
+  and alert query against PostgreSQL and refuses any query outside the
   reporting views.
+- *A source of candidate files:* a new `CandidateFiles` adapter (for example
+  another object store), chosen by location in `cli/composition.py`.
 
 ## Changes
 

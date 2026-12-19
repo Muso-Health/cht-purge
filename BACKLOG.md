@@ -4,14 +4,28 @@ Deliberately left out, or unresolved.
 
 ## Candidate sources
 
-- **BigQuery candidate source.** Either a `CandidateSource` over a stable
-  snapshot (a table, or an export) that also keeps outcomes, or, simpler, an
-  import path from a BigQuery export into the PostgreSQL candidate list.
+- **BigQuery candidate source.** A BigQuery export to Cloud Storage (JSON Lines
+  or CSV) imports directly. Reading a table without an export would be a new
+  `CandidateFiles` or `CandidateSource` adapter.
 - Other sources as needed. Each one is a new adapter, selected by
   `candidates.type`.
 - **Explicit partition order.** Partitions are processed in ascending text
   order in PostgreSQL. An explicit order column would allow any naming.
-- **Import formats.** `import-candidates` reads CSV only.
+- **Import formats.** `import-candidates` reads CSV and JSON Lines, optionally
+  gzip-compressed. Parquet and Avro would be new readers in the domain's
+  candidate file parsing (with a dependency each).
+- **Other object stores.** Only local files and Cloud Storage; S3 or Azure Blob
+  Storage would be new `CandidateFiles` adapters chosen by location.
+  Requester-pays buckets are not supported.
+- **Import throughput.** About 14,000 rows per second measured on a laptop
+  container; the time goes to inserting into the candidate table, its indexes
+  and its foreign key checks. A first load of a very large list could load
+  without them and build them afterwards.
+- **Moved exports are loaded again.** Files are recognised by location, size
+  and checksum; the same export copied to another prefix is read again (its
+  candidates count as already known, nothing changes).
+- **Import runs on the dashboard.** Import runs are kept in
+  `candidate_import_run` but have no reporting view or panel.
 - **Removing candidates from a list.** Not offered; a list only grows.
 
 ## PostgreSQL

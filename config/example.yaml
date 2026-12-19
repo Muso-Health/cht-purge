@@ -85,6 +85,16 @@ candidates:
   # Name of the list. Several targets (for example documents, then related
   # documents) share one list.
   list: old-reports
+  # Optional. How import-candidates reads candidate files (CSV or JSON Lines,
+  # optionally .gz): the format, auto meaning from each file name, and which
+  # field or column holds the id, the form and the partition. Extra fields are
+  # ignored. The defaults read a CSV header id,form,partition.
+  import:
+    format: auto
+    fields:
+      id: id
+      form: form
+      partition: partition
   #
   # Alternative without a database, for development or small lists:
   #   type: csv

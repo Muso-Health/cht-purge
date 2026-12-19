@@ -82,10 +82,12 @@ Requires Python 3.12 and a CouchDB admin account on the instance.
 
 ```sh
 python3.12 -m venv .venv
-.venv/bin/pip install -e '.[postgresql]'
+.venv/bin/pip install -e '.[postgresql]'     # add ,gcs to read candidate files from Cloud Storage
 ```
 
-1. Export the candidates to a CSV file with the header `id,form,partition`.
+1. Export the candidates as CSV or JSON Lines files: one file, a folder of
+   files or a Cloud Storage prefix, with an id, an optional form and a
+   partition (for example the year) per candidate.
 2. Copy `config/example.yaml`, then set the instance, database, candidate list,
    eligibility rules, watched indexes and operating windows. Every key is
    documented in the example; `config/example-related.yaml` shows a second
@@ -96,7 +98,7 @@ python3.12 -m venv .venv
 
 ```sh
 cht-purge migrate  --config my-target.yaml    # create or upgrade the PostgreSQL schema
-cht-purge import-candidates --config my-target.yaml --file candidates.csv
+cht-purge import-candidates --config my-target.yaml --source export/   # or gs://bucket/export/
 cht-purge validate --config my-target.yaml    # configuration, credentials, candidates
 cht-purge plan     --config my-target.yaml    # progress and the next batch (no CHT access)
 cht-purge health   --config my-target.yaml    # read-only health snapshot
@@ -151,7 +153,7 @@ Read [docs/operations.md](docs/operations.md) before the first real purge.
 
 - [docs/architecture.md](docs/architecture.md): layers, ports, invariants.
 - [docs/operations.md](docs/operations.md): setting up PostgreSQL, importing
-  candidates, running a pilot, operating windows and scheduling, deploying on
+  candidate files (local or Cloud Storage, CSV or JSON Lines), running a pilot, operating windows and scheduling, deploying on
   Google Cloud, reading progress with SQL, the Grafana dashboard, reacting to
   each stop reason, verifying purged documents and repairing them, known limits.
 - [docs/reporting.md](docs/reporting.md): the reporting views, the public

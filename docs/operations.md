@@ -39,21 +39,11 @@ development, small lists, and users without a database.
 3. `cht-purge migrate --config document.yaml` applies the schema migrations.
    Run it again after each upgrade of the tool; every other command refuses a
    schema that is not up to date.
-4. `cht-purge import-candidates --config document.yaml --file candidates.csv`
-   loads the list named by `candidates.list`. The file is UTF-8 CSV with a
-   header naming `id`, `partition` and optionally `form`, in any order:
-
-   ```csv
-   id,form,partition
-   0a1b...,example_form_a,2019
-   ```
-
-   Importing the same file again changes nothing. A file that would change the
-   form or partition of a known candidate, or that lists an id twice with
-   different values, is refused as a whole. Every import is recorded in
-   `candidate_import` with the file hash and counts. Tens of millions of rows
-   load in one pass (`COPY`); registering a target afterwards costs nothing,
-   since every candidate without an outcome is pending.
+4. `cht-purge import-candidates --config document.yaml --source <file, folder or gs:// prefix>`
+   loads the list named by `candidates.list`: see
+   [Importing candidates](#importing-candidates). Registering a target
+   afterwards costs nothing, since every candidate without an outcome is
+   pending.
 
 If the connection to PostgreSQL drops during a run, the tool reconnects up to
 `postgresql.reconnect_attempts` times, waiting `reconnect_delay_seconds`, then
@@ -64,6 +54,143 @@ recorded as absent). If every attempt fails, the run stops with
 
 Partitions are processed in ascending text order (years, `2019-01` style
 months and zero-padded numbers sort as expected).
+
+## Importing candidates
+
+`import-candidates` adds candidates to the list named by `candidates.list`. It
+reads the files as a data warehouse exports them and is meant to be run again
+until it reports everything loaded.
+
+### Sources and formats
+
+| `--source` | Reads |
+|---|---|
+| `candidates.csv`, `part-0.json` | That local file. |
+| `export/` | Every file under that local folder, recursively, in name order; hidden files left out. |
+| `gs://bucket/export/2018/part-0.json` | That Cloud Storage object. |
+| `gs://bucket/export/` (or `gs://bucket/export`) | Every object under that prefix, recursively, in name order. A location naming an existing object reads that object only. |
+
+A file is CSV (`.csv`) or JSON Lines (`.jsonl`, `.ndjson`, `.json`: one JSON
+object per line), UTF-8, optionally gzip-compressed (`.gz` added to the name).
+Files whose names say no format, such as `000000000000`, need the format in
+the configuration. Empty files (0 bytes) are normal in warehouse exports:
+they are skipped and counted. Blank lines are skipped.
+
+Which field holds each part of a candidate is configuration; extra fields and
+columns are ignored. For an export with lines such as
+`{"uuid":"746f...","form":"home_visit","reported":"2018-01-01 02:57:37.52 UTC","reported_year":"2018"}`:
+
+```yaml
+candidates:
+  type: postgresql
+  list: old-reports
+  import:
+    format: auto              # auto (from each file name), csv or jsonl
+    fields:
+      id: uuid                # default id
+      form: form              # default form; optional in the files
+      partition: reported_year  # default partition; a string or an integer
+```
+
+Without an `import` section, a CSV header names `id`, `partition` and
+optionally `form`, in any order.
+
+### Loading rules
+
+- **One file, one transaction.** A file is loaded whole or not at all.
+- **A malformed line fails its file**, with the file name and line number
+  (`gs://bucket/export/2019/part-3.json line 1204: not valid JSON`), and ends
+  the import there. Files loaded before it stay loaded.
+- **Known candidates are never changed.** A candidate already in the list
+  with the same form and partition is counted as already known; a file that
+  would change the form or partition of a known candidate, or that lists an id
+  twice with different values, is refused as a whole.
+- **Resumable.** A file already loaded, at the same location with the same
+  size and checksum, is recognised and skipped. After a failure or an
+  interruption, run the same command again: it resumes after the last loaded
+  file. A file that changed at the same location is loaded again; its
+  candidates already known are counted as such.
+- **One import at a time per list.** A second import of the same list is
+  refused while one runs.
+- **Expected total.** `--expected-total ROWS` compares ROWS with the rows of
+  every non-empty file of the source, those loaded by earlier imports
+  included: for example the `COUNT(*)` of the query that produced the export.
+  A mismatch is reported as an error and the command exits `1`; what was
+  loaded stays loaded. Rerun with the corrected export or total.
+
+The summary at the end gives the files listed, loaded now, already loaded and
+empty, then rows, new and already known candidates per partition and in total
+over every file of the source:
+
+```
+source gs://bucket/export/ into list old-reports: 61 file(s), 52 loaded now, 3 already loaded, 6 empty skipped
+loaded now: rows 21843112, new candidates 21843112, already known 0
+every file of the source, per partition:
+  2018: rows 4120387, new 4120387, already known 0
+  ...
+  total: rows 25512334, new 25512334, already known 0
+expected total 25512334: matches
+```
+
+With `--log-format json`, each file is a `candidate_file` event and the end an
+`import_finished` event with the result (`loaded`, `matched`, `mismatch`), the
+counts per partition and the exit code.
+
+Every import run is recorded, with what it read and how it ended:
+
+```sql
+SET search_path TO cht_purge;
+SELECT id, source, started_at, finished_at, files_listed, files_empty, files_earlier,
+       files_loaded, source_rows, expected_rows, result, failure
+FROM candidate_import_run WHERE list = 'old-reports' ORDER BY id DESC;
+SELECT i.source, p.partition, p.rows_read, p.rows_inserted, p.rows_unchanged
+FROM candidate_import i JOIN candidate_import_partition p ON p.import_id = i.id
+WHERE i.run_id = 12 ORDER BY i.source, p.partition;
+```
+
+Memory use does not depend on the size of the files. Measured on a laptop with
+PostgreSQL 16 in a container, 2 million JSON Lines rows in 4 files loaded in
+about 2.5 minutes, with 50 MB of memory; most of the time goes to inserting
+into the candidate table and checking its foreign keys. About 25 million rows
+take some 30 minutes at that pace, usually less on a database server.
+
+### From a workstation
+
+```sh
+pip install -e '.[postgresql,gcs]'
+gcloud auth application-default login      # Cloud Storage reads use these credentials
+# reach the database, for Cloud SQL through the Auth Proxy (see "Deploying on Google Cloud")
+cht-purge migrate --config target.yaml
+cht-purge import-candidates --config target.yaml \
+  --source gs://my-bucket/export/ --expected-total 25512334
+```
+
+Your Google account needs read access to the bucket (`roles/storage.objectViewer`).
+
+### As a Cloud Run Job execution
+
+The image includes the Cloud Storage client. Give the job's service account
+read access to the bucket, once (the bucket may belong to another project):
+
+```sh
+gcloud storage buckets add-iam-policy-binding gs://my-bucket \
+  --member serviceAccount:cht-purge-job@$P.iam.gserviceaccount.com \
+  --role roles/storage.objectViewer
+```
+
+Then run the job once with other arguments:
+
+```sh
+gcloud run jobs execute cht-purge-example --region $R --project $P --wait \
+  --args=import-candidates,--config,/config/target.yaml,--log-format,json,--source,gs://my-bucket/export/,--expected-total,25512334
+```
+
+The field names come from the target configuration the job mounts: publish
+an `import` section with `release.sh <env> --config-only` before. The
+execution must fit in the job's task timeout (`TASK_TIMEOUT`); if it does not,
+run it again: it resumes after the last loaded file. A failed execution
+(malformed line, refused file, mismatch) shows as failed on the platform; the
+`error` and `import_finished` events in the logs say why.
 
 ## Related documents
 
@@ -350,14 +477,16 @@ one real batch by hand, and only then set `SCHEDULER_STATE=enabled`.
 
 ### Importing candidates into Cloud SQL
 
-Import from your machine through the Cloud SQL Auth Proxy:
+Import as an execution of the job, reading the bucket directly
+([As a Cloud Run Job execution](#as-a-cloud-run-job-execution)), or from your
+machine through the Cloud SQL Auth Proxy:
 
 ```sh
 cloud-sql-proxy my-project:europe-west1:cht-purge --port 5433 &
 export CHT_PURGE_DATABASE_URL='host=127.0.0.1 port=5433 dbname=cht_purge user=cht_purge'
 read -rsp 'Database password: ' CHT_PURGE_DATABASE_PASSWORD && export CHT_PURGE_DATABASE_PASSWORD
 cht-purge migrate --config target.yaml
-cht-purge import-candidates --config target.yaml --file candidates.csv
+cht-purge import-candidates --config target.yaml --source gs://my-bucket/export/ --expected-total 25512334
 ```
 
 ### Running the job by hand
@@ -476,6 +605,9 @@ again nor left alone; it clears after a repair.
   `make grafana-preview-down` discards it. It needs Docker and `make install`, and is never for
   production: throwaway passwords, anonymous admin access. `PREVIEW_GRAFANA_PORT`,
   `PREVIEW_POSTGRES_PORT` and `PREVIEW_GRAFANA_IMAGE` change ports and Grafana version.
+- **Changing the dashboard.** The JSON is generated by `tools/grafana_dashboard.py`; edit that
+  file and run `make grafana-dashboard`. A test fails if the committed JSON differs from what the
+  generator produces.
 - **Alert thresholds** (60 minutes without progress, 300 s index catch-up) are at the top of
   `deploy/grafana/provisioning/alerting/cht-purge.yaml`. Keep the stall threshold above the
   pause between batches plus the index timeout, or a slow but healthy batch looks stalled.
@@ -744,6 +876,12 @@ or `bulk` to make a refusal stop the run instead.
   CHT purge configuration (client-side purging) for data on devices.
 
 ## Known limits
+
+- **Candidate files are CSV or JSON Lines.** Parquet and Avro exports are not
+  read; export as JSON (newline-delimited) or CSV, compressed or not.
+- **One transaction per file.** A file of tens of millions of rows is one long
+  transaction; prefer exports split into many files, as warehouses write them.
+- **Cloud Storage only among object stores**, and not requester-pays buckets.
 
 - **Devices may send purged documents back.** A device that still holds a
   purged document can upload it again if the document changes on the device or

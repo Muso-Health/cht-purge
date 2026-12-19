@@ -49,6 +49,8 @@ PostgreSQL driver inside its adapter package.
 | Verification pass | `verification` | The aggregate of one pass over a scope, possibly spread over several runs: cursor, counts checked and reappeared, repaired and left alone, completion. |
 | Repair | `verification` | What a repair batch did to a reappeared candidate: purged again, or left alone with the reason the batch discarded it. |
 | Verification batch, verification run | `verification` | The record of one check, and of one run of the verify command with its stop. |
+| Candidate file, file format, candidate fields | `candidate_files` | A file of candidates as an export writes it: its location, size and a checksum of its content; CSV or JSON Lines, compressed or not; which field holds the id, the form and the partition. Reading a file yields its candidates in file order and fails a malformed line with the file and line number. |
+| File import, partition count, import summary | `candidate_files` | What one file brought to each partition (rows, new and already known candidates), loaded now or recognised as loaded earlier; the summary of an import over every file of a source, with its result: loaded, matched or mismatched against an expected total, or failed. |
 
 ### Invariants
 
@@ -95,6 +97,11 @@ PostgreSQL driver inside its adapter package.
     6 and 12 hold for it; a reappeared document that no longer meets the rules
     is left alone. Findings are recorded before any repair, and a finding is
     closed at most once.
+18. A candidate file is loaded whole or not at all. A file already loaded, at
+    the same location with the same size and checksum, is never loaded again,
+    so an import resumes after its last loaded file; a load repeated after a
+    lost connection is recorded once. A file that would change the form or
+    partition of a known candidate is refused.
 
 ## Application
 
@@ -111,6 +118,8 @@ PostgreSQL driver inside its adapter package.
 | `DocumentPresence` | Whether documents exist, with their current revision, many per request where the database allows it, and how they were checked. | `CouchDB3DocumentStore`, `InMemoryDocumentStore` |
 | `VerificationLog` | Verification passes, runs, checks and findings of one target; the open findings of a pass; closing findings with their repair. | `PostgresVerificationLog`, `InMemoryVerificationLog` |
 | `AuditLog` | Runs and batches of one target, the queries `status` needs, an exclusive hold for one run, and the closing of runs left unfinished. Raises `AuditLogUnavailableError` when records cannot be kept. | `PostgresAuditLog`, `JsonlAuditLog`, `InMemoryAuditLog` |
+| `CandidateFiles` | Lists the file at a location, or every file under a folder or prefix in name order, with size and checksum; reads a file's lines as they are consumed, decompressed. | `LocalCandidateFiles`, `CloudStorageCandidateFiles`, `InMemoryCandidateFiles` |
+| `CandidateLoader` | Records an import run and holds the list for it; recognises files already loaded; loads one file per transaction, reading it again from its start if the load is repeated; records the run's end and result. | `PostgresCandidateLoader`, `InMemoryCandidateLoader` |
 | `Clock` | Current time, monotonic time, sleeping. | `SystemClock`, `FakeClock` |
 
 Together, the two health probes cover system health: one for the database
@@ -128,6 +137,7 @@ An adapter reports any response outside its contract by raising
 | `RunUntilStopped` | Holds the target, closes runs left unfinished as abandoned, records the run, asks the schedule gate before each batch, checks health before the first batch and after every wait, runs batches with a pause between them until a stop, and records the stop. Unavailable records stop the run with `records_unavailable`. |
 | `CheckHealth` | Read-only snapshot of cluster, application and index state against the thresholds. |
 | `ReportStatus` | Progress per partition, rate, estimated completion, current window, last alerts, last stop and, where verification records are kept, the last verification pass. |
+| `ImportCandidates` | Lists the files of a source, settles each file's format before loading anything, records an import run, skips empty files and files already loaded, loads the others in name order, and ends the run with its summary, or with the failure that stopped it. |
 | `VerifyPurged` | Holds the target, closes verification runs left unfinished, resumes the open pass of the same scope (a complete one only for repair, or a new pass on request), and checks slices of purged candidates under the same gate, health checks and stop conditions as a purge run, pausing at the verification pace. With a repair mode it first sends the findings earlier runs left open, then those of each new check, through `ExecuteNextBatch` under a purge run with the verification run's id. |
 
 ### One verification check
@@ -209,7 +219,8 @@ that the schema is at the version the tool expects.
 
 | Table or view | Holds |
 |---|---|
-| `candidate_list`, `candidate`, `candidate_import` | Lists of candidates (id, form, partition) and every import, with file hash and counts. |
+| `candidate_list`, `candidate` | Lists of candidates (id, form, partition). |
+| `candidate_import_run`, `candidate_import`, `candidate_import_partition` | Every import run with its source, file counts, rows, expected total, result and failure; every file loaded, with its location, size, checksum, content hash and counts; what each file brought to each partition. |
 | `target` | The targets registered for a list, with database, template, prerequisite and frontier. |
 | `outcome` | One row per candidate and target that has a final outcome: status, reason, run, batch, time. |
 | `partition_size`, `outcome_count` | Candidates per partition, and outcomes per target, partition and status. |
@@ -241,10 +252,12 @@ that the schema is at the version the tool expects.
   meanwhile, the lock is reported lost and the run stops.
 - **One run per target** is a session-level advisory lock, released by the
   database when the session ends, however the process ends.
-- `import-candidates` streams the file with `COPY` into a staging table, refuses
-  empty ids, contradictory duplicates and any change to a known candidate, then
-  inserts only new candidates and updates the counters, all in one transaction.
-  A new candidate that sorts before a target's frontier moves the frontier back.
+- **Loading a file** streams its parsed candidates with `COPY` into a staging
+  table, refuses contradictory duplicates and any change to a known candidate,
+  then inserts only new candidates, updates the counters and records the file
+  and its counts per partition, all in one transaction. A new candidate that
+  sorts before a target's frontier moves the frontier back. An import run holds
+  a session-level advisory lock on its list.
 - The source fingerprint is the list name: adding candidates to a list is
   expected and does not invalidate progress.
 - **Verification.** Purged candidates are read from the outcome index one
@@ -281,6 +294,15 @@ run with their owner's rights, so the role reads them without any right on the t
 verifies afterwards that the role reaches no table through `PUBLIC` or an inherited role, and
 grants nothing otherwise.
 
+### Candidate files
+
+Local files are listed recursively in name order, hidden files left out, with
+a SHA-256 checksum. Cloud Storage objects are listed under a prefix with the
+checksum the service keeps (MD5, or CRC32C for composite objects) and read in
+the generation that was listed, in chunks, through Application Default
+Credentials; the client is an optional dependency loaded only for `gs://`
+locations. A name ending in `.gz` is decompressed while it is read.
+
 ### Files
 
 The CSV source reads the file once to build a sparse index of byte offsets per
@@ -300,11 +322,12 @@ adapters and runs one use case per command. Its output is either text for a
 terminal, or one JSON event per line with `severity`, `message` and `event`
 (one `batch` event per batch, one `run_stopped` event per run; for `verify`, one
 `verification_batch` event per check, a `batch` event per repair batch and one
-`verification_stopped` event; `error` events on standard error), for log
-collectors. The exit code follows the run end:
+`verification_stopped` event; for `import-candidates`, one `candidate_file`
+event per file and one `import_finished` event; `error` events on standard
+error), for log collectors. The exit code follows the run end:
 `0` for finished and stopped alike, `2` for an alarm; `1` is a configuration or
-usage error. The run end itself is in the `run_stopped` event and in the run
-record.
+usage error, and the exit code of an import whose expected total does not
+match. The run end itself is in the `run_stopped` event and in the run record.
 
 ## Configuration
 
