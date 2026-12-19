@@ -15,21 +15,24 @@ from cht_purge.adapters.memory import (
     InMemoryClusterHealth,
     InMemoryDocumentStore,
     InMemoryIndexMonitor,
+    InMemoryVerificationLog,
 )
-from cht_purge.application.settings import PurgeSettings
+from cht_purge.application.settings import PurgeSettings, VerificationSettings
 from cht_purge.application.use_cases import (
     CheckHealth,
     ExecuteNextBatch,
     PlanRun,
     ReportStatus,
     RunUntilStopped,
+    VerifyPurged,
 )
 from cht_purge.domain.batch import BatchSize
 from cht_purge.domain.documents import Leaf, StoredDocument
 from cht_purge.domain.eligibility import EligibilityPolicy, FieldEquals
 from cht_purge.domain.health import HealthThresholds
-from cht_purge.domain.identifiers import DocumentId, DocumentIdTemplate, Revision
+from cht_purge.domain.identifiers import CandidateId, DocumentId, DocumentIdTemplate, Revision
 from cht_purge.domain.indexes import CatchUpPolicy, WatchedIndex
+from cht_purge.domain.outcomes import Outcome, OutcomeStatus
 from cht_purge.domain.pace import Pace
 from cht_purge.domain.targets import Target
 
@@ -87,6 +90,8 @@ class World:
         self.cluster = InMemoryClusterHealth.healthy(("couchdb@a", "couchdb@b"))
         self.application = InMemoryApplicationHealth.healthy()
         self.audit = InMemoryAuditLog()
+        self.verification_log = InMemoryVerificationLog()
+        self.verification_settings = VerificationSettings(check_size=100, pause_seconds=2.0)
 
     def plan(self) -> PlanRun:
         return PlanRun(self.source, self.audit, self.clock, self.config)
@@ -121,3 +126,28 @@ class World:
 
     def status(self) -> ReportStatus:
         return ReportStatus(self.source, self.audit, self.clock, self.config)
+
+    def verifier(self) -> VerifyPurged:
+        return VerifyPurged(
+            self.source,
+            self.store,
+            self.verification_log,
+            self.audit,
+            self.check_health(),
+            self.cluster,
+            self.application,
+            self.clock,
+            self.config,
+            self.verification_settings,
+        )
+
+    def mark_purged(self, ids: list[str], target: Target = DOCUMENT) -> None:
+        self.source.record_outcomes(
+            target,
+            [
+                Outcome(
+                    CandidateId(i), target.name, OutcomeStatus.PURGED, "", "r0", 1, self.clock.now()
+                )
+                for i in ids
+            ],
+        )

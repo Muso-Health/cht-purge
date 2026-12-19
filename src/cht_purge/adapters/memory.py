@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -11,6 +12,7 @@ from datetime import datetime, timedelta
 from cht_purge.application.ports import (
     AuditLogBusyError,
     AuditLogUnavailableError,
+    PresenceCheck,
     PurgeResponse,
     UnexpectedResponseError,
 )
@@ -38,6 +40,24 @@ from cht_purge.domain.progress import (
 )
 from cht_purge.domain.stop import abandoned
 from cht_purge.domain.targets import Target
+from cht_purge.domain.verification import (
+    CheckSlice,
+    Finding,
+    FindingStatus,
+    Presence,
+    Repair,
+    Sampling,
+    VerificationBatch,
+    VerificationPass,
+    VerificationRun,
+    VerificationScope,
+)
+
+
+def sample_key(seed: int, candidate_id: str) -> float:
+    """A stable number in [0, 1) per candidate and seed, for sampling."""
+    digest = hashlib.sha256(f"{seed}:{candidate_id}".encode()).digest()
+    return int.from_bytes(digest[:8], "big") / 2**64
 
 
 class InMemoryCandidateSource:
@@ -118,6 +138,61 @@ class InMemoryCandidateSource:
         for outcome in outcomes:
             recorded.setdefault(outcome.candidate_id, outcome)
 
+    def purged_population(self, target: Target, partitions: tuple[str, ...]) -> int:
+        return sum(
+            1
+            for key, ids in self._partitions.items()
+            if not partitions or key in partitions
+            for c in ids
+            if self.status(target.name, c) is OutcomeStatus.PURGED
+        )
+
+    def next_purged(
+        self,
+        target: Target,
+        scope: VerificationScope,
+        sampling: Sampling | None,
+        after: CandidateCursor | None,
+        limit: int,
+    ) -> CheckSlice | None:
+        if self.error is not None:
+            raise self.error
+        start_partition = self._order.index(after.partition) if after else 0
+        for p_index in range(start_partition, len(self._order)):
+            key = self._order[p_index]
+            first = int(after.position) if after and p_index == start_partition else 0
+            picked: list[Candidate] = []
+            last = first
+            for index in range(first, len(self._partitions[key])):
+                candidate = self._purged(target, scope, sampling, key, self._partitions[key][index])
+                last = index + 1
+                if candidate is None:
+                    continue
+                picked.append(candidate)
+                if len(picked) == limit:
+                    break
+            if picked:
+                return CheckSlice(tuple(picked), CandidateCursor(key, str(last)))
+        return None
+
+    def _purged(
+        self,
+        target: Target,
+        scope: VerificationScope,
+        sampling: Sampling | None,
+        partition: str,
+        candidate: CandidateId,
+    ) -> Candidate | None:
+        outcome = self.outcomes.get(target.name, {}).get(candidate)
+        if outcome is None or outcome.status is not OutcomeStatus.PURGED:
+            return None
+        if not scope.covers(partition, outcome.recorded_at):
+            return None
+        if sampling is not None and sample_key(sampling.seed, candidate) >= sampling.fraction:
+            return None
+        prerequisite = self.status(target.requires, candidate) if target.requires else None
+        return Candidate(candidate, partition, prerequisite=prerequisite)
+
 
 class InMemoryDocumentStore:
     def __init__(self, documents: Iterable[StoredDocument] = ()) -> None:
@@ -133,6 +208,9 @@ class InMemoryDocumentStore:
         self.purge_error: UnexpectedResponseError | None = None
         self.fetch_error: UnexpectedResponseError | None = None
         self.info_error: UnexpectedResponseError | None = None
+        self.presence_calls: list[list[DocumentId]] = []
+        self.presence_error: UnexpectedResponseError | None = None
+        self.before_presence: Callable[[Sequence[DocumentId]], None] | None = None
 
     @property
     def update_seq(self) -> int:
@@ -169,6 +247,22 @@ class InMemoryDocumentStore:
         self.fetch_calls.append(list(ids))
         self.fetch_concurrency.append(concurrency)
         return {doc_id: self._documents.get(doc_id) for doc_id in ids}
+
+    def presence(self, ids: Sequence[DocumentId], concurrency: int = 1) -> PresenceCheck:
+        if self.presence_error is not None:
+            raise self.presence_error
+        if self.before_presence is not None:
+            self.before_presence(ids)
+        self.presence_calls.append(list(ids))
+        found: dict[DocumentId, Presence | None] = {}
+        for doc_id in ids:
+            document = self._documents.get(doc_id)
+            if document is None:
+                found[doc_id] = None
+            else:
+                leaf = (document.live_leaves or document.leaves)[0]
+                found[doc_id] = Presence(leaf.revision, document.is_deleted)
+        return PresenceCheck(found, "memory")
 
     def purge(self, request: PurgeRequest) -> PurgeResponse:
         if self.before_purge is not None:
@@ -353,6 +447,59 @@ class InMemoryAuditLog:
             yield
         finally:
             self.locked = False
+
+
+class InMemoryVerificationLog:
+    def __init__(self) -> None:
+        self.passes: dict[str, VerificationPass] = {}
+        self.runs: list[VerificationRun] = []
+        self.findings: list[Finding] = []
+        self.repairs: dict[CandidateId, Repair] = {}
+        self.fail_finish = False
+
+    def latest_pass(self, scope_key: str) -> VerificationPass | None:
+        matching = [p for p in self.passes.values() if p.scope.key == scope_key]
+        return max(matching, key=lambda p: (p.started_at, p.pass_id), default=None)
+
+    def last_pass(self) -> VerificationPass | None:
+        return max(self.passes.values(), key=lambda p: (p.started_at, p.pass_id), default=None)
+
+    def start_pass(self, verification: VerificationPass) -> None:
+        self.passes.setdefault(verification.pass_id, verification)
+
+    def record_batch(self, verification: VerificationPass, batch: VerificationBatch) -> None:
+        if self.passes[verification.pass_id].cursor != batch.after:
+            return
+        self.passes[verification.pass_id] = verification
+        self.findings.extend(batch.reappeared)
+
+    def record_repairs(self, verification: VerificationPass, repairs: Sequence[Repair]) -> None:
+        reappeared = {f.candidate_id for f in self.findings if f.status is FindingStatus.REAPPEARED}
+        for repair in repairs:
+            if repair.candidate_id in reappeared:
+                self.repairs.setdefault(repair.candidate_id, repair)
+        self.passes[verification.pass_id] = verification
+
+    def finish_pass(self, verification: VerificationPass) -> None:
+        self.passes[verification.pass_id] = verification
+
+    def start_run(self, run: VerificationRun) -> None:
+        self.runs.append(run)
+
+    def finish_run(self, run: VerificationRun) -> None:
+        if self.fail_finish:
+            raise AuditLogUnavailableError("records unavailable")
+        self.runs = [run if r.run_id == run.run_id else r for r in self.runs]
+
+    def abandon_unfinished(self, at: datetime) -> tuple[str, ...]:
+        closed = tuple(run.run_id for run in self.runs if run.finished_at is None)
+        self.runs = [
+            dataclasses.replace(run, finished_at=at, stop=abandoned())
+            if run.finished_at is None
+            else run
+            for run in self.runs
+        ]
+        return closed
 
 
 class FakeClock:

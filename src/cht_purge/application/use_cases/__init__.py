@@ -3,6 +3,7 @@ from .execute_next_batch import ExecuteNextBatch
 from .plan_run import PlanRun, Preview
 from .report_status import ReportStatus, StatusReport
 from .run_until_stopped import RunReport, RunUntilStopped
+from .verify_purged import VerificationReport, VerifyPurged
 
 __all__ = [
     "CheckHealth",
@@ -14,4 +15,6 @@ __all__ = [
     "RunReport",
     "RunUntilStopped",
     "StatusReport",
+    "VerificationReport",
+    "VerifyPurged",
 ]

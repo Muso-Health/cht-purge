@@ -18,6 +18,16 @@ from cht_purge.domain.indexes import DatabaseInfo, IndexState, WatchedIndex
 from cht_purge.domain.outcomes import Outcome
 from cht_purge.domain.progress import Alert, PartitionProgress
 from cht_purge.domain.targets import Target
+from cht_purge.domain.verification import (
+    CheckSlice,
+    Presence,
+    Repair,
+    Sampling,
+    VerificationBatch,
+    VerificationPass,
+    VerificationRun,
+    VerificationScope,
+)
 
 
 class UnexpectedResponseError(Exception):
@@ -75,6 +85,71 @@ class DocumentStore(Protocol):
         ...
 
     def purge(self, request: PurgeRequest) -> PurgeResponse: ...
+
+
+@dataclass(frozen=True)
+class PresenceCheck:
+    """Which documents exist; ``method`` says how they were checked (for example ``bulk``)."""
+
+    presence: Mapping[DocumentId, Presence | None]
+    method: str
+
+
+class DocumentPresence(Protocol):
+    """Existence of documents, many per request where the database allows it."""
+
+    def presence(self, ids: Sequence[DocumentId], concurrency: int = 1) -> PresenceCheck:
+        """Every id is reported: ``None`` for a document that does not exist."""
+        ...
+
+
+class VerificationSource(Protocol):
+    """Hands out purged candidates of a target for verification passes."""
+
+    def purged_population(self, target: Target, partitions: tuple[str, ...]) -> int:
+        """Purged candidates of the target in these partitions (all when empty)."""
+        ...
+
+    def next_purged(
+        self,
+        target: Target,
+        scope: VerificationScope,
+        sampling: Sampling | None,
+        after: CandidateCursor | None,
+        limit: int,
+    ) -> CheckSlice | None:
+        """Up to ``limit`` purged candidates of the scope after ``after``, in (partition,
+        candidate id) order, never across two partitions; ``None`` when nothing is left."""
+        ...
+
+
+class VerificationLog(Protocol):
+    """Verification passes, their runs and their findings, for one target."""
+
+    def latest_pass(self, scope_key: str) -> VerificationPass | None: ...
+
+    def last_pass(self) -> VerificationPass | None: ...
+
+    def start_pass(self, verification: VerificationPass) -> None: ...
+
+    def record_batch(self, verification: VerificationPass, batch: VerificationBatch) -> None:
+        """Store the reappeared findings of ``batch`` and ``verification`` as advanced by it,
+        once: a batch whose ``after`` is no longer the stored cursor is ignored."""
+        ...
+
+    def record_repairs(self, verification: VerificationPass, repairs: Sequence[Repair]) -> None:
+        """Close reappeared findings; a finding already closed is left as it is."""
+        ...
+
+    def finish_pass(self, verification: VerificationPass) -> None: ...
+
+    def start_run(self, run: VerificationRun) -> None: ...
+
+    def finish_run(self, run: VerificationRun) -> None: ...
+
+    def abandon_unfinished(self, at: datetime) -> tuple[str, ...]:
+        """Close every verification run that never recorded its end."""
+        ...
 
 
 class IndexMonitor(Protocol):

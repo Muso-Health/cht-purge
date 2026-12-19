@@ -9,6 +9,7 @@ from cht_purge.domain.indexes import CatchUpPolicy, WatchedIndex
 from cht_purge.domain.pace import Pace
 from cht_purge.domain.schedule import Schedule
 from cht_purge.domain.targets import Target
+from cht_purge.domain.verification import MAX_CHECK_SIZE
 
 
 @dataclass(frozen=True)
@@ -41,3 +42,17 @@ class PurgeSettings:
     @property
     def document_id_template(self) -> DocumentIdTemplate:
         return self.target.document_id_template
+
+
+@dataclass(frozen=True)
+class VerificationSettings:
+    """Pace of verification passes: candidates checked per request, and the pause between."""
+
+    check_size: int = 500
+    pause_seconds: float = 2.0
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.check_size <= MAX_CHECK_SIZE:
+            raise ValueError(f"check_size must be between 1 and {MAX_CHECK_SIZE}")
+        if self.pause_seconds < 0:
+            raise ValueError("pause_seconds must not be negative")

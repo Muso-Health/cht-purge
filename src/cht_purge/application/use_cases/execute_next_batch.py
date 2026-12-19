@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from cht_purge.application.monitoring import take_snapshot, wait_for_indexes
+from cht_purge.application.monitoring import health_after, wait_for_indexes
 from cht_purge.application.ports import (
     ApplicationHealthProbe,
     AuditLog,
@@ -17,7 +17,7 @@ from cht_purge.application.settings import PurgeSettings
 from cht_purge.domain.audit import BatchRecord, IndexCatchUp, PurgeOutcome
 from cht_purge.domain.batch import Discarded, PurgeStatus, select_for_purge, verify_purge
 from cht_purge.domain.candidates import CandidateSlice
-from cht_purge.domain.health import HealthSnapshot, assess_health
+from cht_purge.domain.health import HealthSnapshot
 from cht_purge.domain.identifiers import CandidateId, DocumentId, is_reserved
 from cht_purge.domain.indexes import DatabaseInfo
 from cht_purge.domain.outcomes import outcomes_for
@@ -211,11 +211,7 @@ class ExecuteNextBatch:
             self._source.record_outcomes(self._settings.target, outcomes)
 
     def _observe_health(self, progress: _Progress) -> None:
-        try:
-            progress.health = take_snapshot(self._cluster, self._application, self._clock)
-        except UnexpectedResponseError as error:
-            progress.stop = progress.stop or Stop(StopReason.UNEXPECTED_RESPONSE, str(error))
-            return
-        stops = assess_health(progress.health, self._settings.health, self._settings.database)
-        if stops and progress.stop is None:
-            progress.stop = Stop(stops[0].reason, "; ".join(stop.detail for stop in stops))
+        progress.health, stop = health_after(
+            self._cluster, self._application, self._clock, self._settings
+        )
+        progress.stop = progress.stop or stop

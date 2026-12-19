@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 
 from cht_purge.domain.audit import IndexCatchUp
-from cht_purge.domain.health import HealthSnapshot
+from cht_purge.domain.health import HealthSnapshot, assess_health
 from cht_purge.domain.indexes import CatchUpPolicy, IndexLag, lag_of, laggards
 from cht_purge.domain.stop import Stop, StopReason
 
@@ -100,3 +101,28 @@ def take_snapshot(
         cluster=cluster.cluster_health(),
         application=application.application_health(),
     )
+
+
+MAX_SLEEP_SECONDS = 600.0
+
+
+def sleep_until(clock: Clock, moment: datetime) -> None:
+    while (remaining := (moment - clock.now()).total_seconds()) > 0:
+        clock.sleep(min(remaining, MAX_SLEEP_SECONDS))
+
+
+def health_after(
+    cluster: ClusterHealthProbe,
+    application: ApplicationHealthProbe,
+    clock: Clock,
+    settings: PurgeSettings,
+) -> tuple[HealthSnapshot | None, Stop | None]:
+    """A snapshot after a batch, and the stop it calls for, if any."""
+    try:
+        snapshot = take_snapshot(cluster, application, clock)
+    except UnexpectedResponseError as error:
+        return None, Stop(StopReason.UNEXPECTED_RESPONSE, str(error))
+    stops = assess_health(snapshot, settings.health, settings.database)
+    if not stops:
+        return snapshot, None
+    return snapshot, Stop(stops[0].reason, "; ".join(stop.detail for stop in stops))

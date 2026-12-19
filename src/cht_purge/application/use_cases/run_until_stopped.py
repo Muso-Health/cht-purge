@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from cht_purge.application.monitoring import sleep_until
 from cht_purge.application.ports import (
     AuditLog,
     AuditLogUnavailableError,
@@ -23,8 +24,6 @@ from cht_purge.domain.stop import Stop, StopReason
 from .check_health import CheckHealth, HealthReport
 from .execute_next_batch import ExecuteNextBatch
 from .plan_run import PlanRun
-
-MAX_SLEEP_SECONDS = 600.0
 
 
 @dataclass(frozen=True)
@@ -129,7 +128,7 @@ class RunUntilStopped:
             if isinstance(decision, WaitUntil):
                 if hooks.on_wait is not None:
                     hooks.on_wait(decision.moment)
-                self._sleep_until(decision.moment)
+                sleep_until(self._clock, decision.moment)
                 preflight = None
                 continue
             candidates = self._next(run, decision.pace.batch_size.value)
@@ -147,10 +146,6 @@ class RunUntilStopped:
             if run.stop is None:
                 self._clock.sleep(decision.pace.pause_seconds)
         return last_preflight
-
-    def _sleep_until(self, moment: datetime) -> None:
-        while (remaining := (moment - self._clock.now()).total_seconds()) > 0:
-            self._clock.sleep(min(remaining, MAX_SLEEP_SECONDS))
 
     def _next(self, run: PurgeRun, limit: int) -> CandidateSlice | None:
         try:
