@@ -1,0 +1,64 @@
+"""The append-only audit record written for every batch."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+
+from .batch import Discarded, PurgeStatus
+from .health import HealthSnapshot
+from .identifiers import CandidateId, DocumentId
+from .indexes import DatabaseInfo, WatchedIndex
+from .run_mode import RunMode
+from .stop import Stop
+
+
+@dataclass(frozen=True)
+class PurgeOutcome:
+    status: PurgeStatus
+    http_status: int | None
+    latency_ms: float | None
+    detail: str
+
+
+@dataclass(frozen=True)
+class IndexCatchUp:
+    index: WatchedIndex
+    caught_up: bool
+    seconds: float | None
+    pending_changes: int
+    purge_seq_behind: int
+
+
+@dataclass(frozen=True)
+class BatchRecord:
+    """``consumed`` is how many candidates of the partition this batch has finished with.
+
+    It is the number requested when the purge step completed (or was skipped in a dry run),
+    and zero when the batch stopped before or during the purge, so a rerun retries them.
+    """
+
+    run_id: str
+    mode: RunMode
+    partition: str
+    batch_number: int
+    offset: int
+    consumed: int
+    started_at: datetime
+    finished_at: datetime
+    source_fingerprint: str
+    requested: tuple[CandidateId, ...]
+    purged: tuple[DocumentId, ...]
+    discarded: tuple[Discarded, ...]
+    purge: PurgeOutcome
+    database_before: DatabaseInfo | None
+    database_after: DatabaseInfo | None
+    catch_up: tuple[IndexCatchUp, ...]
+    health: HealthSnapshot | None
+    stop: Stop | None
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.consumed <= len(self.requested):
+            raise ValueError("consumed must be between 0 and the number of requested candidates")
+        if self.finished_at < self.started_at:
+            raise ValueError("a batch cannot finish before it starts")
