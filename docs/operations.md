@@ -206,7 +206,8 @@ read -rsp 'CouchDB password: ' v && printf %s "$v" | gcloud secrets versions add
 read -rsp 'Database password: ' v && printf %s "$v" | gcloud secrets versions add cht-purge-example-database-password --data-file=- --project $P
 ```
 
-After the first release, allow the scheduler to start the job:
+After the first release with `SCHEDULER_STATE=enabled` (the one that creates the
+schedule), allow the scheduler to start the job:
 
 ```sh
 gcloud run jobs add-iam-policy-binding cht-purge-example --region $R --project $P \
@@ -275,8 +276,11 @@ It then checks that the secrets exist, and:
 3. deploys the job by digest: one task, no retries, `TASK_TIMEOUT`, the Cloud
    SQL connection, secrets as environment variables and the configuration as a
    file, and the run arguments (`PURGE_MODE`, `MAX_BATCHES`, `WHEN_CLOSED`);
-4. creates or updates the Cloud Scheduler job (`SCHEDULE`, `SCHEDULE_TIME_ZONE`)
-   and leaves it enabled or paused (`SCHEDULER_STATE`);
+4. writes the Cloud Scheduler job (`SCHEDULE`, `SCHEDULE_TIME_ZONE`) so that it
+   never fires in another state than `SCHEDULER_STATE`: when `enabled`, it is
+   created or updated, then resumed; when `paused`, an existing schedule is
+   paused first and then updated, and a schedule that does not exist yet is not
+   created at all (Cloud Scheduler cannot create one paused);
 5. applies the schema migrations (`migrate`);
 6. smoke checks with `validate` and `health`, both read-only;
 7. prints the deployed image digest and appends a line to `releases/<env>.log`

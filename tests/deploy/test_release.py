@@ -477,14 +477,41 @@ def elsewhere(**overrides: str) -> str:
     )
 
 
+def scheduler_steps(release: Release) -> list[str]:
+    return [
+        call[2]
+        for call in release.calls()
+        if call[:2] == ["scheduler", "jobs"] and call[2] != "describe"
+    ]
+
+
 class TestSchedulerState:
-    @pytest.mark.parametrize(("state", "verb"), [("enabled", "resume"), ("paused", "pause")])
-    def test_the_schedule_is_left_in_the_configured_state(
-        self, release: Release, state: str, verb: str
+    @pytest.mark.parametrize(
+        ("exists", "steps"), [(False, ["create", "resume"]), (True, ["update", "resume"])]
+    )
+    def test_an_enabled_schedule_is_resumed_after_it_is_written(
+        self, release: Release, exists: bool, steps: list[str]
     ) -> None:
-        release.write(constants(SCHEDULER_STATE=state))
+        release.write(constants(SCHEDULER_STATE="enabled"))
+        if exists:
+            release.extra_env["SCHEDULER_EXISTS"] = "1"
         assert release("test").returncode == 0
-        assert release.call("scheduler", "jobs", verb)[3] == "cht-purge-example"
+        assert scheduler_steps(release) == steps
+        assert release.call("scheduler", "jobs", "resume")[3] == "cht-purge-example"
+
+    def test_a_paused_schedule_is_not_created(self, release: Release) -> None:
+        release.write(constants(SCHEDULER_STATE="paused"))
+        result = release("test")
+        assert result.returncode == 0, result.stderr
+        assert scheduler_steps(release) == []
+        assert "not created while SCHEDULER_STATE is paused" in result.stderr
+
+    def test_an_existing_schedule_is_paused_before_it_is_updated(self, release: Release) -> None:
+        release.write(constants(SCHEDULER_STATE="paused"))
+        release.extra_env["SCHEDULER_EXISTS"] = "1"
+        assert release("test").returncode == 0
+        assert scheduler_steps(release) == ["pause", "update"]
+        assert release.call("scheduler", "jobs", "pause")[3] == "cht-purge-example"
 
     def test_the_state_must_be_enabled_or_paused(self, release: Release) -> None:
         release.write(constants(SCHEDULER_STATE="off"))
@@ -585,6 +612,6 @@ class TestProductionExample:
         release.write(constants("example-production.env"), name="prod")
         result = release("prod", "--image", BUILT)
         assert result.returncode == 0, result.stderr
-        assert release.call("scheduler", "jobs", "pause")
+        assert scheduler_steps(release) == []
         args = flag(release.call("run", "jobs", "deploy"), "--args")
         assert "--execute" not in args

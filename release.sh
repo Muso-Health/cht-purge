@@ -283,6 +283,33 @@ build_image() {
   IMAGE="$ARTIFACT_REPOSITORY/$IMAGE_NAME@$digest"
 }
 
+# A schedule never fires in a state other than SCHEDULER_STATE: a paused one is not created
+# (there is no way to create it paused), and an existing one is paused before it changes.
+schedule() {
+  local uri="$1" verb=create
+  if gcloud scheduler jobs describe "$SCHEDULER_JOB_NAME" --project "$PROJECT_ID" \
+    --location "$REGION" --format="value(name)" >/dev/null 2>&1; then
+    verb=update
+  fi
+  if [[ "$SCHEDULER_STATE" == paused ]]; then
+    if [[ "$verb" == create ]]; then
+      step "schedule $SCHEDULER_JOB_NAME: not created while SCHEDULER_STATE is paused"
+      return
+    fi
+    step "schedule $SCHEDULER_JOB_NAME: paused"
+    gcloud scheduler jobs pause "$SCHEDULER_JOB_NAME" --project "$PROJECT_ID" --location "$REGION"
+  fi
+  step "schedule $SCHEDULER_JOB_NAME ($verb): $SCHEDULE $SCHEDULE_TIME_ZONE"
+  gcloud scheduler jobs "$verb" http "$SCHEDULER_JOB_NAME" --project "$PROJECT_ID" \
+    --location "$REGION" --schedule "$SCHEDULE" --time-zone "$SCHEDULE_TIME_ZONE" \
+    --uri "$uri" --http-method POST \
+    --oauth-service-account-email "$SCHEDULER_SERVICE_ACCOUNT"
+  if [[ "$SCHEDULER_STATE" == enabled ]]; then
+    step "schedule $SCHEDULER_JOB_NAME: enabled"
+    gcloud scheduler jobs resume "$SCHEDULER_JOB_NAME" --project "$PROJECT_ID" --location "$REGION"
+  fi
+}
+
 full_release() {
   local action=promote image
   require_secrets "$TARGET_CONFIG_SECRET" "$COUCH_USERNAME_SECRET" "$COUCH_PASSWORD_SECRET" \
@@ -311,23 +338,7 @@ full_release() {
     --args="$(job_args)"
 
   local uri="https://run.googleapis.com/v2/projects/$PROJECT_ID/locations/$REGION/jobs/$JOB_NAME:run"
-  local verb=create
-  if gcloud scheduler jobs describe "$SCHEDULER_JOB_NAME" --project "$PROJECT_ID" \
-    --location "$REGION" --format="value(name)" >/dev/null 2>&1; then
-    verb=update
-  fi
-  step "schedule $SCHEDULER_JOB_NAME ($verb): $SCHEDULE $SCHEDULE_TIME_ZONE"
-  gcloud scheduler jobs "$verb" http "$SCHEDULER_JOB_NAME" --project "$PROJECT_ID" \
-    --location "$REGION" --schedule "$SCHEDULE" --time-zone "$SCHEDULE_TIME_ZONE" \
-    --uri "$uri" --http-method POST \
-    --oauth-service-account-email "$SCHEDULER_SERVICE_ACCOUNT"
-  if [[ "$SCHEDULER_STATE" == paused ]]; then
-    step "schedule $SCHEDULER_JOB_NAME: paused"
-    gcloud scheduler jobs pause "$SCHEDULER_JOB_NAME" --project "$PROJECT_ID" --location "$REGION"
-  else
-    step "schedule $SCHEDULER_JOB_NAME: enabled"
-    gcloud scheduler jobs resume "$SCHEDULER_JOB_NAME" --project "$PROJECT_ID" --location "$REGION"
-  fi
+  schedule "$uri"
 
   step "applying schema migrations"
   gcloud run jobs execute "$JOB_NAME" --project "$PROJECT_ID" --region "$REGION" --wait \
