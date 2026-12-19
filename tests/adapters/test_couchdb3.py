@@ -1,3 +1,4 @@
+import json
 import threading
 import time
 
@@ -8,12 +9,14 @@ from cht_purge.adapters.couchdb3 import (
     CouchDB3ClusterHealth,
     CouchDB3DocumentStore,
     CouchDB3IndexMonitor,
+    PresenceCheckMode,
 )
 from cht_purge.adapters.http import POOL_LIMITS, JsonHttp, make_client
 from cht_purge.application.ports import UnexpectedResponseError
 from cht_purge.domain.identifiers import DocumentId, Revision
 from cht_purge.domain.indexes import WatchedIndex
 from cht_purge.domain.pace import MAX_FETCH_CONCURRENCY
+from cht_purge.domain.verification import MAX_CHECK_SIZE, Presence
 
 from .fake_couch import FakeCouch, FakeLeaf
 
@@ -281,3 +284,119 @@ class TestConcurrentFetch:
         store = CouchDB3DocumentStore(http(couch), "medic")
         with pytest.raises(UnexpectedResponseError, match="HTTP 500"):
             store.fetch([DocumentId("a"), DocumentId("b")], concurrency=2)
+
+
+def all_docs_requests(couch: FakeCouch) -> list[httpx.Request]:
+    return [r for r in couch.requests if r.url.path.endswith("/_all_docs")]
+
+
+def single_requests(couch: FakeCouch) -> list[httpx.Request]:
+    return [r for r in couch.requests if r.method == "GET" and "open_revs" in r.url.params]
+
+
+class TestPresence:
+    IDS = (DocumentId("a"), DocumentId("gone"), DocumentId("purged"))
+
+    def test_bulk_checks_many_ids_in_one_request(self, couch: FakeCouch) -> None:
+        check = CouchDB3DocumentStore(http(couch), "medic").presence(self.IDS)
+        assert check.method == "bulk"
+        assert check.presence == {
+            "a": Presence(Revision("2-a"), deleted=False),
+            "gone": Presence(Revision("2-g"), deleted=True),
+            "purged": None,
+        }
+        (request,) = all_docs_requests(couch)
+        assert json.loads(request.content) == {"keys": ["a", "gone", "purged"]}
+        assert single_requests(couch) == []
+
+    def test_falls_back_to_one_request_per_document_when_refused(self, couch: FakeCouch) -> None:
+        couch.all_docs_refused = httpx.Response(
+            404, text="<html>no</html>", headers={"content-type": "text/html"}
+        )
+        store = CouchDB3DocumentStore(http(couch), "medic")
+        first = store.presence(self.IDS, concurrency=2)
+        second = store.presence([DocumentId("b")])
+        assert (first.method, second.method) == ("per_document", "per_document")
+        assert first.presence == {
+            "a": Presence(Revision("2-a"), deleted=False),
+            "gone": Presence(Revision("2-g"), deleted=True),
+            "purged": None,
+        }
+        assert second.presence == {"b": Presence(Revision("1-bc"), deleted=False)}
+        assert len(all_docs_requests(couch)) == 1
+        assert len(single_requests(couch)) == 4
+
+    def test_a_failure_after_bulk_worked_is_unexpected(self, couch: FakeCouch) -> None:
+        store = CouchDB3DocumentStore(http(couch), "medic")
+        store.presence(self.IDS)
+        couch.all_docs_refused = httpx.Response(500, json={"error": "internal"})
+        with pytest.raises(UnexpectedResponseError):
+            store.presence(self.IDS)
+
+    def test_bulk_only_never_falls_back(self, couch: FakeCouch) -> None:
+        couch.all_docs_refused = httpx.Response(403, json={"error": "forbidden"})
+        store = CouchDB3DocumentStore(http(couch), "medic", presence_check=PresenceCheckMode.BULK)
+        with pytest.raises(UnexpectedResponseError):
+            store.presence(self.IDS)
+
+    def test_per_document_only_never_asks_in_bulk(self, couch: FakeCouch) -> None:
+        store = CouchDB3DocumentStore(
+            http(couch), "medic", presence_check=PresenceCheckMode.PER_DOCUMENT
+        )
+        assert store.presence(self.IDS).method == "per_document"
+        assert all_docs_requests(couch) == []
+
+    @pytest.mark.parametrize(
+        "rows",
+        [
+            [{"key": "a", "error": "not_found"}],
+            [
+                {"key": "gone", "error": "not_found"},
+                {"key": "a", "error": "not_found"},
+                {"key": "purged", "error": "not_found"},
+            ],
+            [
+                {"key": "a", "error": "forbidden"},
+                {"key": "gone", "error": "not_found"},
+                {"key": "purged", "error": "not_found"},
+            ],
+            [
+                {"id": "a", "key": "a", "value": {}},
+                {"key": "gone", "error": "not_found"},
+                {"key": "purged", "error": "not_found"},
+            ],
+        ],
+    )
+    def test_rows_that_do_not_answer_every_key_in_order_are_unexpected(
+        self, couch: FakeCouch, rows: list[dict[str, object]]
+    ) -> None:
+        store = CouchDB3DocumentStore(http(couch), "medic")
+        store.presence([DocumentId("b")])
+        couch.all_docs_refused = httpx.Response(200, json={"rows": rows})
+        with pytest.raises(UnexpectedResponseError):
+            store.presence(self.IDS)
+
+    def test_refuses_more_than_the_check_size(self, couch: FakeCouch) -> None:
+        ids = [DocumentId(f"d{i}") for i in range(MAX_CHECK_SIZE + 1)]
+        with pytest.raises(ValueError, match="at most"):
+            CouchDB3DocumentStore(http(couch), "medic").presence(ids)
+
+    def test_an_empty_check_sends_nothing(self, couch: FakeCouch) -> None:
+        check = CouchDB3DocumentStore(http(couch), "medic").presence([])
+        assert check.presence == {}
+        assert couch.requests == []
+
+
+def test_per_document_presence_reports_the_winning_revision(couch: FakeCouch) -> None:
+    couch.documents["w"] = [
+        FakeLeaf("2-zzz", {}, deleted=True),
+        FakeLeaf("3-aaa", {"type": "x"}),
+        FakeLeaf("10-abc", {"type": "x"}),
+        FakeLeaf("10-abd", {"type": "x"}),
+    ]
+    store = CouchDB3DocumentStore(
+        http(couch), "medic", presence_check=PresenceCheckMode.PER_DOCUMENT
+    )
+    assert store.presence([DocumentId("w")]).presence == {
+        "w": Presence(Revision("10-abd"), deleted=False)
+    }

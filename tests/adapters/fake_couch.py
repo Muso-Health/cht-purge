@@ -7,6 +7,11 @@ Facts encoded here:
 - POST /{db}/_purge accepts at most 100 ids;
 - GET /{db}/_design/{ddoc}/_info and GET /{db}/_design/{ddoc}/_nouveau_info/{index};
 - GET /_active_tasks, /_membership, /_node/{node}/_system, /api/v2/monitoring.
+
+Not verified on the target, taken from the CouchDB 3 documentation:
+- POST /{db}/_all_docs {"keys": [...]} answers one row per key, in order: {"id", "key", "value":
+  {"rev"}} for a document, with "deleted": true in value for a deleted one, and
+  {"key", "error": "not_found"} for one that does not exist (purged documents included).
 """
 
 from __future__ import annotations
@@ -50,6 +55,7 @@ class FakeCouch:
     )
     overrides: dict[tuple[str, str], httpx.Response] = field(default_factory=dict)
     purge_ignores: set[str] = field(default_factory=set)
+    all_docs_refused: httpx.Response | None = None
     requests: list[httpx.Request] = field(default_factory=list)
 
     def purge_requests(self) -> list[httpx.Request]:
@@ -98,10 +104,16 @@ class FakeCouch:
             return httpx.Response(
                 404, json={"error": "not_found", "reason": "Database does not exist."}
             )
+        return self._route_database(request, parts)
+
+    def _route_database(self, request: httpx.Request, parts: list[str]) -> httpx.Response:
+        method = request.method
         if method == "GET" and len(parts) == 1:
             return httpx.Response(
                 200, text="<html>CHT</html>", headers={"content-type": "text/html"}
             )
+        if method == "POST" and parts[1:] == ["_all_docs"]:
+            return self.all_docs_refused or self._all_docs(json.loads(request.content))
         if method == "POST" and parts[1:] == ["_purge"]:
             return self._purge(json.loads(request.content))
         if method == "GET" and len(parts) == 4 and parts[1] == "_design" and parts[3] == "_info":
@@ -141,6 +153,20 @@ class FakeCouch:
                 }
             )
         return httpx.Response(200, json=rows)
+
+    def _all_docs(self, body: dict[str, Any]) -> httpx.Response:
+        rows: list[dict[str, Any]] = []
+        for key in body["keys"]:
+            leaves = self.documents.get(key)
+            if leaves is None:
+                rows.append({"key": key, "error": "not_found"})
+                continue
+            live = [leaf for leaf in leaves if not leaf.deleted]
+            value: dict[str, Any] = {"rev": max((live or leaves), key=_rev_order).rev}
+            if not live:
+                value["deleted"] = True
+            rows.append({"id": key, "key": key, "value": value})
+        return httpx.Response(200, json={"total_rows": len(self.documents), "rows": rows})
 
     def _open_revs(self, request: httpx.Request, doc_id: str) -> httpx.Response:
         if request.url.params.get("open_revs") != "all":
@@ -241,3 +267,8 @@ class FakeCouch:
                 "message_queues": {},
             },
         )
+
+
+def _rev_order(leaf: FakeLeaf) -> tuple[int, str]:
+    generation, _, digest = leaf.rev.partition("-")
+    return int(generation), digest
