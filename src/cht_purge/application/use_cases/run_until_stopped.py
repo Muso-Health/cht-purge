@@ -17,7 +17,7 @@ from cht_purge.application.settings import PurgeSettings
 from cht_purge.domain.audit import BatchRecord, RunRecord
 from cht_purge.domain.candidates import CandidateSlice
 from cht_purge.domain.run import CandidateSourceChangedError, PurgeRun, RunMode
-from cht_purge.domain.schedule import WaitUntil, WhenClosed, gate
+from cht_purge.domain.schedule import WaitUntil, WhenClosed, WindowSpan, gate
 from cht_purge.domain.stop import Stop, StopReason
 
 from .check_health import CheckHealth, HealthReport
@@ -82,13 +82,15 @@ class RunUntilStopped:
             except CandidateSourceChangedError as error:
                 stop = Stop(StopReason.CANDIDATE_SOURCE_CHANGED, str(error))
                 return RunReport(None, mode, (), stop, None, abandoned)
+            now = self._clock.now()
             started = RunRecord(
                 run_id=run.run_id,
                 target=run.target,
                 mode=mode,
                 max_batches=max_batches,
-                started_at=self._clock.now(),
+                started_at=now,
                 source_fingerprint=run.source_fingerprint,
+                window_outlook=self._outlook(now),
             )
             self._audit.start_run(started)
             records: list[BatchRecord] = []
@@ -160,10 +162,19 @@ class RunUntilStopped:
             run.halt(Stop(StopReason.CANDIDATES_EXHAUSTED, "no pending candidate left"))
         return candidates
 
+    def _outlook(self, moment: datetime) -> WindowSpan | None:
+        schedule = self._settings.schedule
+        return schedule.outlook(moment) if schedule is not None else None
+
     def _finish(self, started: RunRecord, run: PurgeRun) -> None:
         """If the end cannot be recorded, the next run of the target records it as abandoned."""
+        now = self._clock.now()
         finished = dataclasses.replace(
-            started, finished_at=self._clock.now(), stop=run.stop, batches=run.batches_done
+            started,
+            finished_at=now,
+            stop=run.stop,
+            batches=run.batches_done,
+            window_outlook=self._outlook(now),
         )
         with contextlib.suppress(AuditLogUnavailableError):
             self._audit.finish_run(finished)

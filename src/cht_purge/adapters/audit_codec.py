@@ -22,6 +22,7 @@ from cht_purge.domain.health import (
 from cht_purge.domain.identifiers import CandidateId, DocumentId, SequenceNumber
 from cht_purge.domain.indexes import DatabaseInfo, IndexKind, WatchedIndex
 from cht_purge.domain.run import RunMode
+from cht_purge.domain.schedule import WindowSpan
 from cht_purge.domain.stop import Stop, StopReason, run_end
 
 SCHEMA_VERSION = 2
@@ -104,7 +105,28 @@ def encode_run(run: RunRecord) -> dict[str, Any]:
         "stop": _encode_stop(run.stop),
         "end": run_end(run.stop).value if run.finished_at else None,
         "batches": run.batches,
+        "window_outlook": _encode_outlook(run.window_outlook),
     }
+
+
+def _encode_outlook(span: WindowSpan | None) -> dict[str, Any] | None:
+    if span is None:
+        return None
+    return {
+        "name": span.name,
+        "opens_at": span.opens_at.isoformat(),
+        "closes_at": span.closes_at.isoformat(),
+    }
+
+
+def _decode_outlook(data: dict[str, Any] | None) -> WindowSpan | None:
+    if data is None:
+        return None
+    return WindowSpan(
+        str(data["name"]),
+        datetime.fromisoformat(data["opens_at"]),
+        datetime.fromisoformat(data["closes_at"]),
+    )
 
 
 def decode_run(data: dict[str, Any]) -> RunRecord:
@@ -120,6 +142,7 @@ def decode_run(data: dict[str, Any]) -> RunRecord:
         finished_at=datetime.fromisoformat(finished) if finished else None,
         stop=_decode_stop(data["stop"]),
         batches=int(data["batches"]),
+        window_outlook=_decode_outlook(data.get("window_outlook")),
     )
 
 

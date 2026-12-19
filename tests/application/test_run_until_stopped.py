@@ -13,7 +13,14 @@ from cht_purge.domain.identifiers import CandidateId, DocumentId, Revision
 from cht_purge.domain.outcomes import OutcomeStatus
 from cht_purge.domain.pace import Pace
 from cht_purge.domain.run import RunMode
-from cht_purge.domain.schedule import Schedule, TimeRange, Weekday, WhenClosed, Window
+from cht_purge.domain.schedule import (
+    Schedule,
+    TimeRange,
+    Weekday,
+    WhenClosed,
+    Window,
+    WindowSpan,
+)
 from cht_purge.domain.stop import StopReason
 
 from .world import INFO, NOUVEAU, VIEW, World, eligible, ineligible, settings
@@ -504,3 +511,39 @@ class TestLostRecords:
         report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
         assert report.abandoned == (world.audit.runs[0].run_id,)
         assert len(world.store.purge_calls) == 2
+
+
+class TestWindowOutlook:
+    def test_a_run_records_the_window_it_ran_in(self) -> None:
+        world = World(config=windowed(window("08:00-12:00")))
+        world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        run = world.audit.runs[-1]
+        assert run.finished_at is not None
+        assert run.window_outlook == WindowSpan(
+            "morning", run.finished_at, datetime(2026, 3, 1, 12, tzinfo=UTC)
+        )
+
+    def test_a_run_outside_windows_records_the_next_one(self) -> None:
+        world = World(config=windowed(window("10:00-11:00")))
+        world.runner().execute(RunMode.EXECUTE, max_batches=None)
+        assert world.audit.runs[-1].window_outlook == WindowSpan(
+            "morning",
+            datetime(2026, 3, 1, 10, tzinfo=UTC),
+            datetime(2026, 3, 1, 11, tzinfo=UTC),
+        )
+
+    def test_the_outlook_is_recorded_when_the_run_starts(self) -> None:
+        world = World(config=windowed(window("08:00-12:00")))
+        seen: list[WindowSpan | None] = []
+        world.runner().execute(
+            RunMode.DRY_RUN,
+            max_batches=1,
+            on_batch=lambda _: seen.append(world.audit.runs[-1].window_outlook),
+        )
+        start = datetime(2026, 3, 1, 9, tzinfo=UTC)
+        assert seen == [WindowSpan("morning", start, datetime(2026, 3, 1, 12, tzinfo=UTC))]
+
+    def test_no_outlook_without_a_schedule(self) -> None:
+        world = World()
+        world.runner().execute(RunMode.DRY_RUN, max_batches=1)
+        assert world.audit.runs[-1].window_outlook is None

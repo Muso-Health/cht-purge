@@ -1,0 +1,399 @@
+"""Synthetic but realistic purge history, for previewing dashboards and testing reporting views.
+
+Never point this at a database holding real records: it writes a made-up candidate list and runs.
+
+    python -m cht_purge.adapters.postgresql.demo --dsn <connection string> [--schema cht_purge]
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import random
+import tempfile
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, time, timedelta
+from pathlib import Path
+
+from cht_purge.adapters.memory import FakeClock
+from cht_purge.domain.audit import BatchRecord, IndexCatchUp, PurgeOutcome, RunRecord
+from cht_purge.domain.batch import BatchSize, Discarded, DiscardKind, PurgeStatus
+from cht_purge.domain.health import (
+    ApplicationHealth,
+    ClusterHealth,
+    HealthSnapshot,
+    NodeHealth,
+    ProbeSample,
+)
+from cht_purge.domain.identifiers import CandidateId, DocumentId, DocumentIdTemplate, SequenceNumber
+from cht_purge.domain.indexes import DatabaseInfo, WatchedIndex
+from cht_purge.domain.outcomes import Outcome, OutcomeStatus
+from cht_purge.domain.pace import Pace
+from cht_purge.domain.run import RunMode
+from cht_purge.domain.schedule import Schedule, TimeRange, Weekday, Window
+from cht_purge.domain.stop import Stop, StopReason
+from cht_purge.domain.targets import Target
+
+from .audit_log import PostgresAuditLog
+from .candidate_source import PostgresCandidateSource
+from .database import Database
+from .importer import import_candidates
+from .migrations import migrate
+
+LIST = "demo-reports"
+DOCUMENT = Target("document", "medic", DocumentIdTemplate("{candidate_id}"))
+INFO = Target("info", "medic-sentinel", DocumentIdTemplate("{candidate_id}-info"), "document")
+SCHEDULE = Schedule(
+    UTC,
+    (
+        Window(
+            "weeknights",
+            frozenset(Weekday(d) for d in range(5)),
+            TimeRange(time(20), time(5)),
+            Pace(BatchSize(100), 240.0, 8),
+        ),
+    ),
+)
+INDEXES = (
+    WatchedIndex.view("medic"),
+    WatchedIndex.view("medic-client"),
+    WatchedIndex.nouveau("medic", "contacts"),
+)
+NODES = ("couchdb@node1", "couchdb@node2", "couchdb@node3")
+DEFAULT_PARTITIONS = {
+    "2016": 40_000,
+    "2017": 60_000,
+    "2018": 70_000,
+    "2019": 60_000,
+    "2020": 50_000,
+    "2021": 50_000,
+}
+
+
+@dataclass(frozen=True)
+class DemoSummary:
+    runs: int
+    batches: int
+    purged: int
+
+
+@dataclass
+class _History:
+    audit: PostgresAuditLog
+    source: PostgresCandidateSource
+    target: Target
+    rng: random.Random
+    days: int
+    queue: list[tuple[str, str]]
+    doc_count: int = 12_000_000
+    update_seq: int = 48_000_000
+    purge_seq: int = 0
+    batch_number: int = 0
+    runs: int = 0
+    batches: int = 0
+    purged: int = 0
+    settled: list[tuple[str, str]] = field(default_factory=list)
+
+
+def load_demo(
+    database: Database,
+    now: datetime,
+    *,
+    days: int = 28,
+    partitions: dict[str, int] | None = None,
+    seed: int = 7,
+) -> DemoSummary:
+    """Write ``days`` of history ending at ``now``: weeknight windows, one index slowly becoming
+    the bottleneck, an alarm, an abandoned run, a dry run, a related target, and an open run if
+    ``now`` is inside a window."""
+    database.run(lambda connection: migrate(connection, database.schema))
+    sizes = partitions or DEFAULT_PARTITIONS
+    start = (now - timedelta(days=days)).replace(hour=12, minute=0, second=0, microsecond=0)
+    queue = [(p, f"{p}-{n:07d}") for p in sorted(sizes) for n in range(sizes[p])]
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "candidates.csv"
+        with path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["id", "form", "partition"])
+            writer.writerows((cid, "demo_form", p) for p, cid in queue)
+        import_candidates(database, LIST, path, FakeClock(start))
+    source = PostgresCandidateSource(database, LIST)
+    source.register(DOCUMENT)
+    rng = random.Random(seed)
+    document = _History(
+        PostgresAuditLog(database, LIST, DOCUMENT.name), source, DOCUMENT, rng, days, queue
+    )
+    _dry_run(document, start + timedelta(hours=3))
+    night = 0
+    day = start.date()
+    while True:
+        opens = datetime.combine(day, time(20), tzinfo=UTC)
+        if opens >= now:
+            break
+        if day.weekday() < 5:
+            _night(document, night, opens, now)
+            night += 1
+        day += timedelta(days=1)
+    source.register(INFO)
+    info = _History(
+        PostgresAuditLog(database, LIST, INFO.name), source, INFO, rng, days, document.settled
+    )
+    _related(info, now - timedelta(days=1))
+    return DemoSummary(
+        document.runs + info.runs, document.batches + info.batches, document.purged + info.purged
+    )
+
+
+def _run_id(moment: datetime) -> str:
+    return moment.strftime("%Y%m%dT%H%M%S%fZ") + "-demo"
+
+
+def _dry_run(history: _History, at: datetime) -> None:
+    run = RunRecord(_run_id(at), history.target.name, RunMode.DRY_RUN, 3, at, f"postgresql:{LIST}")
+    history.audit.start_run(run)
+    moment = at
+    for number in range(1, 4):
+        moment = _batch(history, run.run_id, number, moment, RunMode.DRY_RUN, 0, False)
+    history.audit.finish_run(
+        replace(
+            run,
+            finished_at=moment,
+            stop=Stop(StopReason.MAX_BATCHES_REACHED, "3 batch(es) done"),
+            batches=3,
+            window_outlook=SCHEDULE.outlook(moment),
+        )
+    )
+    history.runs += 1
+
+
+def _night(history: _History, night: int, opens: datetime, now: datetime) -> None:
+    rng = history.rng
+    begin = opens + timedelta(seconds=rng.randint(5, 90))
+    closes = opens + timedelta(hours=9)
+    alarm_at = 40 if night == 1 else None
+    abandoned = night == 2
+    if night == 3:
+        history.audit.abandon_unfinished(begin)
+    run = RunRecord(
+        _run_id(begin),
+        history.target.name,
+        RunMode.EXECUTE,
+        None,
+        begin,
+        f"postgresql:{LIST}",
+        window_outlook=SCHEDULE.outlook(begin),
+    )
+    history.audit.start_run(run)
+    history.runs += 1
+    moment, done, stop = begin, 0, None
+    while history.queue:
+        if moment >= closes:
+            stop = Stop(StopReason.WINDOW_CLOSED, "no operating window is open")
+            break
+        if moment >= now:
+            return
+        slow = alarm_at is not None and done >= alarm_at - 3
+        history.batch_number += 1
+        moment = _batch(
+            history, run.run_id, history.batch_number, moment, RunMode.EXECUTE, night, slow
+        )
+        done += 1
+        if alarm_at is not None and done == alarm_at:
+            stop = Stop(StopReason.APPLICATION_SLOW, "median response time 2140 ms > 1500 ms")
+            break
+        if abandoned and done == 60:
+            return
+        moment += timedelta(seconds=240 + rng.uniform(-5, 5))
+    if stop is None:
+        stop = Stop(StopReason.CANDIDATES_EXHAUSTED, "no pending candidate left")
+    history.audit.finish_run(
+        replace(
+            run,
+            finished_at=moment,
+            stop=stop,
+            batches=done,
+            window_outlook=SCHEDULE.outlook(moment),
+        )
+    )
+
+
+def _related(history: _History, at: datetime) -> None:
+    begin = at.replace(hour=21, minute=0, second=0, microsecond=0)
+    run = RunRecord(
+        _run_id(begin),
+        history.target.name,
+        RunMode.EXECUTE,
+        20,
+        begin,
+        f"postgresql:{LIST}",
+        window_outlook=SCHEDULE.outlook(begin),
+    )
+    history.audit.start_run(run)
+    history.runs += 1
+    moment = begin
+    done = 0
+    while done < 20 and history.queue:
+        history.batch_number += 1
+        moment = _batch(
+            history, run.run_id, history.batch_number, moment, RunMode.EXECUTE, 0, False
+        )
+        done += 1
+        moment += timedelta(seconds=60)
+    history.audit.finish_run(
+        replace(
+            run,
+            finished_at=moment,
+            stop=Stop(StopReason.MAX_BATCHES_REACHED, f"{done} batch(es) done"),
+            batches=done,
+            window_outlook=SCHEDULE.outlook(moment),
+        )
+    )
+
+
+def _batch(
+    history: _History,
+    run_id: str,
+    number: int,
+    start: datetime,
+    mode: RunMode,
+    night: int,
+    slow: bool,
+) -> datetime:
+    rng = history.rng
+    take = history.queue[:100]
+    partition = take[0][0]
+    take = [item for item in take if item[0] == partition]
+    ids = [CandidateId(cid) for _, cid in take]
+    template = history.target.document_id_template
+    statuses = [_status(rng) for _ in ids]
+    purged = tuple(
+        DocumentId(template.template.format(candidate_id=cid))
+        for cid, status in zip(ids, statuses, strict=True)
+        if status is OutcomeStatus.PURGED
+    )
+    discarded = tuple(
+        Discarded(
+            cid,
+            DocumentId(template.template.format(candidate_id=cid)),
+            DiscardKind.MISSING if status is OutcomeStatus.ABSENT else DiscardKind.INELIGIBLE,
+            "" if status is OutcomeStatus.ABSENT else "form: not in the purge list",
+        )
+        for cid, status in zip(ids, statuses, strict=True)
+        if status is not OutcomeStatus.PURGED
+    )
+    executed = mode is RunMode.EXECUTE
+    progress = night / max(history.days * 5 / 7, 1)
+    fetch = rng.uniform(1.6, 2.6)
+    purge_ms = rng.uniform(250, 450) * (1 + progress)
+    catch_up = (
+        rng.uniform(3, 6),
+        rng.uniform(4, 7) + 18 * progress + (30 if slow else 0),
+        rng.uniform(1.5, 3),
+    )
+    seconds = fetch + (purge_ms / 1000 + max(catch_up) if executed else 0) + rng.uniform(0.5, 1.5)
+    finish = start + timedelta(seconds=seconds)
+    before = _database(history)
+    if executed:
+        history.doc_count -= len(purged)
+        history.update_seq += rng.randint(20, 120)
+        history.purge_seq += len(purged)
+    after = _database(history)
+    latency = rng.uniform(140, 260) * (1 + 0.4 * progress) + (2000 if slow else 0)
+    record = BatchRecord(
+        run_id=run_id,
+        mode=mode,
+        partition=partition,
+        batch_number=number,
+        offset=None,
+        consumed=len(ids),
+        started_at=start,
+        finished_at=finish,
+        source_fingerprint=f"postgresql:{LIST}",
+        requested=tuple(ids),
+        purged=purged if executed else (),
+        discarded=discarded,
+        purge=(
+            PurgeOutcome(PurgeStatus.COMPLETED, 201, purge_ms, "")
+            if executed
+            else PurgeOutcome(PurgeStatus.SKIPPED_DRY_RUN, None, None, f"{len(purged)} eligible")
+        ),
+        database_before=before,
+        database_after=after,
+        catch_up=tuple(
+            IndexCatchUp(index, True, round(value, 2) if executed else 0.0, 0, 0)
+            for index, value in zip(INDEXES, catch_up, strict=True)
+        ),
+        health=HealthSnapshot(
+            taken_at=finish,
+            cluster=ClusterHealth(
+                NODES, NODES, tuple(NodeHealth(n, True, 1, 900, 2000) for n in NODES), ()
+            ),
+            application=ApplicationHealth(
+                samples=tuple(
+                    ProbeSample("/api/info", latency * rng.uniform(0.9, 1.1), True, "HTTP 200")
+                    for _ in range(3)
+                ),
+                sentinel_backlog=rng.randint(0, 40) + (300 if slow else 0),
+                version="5.3.3",
+            ),
+        ),
+        stop=None,
+        window="weeknights" if executed else None,
+        fetch_seconds=round(fetch, 3),
+    )
+    if executed:
+        history.source.record_outcomes(
+            history.target,
+            [
+                Outcome(cid, history.target.name, status, _reason(status), run_id, number, finish)
+                for cid, status in zip(ids, statuses, strict=True)
+            ],
+        )
+        history.settled.extend(
+            item
+            for item, status in zip(take, statuses, strict=True)
+            if status is not OutcomeStatus.SKIPPED
+        )
+        del history.queue[: len(take)]
+        history.batches += 1
+        history.purged += len(purged)
+    history.audit.append(record)
+    return finish
+
+
+def _status(rng: random.Random) -> OutcomeStatus:
+    draw = rng.random()
+    if draw < 0.86:
+        return OutcomeStatus.PURGED
+    if draw < 0.96:
+        return OutcomeStatus.ABSENT
+    return OutcomeStatus.SKIPPED
+
+
+def _reason(status: OutcomeStatus) -> str:
+    return "form: not in the purge list" if status is OutcomeStatus.SKIPPED else ""
+
+
+def _database(history: _History) -> DatabaseInfo:
+    return DatabaseInfo(
+        history.doc_count,
+        310_000,
+        SequenceNumber.parse(f"{history.update_seq}-g1AAAA"),
+        SequenceNumber.parse(f"{history.purge_seq}-g1AAAA"),
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
+    parser.add_argument("--dsn", required=True, help="connection string of a disposable database")
+    parser.add_argument("--schema", default="cht_purge")
+    parser.add_argument("--days", type=int, default=28)
+    args = parser.parse_args(argv)
+    with Database(args.dsn, args.schema) as database:
+        summary = load_demo(database, datetime.now(UTC), days=args.days)
+    print(f"demo history: {summary.runs} runs, {summary.batches} batches, {summary.purged} purged")
+
+
+if __name__ == "__main__":
+    main()

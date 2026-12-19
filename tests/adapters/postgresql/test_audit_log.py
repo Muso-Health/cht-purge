@@ -14,6 +14,7 @@ from cht_purge.application.ports import AuditLogBusyError
 from cht_purge.domain.audit import RunRecord
 from cht_purge.domain.identifiers import DocumentIdTemplate
 from cht_purge.domain.run import RunMode
+from cht_purge.domain.schedule import WindowSpan
 from cht_purge.domain.stop import Stop, StopReason
 from cht_purge.domain.targets import Target
 from tests.adapters.test_jsonl_audit import T0, full_record
@@ -152,3 +153,19 @@ def test_the_run_table_shows_how_each_run_ended(
     assert database.connection.execute("SELECT run_end FROM run").fetchone() == (None,)
     audit.finish_run(dataclasses.replace(run, finished_at=run.started_at, stop=stop))
     assert database.connection.execute("SELECT run_end FROM run").fetchone() == (end,)
+
+
+def test_the_window_outlook_is_kept_at_start_and_finish(audit: PostgresAuditLog) -> None:
+    opening = WindowSpan("night", T0, T0.replace(hour=23))
+    run = dataclasses.replace(started(), window_outlook=opening)
+    audit.start_run(run)
+    assert audit.last_run() == run
+    later = WindowSpan("night", T0.replace(hour=22), T0.replace(hour=23))
+    finished = dataclasses.replace(
+        run,
+        finished_at=T0.replace(hour=12),
+        stop=Stop(StopReason.WINDOW_CLOSED, ""),
+        window_outlook=later,
+    )
+    audit.finish_run(finished)
+    assert audit.last_run() == finished

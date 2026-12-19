@@ -8,6 +8,7 @@ CHT_PURGE_REQUIRE_POSTGRESQL set, as in CI, a missing database fails instead of 
 import os
 import uuid
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -20,6 +21,7 @@ try:
     from psycopg import sql
 
     from cht_purge.adapters.postgresql import Database, migrate
+    from cht_purge.adapters.postgresql.demo import load_demo
 
     HAVE_PSYCOPG = True
 except ImportError:  # pragma: no cover - the postgresql extra is not installed
@@ -60,3 +62,96 @@ def database(database_url: str, schema: str) -> Iterator[Any]:
 @pytest.fixture
 def connection(database: Any) -> Any:
     return database.connection
+
+
+SCALE_BATCHES = 150_000
+SCALE_CANDIDATES_PER_PARTITION = 5_000_000
+SCALE_SQL = """
+INSERT INTO candidate_list (name) VALUES ('big');
+INSERT INTO target (list, name, database, document_id_template)
+    VALUES ('big', 'document', 'medic', '{candidate_id}');
+INSERT INTO partition_size
+    SELECT 'big', y::text, %(per_partition)s FROM generate_series(2016, 2021) y;
+INSERT INTO outcome_count
+    SELECT 'big', 'document', y::text, s, %(per_partition)s / 10
+    FROM generate_series(2016, 2021) y, unnest(ARRAY['purged', 'absent', 'skipped']) s;
+INSERT INTO run (list, target, run_id, mode, started_at, finished_at, source_fingerprint,
+                 stop_reason, alert, batches, outlook_window, outlook_opens_at, outlook_closes_at)
+    SELECT 'big', 'document', 'r' || lpad(r::text, 6, '0'), 'execute',
+           start, start + interval '50 minutes', 'postgresql:big', 'window_closed', false, 100,
+           'nights', start, start + interval '50 minutes'
+    FROM generate_series(1, %(runs)s) r,
+         LATERAL (SELECT now() - (%(runs)s - r + 1) * interval '1 hour' AS start) s;
+ALTER TABLE batch DISABLE TRIGGER USER;
+INSERT INTO batch (list, target, run_id, batch_number, mode, partition, started_at, finished_at,
+                   requested, purged, discarded, consumed, purge_status, purge_latency_ms,
+                   fetch_seconds, doc_count_after, record, purged_total, consumed_total)
+    SELECT 'big', 'document', 'r' || lpad(((b - 1) / 100 + 1)::text, 6, '0'), b, 'execute',
+           '2019', at, at + interval '20 seconds', 100, 90, 10, 100, 'completed', 300, 2.0,
+           30000000 - b * 90, '{"database_after": {"doc_del_count": 5}}', 90 * b, 100 * b
+    FROM generate_series(1, %(batches)s) b,
+         LATERAL (SELECT now() - (%(runs)s - (b - 1) / 100) * interval '1 hour'
+                         + ((b - 1) %% 100) * interval '30 seconds' AS at) t
+    ORDER BY b;
+ALTER TABLE batch ENABLE TRIGGER USER;
+UPDATE run SET purged = 9000;
+UPDATE target SET purged_total = 90 * %(batches)s, consumed_total = 100 * %(batches)s;
+INSERT INTO batch_index_catch_up
+    SELECT list, target, run_id, batch_number, i, 3 + batch_number %% 7, true
+    FROM batch, unnest(ARRAY['view:medic', 'view:medic-client', 'nouveau:medic/contacts']) i;
+INSERT INTO health_snapshot
+    SELECT list, target, run_id, batch_number, finished_at, 180, 0, 4, 3, 0, 0, '{}'
+    FROM batch;
+ANALYZE;
+"""
+
+
+def _session_database(url: str, name: str) -> Iterator[Any]:
+    try:
+        with Database(url, name) as opened:
+            opened.run(lambda connection: migrate(connection, name))
+            yield opened
+    finally:
+        with psycopg.connect(url, autocommit=True) as connection:
+            connection.execute(
+                sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(name))
+            )
+
+
+@pytest.fixture(scope="session")
+def session_database_url() -> str:
+    if not HAVE_PSYCOPG:
+        _unavailable("psycopg is not installed (pip install -e '.[dev]')")
+    url = os.environ.get(DATABASE_URL_ENV, "")
+    if not url:
+        _unavailable(f"set {DATABASE_URL_ENV} to a disposable database")
+    return url
+
+
+@pytest.fixture(scope="session")
+def demo_database(session_database_url: str) -> Iterator[Any]:
+    """Generated purge history ending now, shared by the reporting tests."""
+    for opened in _session_database(session_database_url, f"demo_{uuid.uuid4().hex[:12]}"):
+        load_demo(
+            opened,
+            datetime.now(UTC),
+            days=8,
+            partitions={"2016": 30_000, "2017": 30_000, "2018": 30_000},
+        )
+        yield opened
+
+
+@pytest.fixture(scope="session")
+def scale_database(session_database_url: str) -> Iterator[Any]:
+    """Counters for 30 million candidates and hundreds of thousands of batch rows."""
+    for opened in _session_database(session_database_url, f"scale_{uuid.uuid4().hex[:12]}"):
+        parameters = {
+            "per_partition": SCALE_CANDIDATES_PER_PARTITION,
+            "batches": SCALE_BATCHES,
+            "runs": SCALE_BATCHES // 100,
+        }
+        with opened.connection.transaction():
+            for statement in SCALE_SQL.split(";\n"):
+                if statement.strip():
+                    opened.connection.execute(statement.encode(), parameters)
+        yield opened

@@ -10,6 +10,7 @@ from .health import HealthSnapshot
 from .identifiers import CandidateId, DocumentId
 from .indexes import DatabaseInfo, WatchedIndex
 from .run_mode import RunMode
+from .schedule import WindowSpan
 from .stop import Stop
 
 
@@ -79,3 +80,5 @@ class RunRecord:
     finished_at: datetime | None = None
     stop: Stop | None = None
     batches: int = 0
+    window_outlook: WindowSpan | None = None
+    """The operating window open when this was recorded, or else the next one."""

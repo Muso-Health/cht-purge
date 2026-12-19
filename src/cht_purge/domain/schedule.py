@@ -129,6 +129,18 @@ class WindowState:
 
 
 @dataclass(frozen=True)
+class WindowSpan:
+    """When a window is open: from ``opens_at`` (included) to ``closes_at`` (excluded)."""
+
+    name: str
+    opens_at: datetime
+    closes_at: datetime
+
+    def contains(self, moment: datetime) -> bool:
+        return self.opens_at <= moment < self.closes_at
+
+
+@dataclass(frozen=True)
 class Schedule:
     """Weekly windows in one time zone; exclusions override windows; the first window listed wins
     where windows overlap."""
@@ -146,6 +158,20 @@ class Schedule:
             window, end = match
             return WindowState(True, window, self._close(moment, end), None)
         return WindowState(False, None, None, self._next_opening(moment))
+
+    def outlook(self, moment: datetime) -> WindowSpan | None:
+        """The window open at ``moment`` from then on, or else the next one; None if none opens."""
+        state = self.at(moment)
+        if state.open:
+            assert state.window is not None
+            assert state.closes_at is not None
+            return WindowSpan(state.window.name, moment, state.closes_at)
+        if state.next_opens_at is None:
+            return None
+        upcoming = self.at(state.next_opens_at)
+        assert upcoming.window is not None
+        assert upcoming.closes_at is not None
+        return WindowSpan(upcoming.window.name, state.next_opens_at, upcoming.closes_at)
 
     def _local_day(self, moment: datetime) -> date:
         return moment.astimezone(self.zone).date()

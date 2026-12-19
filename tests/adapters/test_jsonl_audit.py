@@ -21,6 +21,7 @@ from cht_purge.domain.health import (
 from cht_purge.domain.identifiers import CandidateId, DocumentId, SequenceNumber
 from cht_purge.domain.indexes import DatabaseInfo, WatchedIndex
 from cht_purge.domain.run import RunMode
+from cht_purge.domain.schedule import WindowSpan
 from cht_purge.domain.stop import Stop, StopReason
 
 T0 = datetime(2026, 3, 1, 9, 0, tzinfo=UTC)
@@ -164,7 +165,10 @@ def test_runs_are_recorded_and_the_latest_state_wins(tmp_path: Path) -> None:
     log.start_run(started)
     assert log.last_run() == started
     alert = Stop(StopReason.NODE_MISSING, "node2")
-    finished = dataclasses.replace(started, finished_at=T0.replace(minute=5), stop=alert, batches=0)
+    outlook = WindowSpan("night", T0.replace(minute=5), T0.replace(hour=23))
+    finished = dataclasses.replace(
+        started, finished_at=T0.replace(minute=5), stop=alert, batches=0, window_outlook=outlook
+    )
     log.finish_run(finished)
     assert JsonlAuditLog(log.path).runs() == (finished,)
     assert [a.stop for a in log.recent_alerts(5)] == [alert]

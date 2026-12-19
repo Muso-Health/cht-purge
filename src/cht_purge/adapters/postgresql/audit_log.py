@@ -14,6 +14,7 @@ from cht_purge.application.ports import AuditLogBusyError
 from cht_purge.domain.audit import BatchRecord, RunRecord
 from cht_purge.domain.progress import Alert
 from cht_purge.domain.run import RunMode
+from cht_purge.domain.schedule import WindowSpan
 from cht_purge.domain.stop import Stop, StopReason, abandoned
 
 from .connection import Connection
@@ -22,12 +23,21 @@ from .errors import record_keeping
 
 _RUN_COLUMNS = (
     "run_id, mode, max_batches, started_at, source_fingerprint,"
-    " finished_at, stop_reason, stop_detail, batches"
+    " finished_at, stop_reason, stop_detail, batches,"
+    " outlook_window, outlook_opens_at, outlook_closes_at"
 )
 
 
 def _stop(reason: str | None, detail: str | None) -> Stop | None:
     return None if reason is None else Stop(StopReason(reason), detail or "")
+
+
+def _outlook(span: WindowSpan | None) -> dict[str, Any]:
+    return {
+        "window": span.name if span else None,
+        "opens_at": span.opens_at if span else None,
+        "closes_at": span.closes_at if span else None,
+    }
 
 
 class PostgresAuditLog:
@@ -40,7 +50,8 @@ class PostgresAuditLog:
         return {"list": self._list, "target": self._target}
 
     def _run(self, row: tuple[Any, ...]) -> RunRecord:
-        run_id, mode, max_batches, started, fingerprint, finished, reason, detail, batches = row
+        run_id, mode, max_batches, started, fingerprint, finished, reason, detail, batches = row[:9]
+        window, opens_at, closes_at = row[9:]
         return RunRecord(
             run_id=run_id,
             target=self._target,
@@ -51,16 +62,20 @@ class PostgresAuditLog:
             finished_at=finished,
             stop=_stop(reason, detail),
             batches=batches,
+            window_outlook=WindowSpan(window, opens_at, closes_at) if window else None,
         )
 
     @record_keeping
     def start_run(self, run: RunRecord) -> None:
         self._execute(
             "INSERT INTO run (list, target, run_id, mode, max_batches, started_at,"
-            " source_fingerprint) VALUES (%(list)s, %(target)s, %(run_id)s, %(mode)s,"
-            " %(max_batches)s, %(started_at)s, %(fingerprint)s) ON CONFLICT DO NOTHING",
+            " source_fingerprint, outlook_window, outlook_opens_at, outlook_closes_at)"
+            " VALUES (%(list)s, %(target)s, %(run_id)s, %(mode)s,"
+            " %(max_batches)s, %(started_at)s, %(fingerprint)s, %(window)s, %(opens_at)s,"
+            " %(closes_at)s) ON CONFLICT DO NOTHING",
             {
                 **self._key(),
+                **_outlook(run.window_outlook),
                 "run_id": run.run_id,
                 "mode": run.mode.value,
                 "max_batches": run.max_batches,
@@ -73,10 +88,13 @@ class PostgresAuditLog:
     def finish_run(self, run: RunRecord) -> None:
         self._execute(
             "UPDATE run SET finished_at = %(finished_at)s, stop_reason = %(reason)s,"
-            " stop_detail = %(detail)s, alert = %(alert)s, batches = %(batches)s"
+            " stop_detail = %(detail)s, alert = %(alert)s, batches = %(batches)s,"
+            " outlook_window = %(window)s, outlook_opens_at = %(opens_at)s,"
+            " outlook_closes_at = %(closes_at)s"
             " WHERE list = %(list)s AND target = %(target)s AND run_id = %(run_id)s",
             {
                 **self._key(),
+                **_outlook(run.window_outlook),
                 "run_id": run.run_id,
                 "finished_at": run.finished_at,
                 "reason": run.stop.reason.value if run.stop else None,

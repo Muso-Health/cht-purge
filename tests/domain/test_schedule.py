@@ -16,6 +16,7 @@ from cht_purge.domain.schedule import (
     Weekday,
     WhenClosed,
     Window,
+    WindowSpan,
     gate,
 )
 from cht_purge.domain.stop import Stop, StopReason
@@ -205,3 +206,29 @@ class TestGate:
         )
         assert isinstance(decision, Stop)
         assert decision.reason is StopReason.MAX_DURATION_REACHED
+
+
+class TestOutlook:
+    def test_inside_a_window_it_is_the_rest_of_that_window(self) -> None:
+        moment = paris(2026, 3, 2, 23)  # Monday night
+        assert schedule().outlook(moment) == WindowSpan("night", moment, paris(2026, 3, 3, 6))
+
+    def test_outside_it_is_the_next_window(self) -> None:
+        moment = paris(2026, 3, 2, 12)  # Monday noon
+        assert schedule().outlook(moment) == WindowSpan(
+            "night", paris(2026, 3, 2, 22), paris(2026, 3, 3, 6)
+        )
+
+    def test_exclusions_shorten_and_skip_windows(self) -> None:
+        holiday = DateExclusion(date(2026, 3, 2))
+        assert schedule(holiday).outlook(paris(2026, 3, 2, 12)) == WindowSpan(
+            "night", paris(2026, 3, 3, 0), paris(2026, 3, 3, 6)
+        )
+
+    def test_none_when_no_window_ever_opens(self) -> None:
+        assert schedule(windows=()).outlook(paris(2026, 3, 2, 12)) is None
+
+    def test_a_span_contains_its_start_but_not_its_end(self) -> None:
+        span = WindowSpan("night", paris(2026, 3, 2, 22), paris(2026, 3, 3, 6))
+        assert span.contains(paris(2026, 3, 2, 22))
+        assert not span.contains(paris(2026, 3, 3, 6))
