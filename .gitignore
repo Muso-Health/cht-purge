@@ -1,0 +1,35 @@
+# Credentials and local environment
+*.env
+.env*
+!.env.example
+analyse/ML/
+
+# Virtual environments and IDE
+.venv/
+venv/
+.idea/
+.vscode/
+
+# Data dumps, candidate lists and audit logs
+data/
+audit/
+*.csv
+*.jsonl
+*.json.gz
+*dump*.json
+dbs_info.json
+!tests/**/*.csv
+!tests/**/*.jsonl
+
+# Python caches and build output
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
