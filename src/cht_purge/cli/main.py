@@ -7,8 +7,9 @@ import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 
 import httpx
 
@@ -21,6 +22,7 @@ from cht_purge.application.ports import AuditLogBusyError, Clock
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WhenClosed
 from cht_purge.domain.stop import RunEnd, run_end
+from cht_purge.domain.verification import SampleSpec, VerificationScope
 
 from . import composition, render
 from .config import (
@@ -117,7 +119,43 @@ def _parser() -> argparse.ArgumentParser:
         help="outside operating windows: stop (default, for an external scheduler) "
         "or wait for the next window",
     )
+    _verify_parser(commands, common)
     return parser
+
+
+def _verify_parser(commands: Any, common: argparse.ArgumentParser) -> None:
+    verify = commands.add_parser(
+        "verify",
+        parents=[common],
+        help="check that purged candidates are still absent (read-only)",
+    )
+    verify.add_argument(
+        "--partition", action="append", default=[], help="only this partition (repeatable)"
+    )
+    verify.add_argument(
+        "--purged-after", help="only candidates purged at or after this ISO 8601 time"
+    )
+    verify.add_argument("--purged-before", help="only candidates purged before this ISO 8601 time")
+    sample = verify.add_mutually_exclusive_group()
+    sample.add_argument("--sample-size", type=int, help="check a random sample of about N")
+    sample.add_argument("--sample-percent", type=float, help="check a random P%% of the scope")
+    verify.add_argument(
+        "--new-pass",
+        action="store_true",
+        help="start a new pass even if one of the same scope is open or complete",
+    )
+    verify.add_argument(
+        "--max-batches",
+        type=_batch_limit,
+        default=None,
+        help="stop after this many checks, or 'unlimited' (default)",
+    )
+    verify.add_argument(
+        "--when-closed",
+        choices=[w.value for w in WhenClosed],
+        default=WhenClosed.STOP.value,
+        help="outside operating windows: stop (default) or wait for the next window",
+    )
 
 
 @dataclass(frozen=True)
@@ -288,6 +326,55 @@ def _run(context: _Context) -> int:
     return code
 
 
+def _moment(option: str, value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        raise ConfigError(f"{option}: {value!r} is not an ISO 8601 time") from None
+
+
+def _scope(args: argparse.Namespace) -> VerificationScope:
+    after = _moment("--purged-after", args.purged_after)
+    before = _moment("--purged-before", args.purged_before)
+    try:
+        sample = None
+        if args.sample_size is not None or args.sample_percent is not None:
+            sample = SampleSpec(percent=args.sample_percent, size=args.sample_size)
+        return VerificationScope(tuple(args.partition), after, before, sample)
+    except ValueError as error:
+        raise ConfigError(str(error)) from None
+
+
+def _verify(context: _Context) -> int:
+    args, config, say = context.args, context.config, context.say
+    if not isinstance(config.candidates, PostgresqlCandidatesConfig):
+        raise ConfigError("verify needs candidates of type postgresql")
+    scope = _scope(args)
+    read_credentials(config.instance, context.environ)
+    say(f"verification (read-only): {render.scope_line(scope)}")
+    with (
+        composition.bookkeeping(config, context.environ) as books,
+        composition.remote(config, context.environ, context.transport) as ports,
+    ):
+        verifier = composition.verify_purged(config, books, ports, context.clock)
+        report = verifier.execute(
+            scope,
+            new_pass=args.new_pass,
+            max_batches=args.max_batches,
+            on_batch=context.output.verification_batch,
+            when_closed=WhenClosed(args.when_closed),
+            on_wait=lambda moment: say(render.waiting_line(moment)),
+        )
+    if report.resumed and report.verification is not None:
+        say(f"resuming pass {report.verification.pass_id}")
+    end = None if report.already_complete else run_end(report.stop)
+    code = EXIT_OK if end is None else _EXIT_OF_END[end]
+    context.output.verification_stopped(report, end, code)
+    return code
+
+
 _COMMANDS: dict[str, Callable[[_Context], int]] = {
     "validate": _validate,
     "check-config": _check_config,
@@ -298,6 +385,7 @@ _COMMANDS: dict[str, Callable[[_Context], int]] = {
     "status": _status,
     "health": _health,
     "run": _run,
+    "verify": _verify,
 }
 
 

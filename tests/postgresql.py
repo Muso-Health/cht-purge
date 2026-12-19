@@ -67,6 +67,8 @@ def connection(database: Any) -> Any:
 
 SCALE_BATCHES = 150_000
 SCALE_CANDIDATES_PER_PARTITION = 5_000_000
+SCALE_PASSES = 200
+SCALE_VERIFICATION_BATCHES = 120_000
 SCALE_SQL = """
 INSERT INTO candidate_list (name) VALUES ('big');
 INSERT INTO target (list, name, database, document_id_template)
@@ -103,6 +105,37 @@ INSERT INTO batch_index_catch_up
 INSERT INTO health_snapshot
     SELECT list, target, run_id, batch_number, finished_at, 180, 0, 4, 3, 0, 0, '{}'
     FROM batch;
+INSERT INTO verification_pass (list, target, pass_id, scope_key, started_at, finished_at,
+                               batches, checked, reappeared, repaired, cursor_partition,
+                               cursor_position)
+    SELECT 'big', 'document', 'p' || lpad(p::text, 4, '0'), 'partitions=*;sample=all',
+           now() - (%(passes)s - p + 1) * interval '6 hours',
+           now() - (%(passes)s - p + 1) * interval '6 hours' + interval '5 hours',
+           %(verification_batches)s / %(passes)s,
+           500 * (%(verification_batches)s / %(passes)s), 500, 250, '2021', 'z'
+    FROM generate_series(1, %(passes)s) p;
+INSERT INTO verification_run (list, target, run_id, pass_id, started_at, finished_at,
+                              stop_reason, checked, reappeared)
+    SELECT list, target, 'v' || pass_id, pass_id, started_at, finished_at,
+           'candidates_exhausted', checked, reappeared
+    FROM verification_pass WHERE list = 'big';
+INSERT INTO verification_count
+    SELECT 'big', 'document', 'p' || lpad(p::text, 4, '0'), y::text, 1000, 80
+    FROM generate_series(1, %(passes)s) p, generate_series(2016, 2021) y;
+INSERT INTO verification_batch (list, target, pass_id, batch_number, run_id, partition,
+                                started_at, finished_at, checked, reappeared, check_seconds,
+                                check_method, cursor_partition, cursor_position,
+                                median_latency_ms, sentinel_backlog)
+    SELECT 'big', 'document', pass_id, n, 'v' || pass_id, '2019',
+           started_at + n * interval '10 seconds', started_at + n * interval '10 seconds'
+               + interval '1 second', 500, 2, 0.6, 'bulk', '2019', lpad(n::text, 8, '0'), 150, 3
+    FROM verification_pass, generate_series(1, %(verification_batches)s / %(passes)s) n
+    WHERE list = 'big';
+INSERT INTO verification_finding (list, target, pass_id, candidate_id, partition, document_id,
+                                  revision, deleted, found_at, run_id)
+    SELECT 'big', 'document', pass_id, 'c' || n, '2019', 'c' || n, '3-x', false,
+           started_at + n * interval '1 second', 'v' || pass_id
+    FROM verification_pass, generate_series(1, 500) n WHERE list = 'big';
 ANALYZE;
 """
 
@@ -150,6 +183,8 @@ def scale_database(session_database_url: str) -> Iterator[Any]:
             "per_partition": SCALE_CANDIDATES_PER_PARTITION,
             "batches": SCALE_BATCHES,
             "runs": SCALE_BATCHES // 100,
+            "passes": SCALE_PASSES,
+            "verification_batches": SCALE_VERIFICATION_BATCHES,
         }
         with opened.connection.transaction():
             for statement in SCALE_SQL.split(";\n"):

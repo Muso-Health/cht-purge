@@ -1,12 +1,14 @@
 from datetime import UTC, datetime, timedelta
 
 from cht_purge.application.ports import UnexpectedResponseError
+from cht_purge.application.use_cases import ReportStatus
 from cht_purge.domain.batch import BatchSize
 from cht_purge.domain.health import ProbeSample
 from cht_purge.domain.pace import Pace
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import Schedule, TimeRange, Weekday, Window
 from cht_purge.domain.stop import StopReason
+from cht_purge.domain.verification import VerificationScope
 
 from .world import VIEW, World, eligible, settings
 
@@ -75,6 +77,16 @@ class TestCheckHealth:
 
 
 class TestReportStatus:
+    def test_shows_the_last_verification_pass_when_records_are_kept(self) -> None:
+        world = World()
+        world.runner().execute(RunMode.EXECUTE, max_batches=None)
+        assert world.status().execute().last_verification is None
+        report = world.verifier().execute(VerificationScope())
+        status = ReportStatus(
+            world.source, world.audit, world.clock, world.config, world.verification_log
+        ).execute()
+        assert status.last_verification == report.verification
+
     def test_progress_per_partition(self) -> None:
         world = World(documents=[eligible("a"), eligible("b")])
         world.runner().execute(RunMode.EXECUTE, max_batches=2)

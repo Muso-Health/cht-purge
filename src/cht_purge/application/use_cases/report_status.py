@@ -2,10 +2,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from cht_purge.application.ports import AuditLog, CandidateSource, Clock
+from cht_purge.application.ports import AuditLog, CandidateSource, Clock, VerificationLog
 from cht_purge.application.settings import PurgeSettings
 from cht_purge.domain.progress import RATE_WINDOW_BATCHES, StatusSummary, summarize
 from cht_purge.domain.schedule import WindowState
+from cht_purge.domain.verification import VerificationPass
 
 
 @dataclass(frozen=True)
@@ -13,12 +14,20 @@ class StatusReport:
     summary: StatusSummary
     source_matches_checkpoint: bool
     window: WindowState | None
+    last_verification: VerificationPass | None = None
+    verification_kept: bool = False
 
 
 class ReportStatus:
     def __init__(
-        self, source: CandidateSource, audit: AuditLog, clock: Clock, settings: PurgeSettings
+        self,
+        source: CandidateSource,
+        audit: AuditLog,
+        clock: Clock,
+        settings: PurgeSettings,
+        verification: VerificationLog | None = None,
     ) -> None:
+        self._verification = verification
         self._source = source
         self._clock = clock
         self._audit = audit
@@ -37,4 +46,6 @@ class ReportStatus:
             summary=summary,
             source_matches_checkpoint=recorded in (None, self._source.fingerprint()),
             window=schedule.at(self._clock.now()) if schedule else None,
+            last_verification=self._verification.last_pass() if self._verification else None,
+            verification_kept=self._verification is not None,
         )

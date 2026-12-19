@@ -13,6 +13,7 @@ from cht_purge.domain.identifiers import CandidateId
 from cht_purge.domain.outcomes import Outcome, OutcomeStatus
 from cht_purge.domain.progress import PartitionProgress
 from cht_purge.domain.targets import Target
+from cht_purge.domain.verification import CheckSlice, Sampling, VerificationScope
 
 from .connection import Connection
 from .database import Database
@@ -70,6 +71,30 @@ _RECORD: LiteralString = """
     ON CONFLICT (list, target, partition, status)
     DO UPDATE SET n = outcome_count.n + excluded.n
 """
+
+
+# One partition at a time, in index order; the filters are checked row by row as the index is
+# read, so a slice costs its rows plus the purged candidates it passes over.
+_PURGED: LiteralString = (
+    "SELECT o.candidate_id, p.status FROM outcome o"
+    " LEFT JOIN LATERAL (SELECT status FROM outcome q WHERE q.list = o.list"
+    " AND q.target = %(requires)s AND q.candidate_id = o.candidate_id) p ON true"
+    " WHERE o.list = %(list)s AND o.target = %(target)s AND o.partition = %(partition)s"
+    " AND o.candidate_id > %(position)s AND o.status = 'purged'"
+    " AND (%(after)s::timestamptz IS NULL OR o.recorded_at >= %(after)s)"
+    " AND (%(before)s::timestamptz IS NULL OR o.recorded_at < %(before)s)"
+    " AND (%(threshold)s::bigint IS NULL"
+    " OR hashtextextended(o.candidate_id, %(seed)s) < %(threshold)s)"
+    " ORDER BY o.candidate_id LIMIT %(limit)s"
+)
+
+
+def sample_threshold(sampling: Sampling | None) -> int | None:
+    """A candidate is sampled when hashtextextended(id, seed), a signed 64-bit value, is below
+    this threshold; ``None`` when every candidate is."""
+    if sampling is None or sampling.fraction >= 1:
+        return None
+    return int(sampling.fraction * 2**64) - 2**63
 
 
 def _query(template: LiteralString, strict: bool) -> bytes:
@@ -233,6 +258,65 @@ class PostgresCandidateSource:
                 (self._list, target.name),
             ).fetchall()
             return tuple(PartitionProgress(*row) for row in rows)
+
+        return self._database.run(work)
+
+    @unexpected
+    def purged_population(self, target: Target, partitions: tuple[str, ...]) -> int:
+        row = self._database.run(
+            lambda connection: connection.execute(
+                "SELECT coalesce(sum(n), 0) FROM outcome_count WHERE list = %s AND target = %s"
+                " AND status = 'purged' AND (cardinality(%s::text[]) = 0 OR partition = ANY(%s))",
+                (self._list, target.name, list(partitions), list(partitions)),
+            ).fetchone()
+        )
+        return int(row[0]) if row else 0
+
+    @unexpected
+    def next_purged(
+        self,
+        target: Target,
+        scope: VerificationScope,
+        sampling: Sampling | None,
+        after: CandidateCursor | None,
+        limit: int,
+    ) -> CheckSlice | None:
+        def work(connection: Connection) -> CheckSlice | None:
+            known = connection.execute(
+                "SELECT partition FROM partition_size WHERE list = %s ORDER BY partition",
+                (self._list,),
+            ).fetchall()
+            partitions = [str(row[0]) for row in known]
+            if scope.partitions:
+                partitions = [p for p in partitions if p in scope.partitions]
+            if after is not None:
+                partitions = [p for p in partitions if p >= after.partition]
+            parameters: dict[str, Any] = {
+                "list": self._list,
+                "target": target.name,
+                "requires": target.requires,
+                "after": scope.purged_after,
+                "before": scope.purged_before,
+                "seed": sampling.seed if sampling else 0,
+                "threshold": sample_threshold(sampling),
+                "limit": limit,
+            }
+            for partition in partitions:
+                parameters["partition"] = partition
+                same = after is not None and partition == after.partition
+                parameters["position"] = after.position if after is not None and same else ""
+                rows = connection.execute(_PURGED, parameters).fetchall()
+                if rows:
+                    candidates = tuple(
+                        Candidate(
+                            CandidateId(candidate_id),
+                            partition,
+                            prerequisite=OutcomeStatus(status) if status else None,
+                        )
+                        for candidate_id, status in rows
+                    )
+                    return CheckSlice(candidates, CandidateCursor(partition, candidates[-1].id))
+            return None
 
         return self._database.run(work)
 

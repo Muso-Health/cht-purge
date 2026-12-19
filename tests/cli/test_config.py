@@ -5,12 +5,14 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from cht_purge.application.settings import VerificationSettings
 from cht_purge.cli.config import (
     ConfigError,
     JsonlAuditConfig,
     PostgresqlAuditConfig,
     PostgresqlCandidatesConfig,
     PostgresqlConfig,
+    VerificationConfig,
     load_config,
     read_credentials,
     read_database_password,
@@ -397,3 +399,31 @@ class TestPostgresql:
         assert read_dsn(config, {"PURGE_DATABASE_URL": "postgresql://x"}) == "postgresql://x"
         with pytest.raises(ConfigError, match="PURGE_DATABASE_URL is not set"):
             read_dsn(config, {})
+
+
+class TestVerificationSection:
+    def test_defaults(self, tmp_path: Path) -> None:
+        config = load(tmp_path, config_data())
+        assert config.verification == VerificationConfig(VerificationSettings(500, 2.0), "auto")
+
+    def test_values(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["verification"] = {
+            "check_size": 1000,
+            "pause_seconds": 0.5,
+            "presence_check": "per_document",
+        }
+        config = load(tmp_path, data)
+        assert config.verification == VerificationConfig(
+            VerificationSettings(1000, 0.5), "per_document"
+        )
+
+    def test_bounds_and_choices(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["verification"] = {"check_size": 1001, "presence_check": "maybe", "extra": 1}
+        with pytest.raises(ConfigError) as raised:
+            load(tmp_path, data)
+        message = str(raised.value)
+        assert "verification.check_size: must be between 1 and 1000" in message
+        assert "verification.presence_check: must be one of auto, bulk, per_document" in message
+        assert "verification.extra: unknown key" in message

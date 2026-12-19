@@ -11,7 +11,7 @@ import dataclasses
 import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 
 from .audit import BatchRecord
@@ -58,9 +58,13 @@ class VerificationScope:
         if any(not p for p in self.partitions):
             raise ValueError("a partition name must not be empty")
         object.__setattr__(self, "partitions", tuple(sorted(set(self.partitions))))
-        for moment in (self.purged_after, self.purged_before):
-            if moment is not None and moment.tzinfo is None:
+        for name in ("purged_after", "purged_before"):
+            moment = getattr(self, name)
+            if moment is None:
+                continue
+            if moment.tzinfo is None:
                 raise ValueError("scope times need a time zone")
+            object.__setattr__(self, name, moment.astimezone(UTC))
         if (
             self.purged_after is not None
             and self.purged_before is not None

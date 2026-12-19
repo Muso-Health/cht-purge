@@ -15,17 +15,25 @@ from cht_purge.adapters.couchdb3 import (
     CouchDB3ClusterHealth,
     CouchDB3DocumentStore,
     CouchDB3IndexMonitor,
+    PresenceCheckMode,
 )
 from cht_purge.adapters.csv_source import CsvCandidateSource
 from cht_purge.adapters.http import JsonHttp, make_client
 from cht_purge.adapters.jsonl_audit import JsonlAuditLog
-from cht_purge.application.ports import AuditLog, CandidateSource, Clock
+from cht_purge.application.ports import (
+    AuditLog,
+    CandidateSource,
+    Clock,
+    VerificationLog,
+    VerificationSource,
+)
 from cht_purge.application.use_cases import (
     CheckHealth,
     ExecuteNextBatch,
     PlanRun,
     ReportStatus,
     RunUntilStopped,
+    VerifyPurged,
 )
 
 from .config import (
@@ -80,6 +88,8 @@ class Bookkeeping:
     source: CandidateSource
     audit: AuditLog
     description: str
+    verification: VerificationLog | None = None
+    purged: VerificationSource | None = None
 
 
 def _csv(config: Config, options: CsvCandidatesConfig) -> Bookkeeping:
@@ -115,7 +125,13 @@ def bookkeeping(
             source.register(target)
         audit = adapters.PostgresAuditLog(database, options.list, target.name)
         schema = config.postgresql.schema if config.postgresql else ""
-        yield Bookkeeping(source, audit, f"postgresql schema {schema}, list {options.list}")
+        yield Bookkeeping(
+            source,
+            audit,
+            f"postgresql schema {schema}, list {options.list}",
+            adapters.PostgresVerificationLog(database, options.list, target.name),
+            source,
+        )
 
 
 def plan_run(config: Config, books: Bookkeeping, clock: Clock) -> PlanRun:
@@ -123,7 +139,7 @@ def plan_run(config: Config, books: Bookkeeping, clock: Clock) -> PlanRun:
 
 
 def report_status(config: Config, books: Bookkeeping, clock: Clock) -> ReportStatus:
-    return ReportStatus(books.source, books.audit, clock, config.settings)
+    return ReportStatus(books.source, books.audit, clock, config.settings, books.verification)
 
 
 @dataclass(frozen=True)
@@ -152,7 +168,9 @@ def remote(
         http = JsonHttp(client)
         database = config.settings.database
         yield Remote(
-            store=CouchDB3DocumentStore(http, database),
+            store=CouchDB3DocumentStore(
+                http, database, PresenceCheckMode(config.verification.presence_check)
+            ),
             monitor=CouchDB3IndexMonitor(http, database),
             cluster=CouchDB3ClusterHealth(http),
             application=CHTApplicationHealth(
@@ -188,4 +206,21 @@ def run_until_stopped(
         books.audit,
         clock,
         settings,
+    )
+
+
+def verify_purged(config: Config, books: Bookkeeping, ports: Remote, clock: Clock) -> VerifyPurged:
+    if books.verification is None or books.purged is None:
+        raise ConfigError("verify needs candidates of type postgresql")
+    return VerifyPurged(
+        books.purged,
+        ports.store,
+        books.verification,
+        books.audit,
+        check_health(config, ports, clock),
+        ports.cluster,
+        ports.application,
+        clock,
+        config.settings,
+        config.verification.settings,
     )

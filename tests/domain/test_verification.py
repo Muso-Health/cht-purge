@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -261,3 +261,11 @@ class TestCheckSlice:
             CheckSlice(candidates("a") + candidates("b", partition="2020"), cursor)
         with pytest.raises(ValueError, match="between"):
             CheckSlice((), cursor)
+
+
+def test_scope_times_are_kept_in_utc() -> None:
+    local = datetime(2026, 3, 1, 12, 0, tzinfo=timezone(timedelta(hours=3)))
+    scope = VerificationScope(purged_after=local)
+    assert scope.purged_after is not None
+    assert scope.purged_after.utcoffset() == timedelta(0)
+    assert scope.key == VerificationScope(purged_after=local.astimezone(UTC)).key

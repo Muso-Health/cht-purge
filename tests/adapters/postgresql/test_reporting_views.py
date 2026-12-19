@@ -37,8 +37,23 @@ REPORTING_VIEWS = (
     "report_runs",
     "report_stops",
     "report_target_status",
+    "report_verification_passes",
+    "report_verification_partitions",
+    "report_reappeared",
+    "report_verification_checks",
+    "report_verification_runs",
+    "report_verification_status",
 )
-LARGE_TABLES = {"candidate", "outcome", "batch", "batch_index_catch_up", "health_snapshot"}
+LARGE_TABLES = {
+    "candidate",
+    "outcome",
+    "batch",
+    "batch_index_catch_up",
+    "health_snapshot",
+    "verification_batch",
+    "verification_finding",
+    "verification_count",
+}
 NEVER_READ = {"candidate", "outcome", "candidate_import"}
 
 
@@ -334,6 +349,27 @@ SCALE_QUERIES = {
         "SELECT * FROM report_runs WHERE list = 'big' AND target = 'document'"
         " AND started_at BETWEEN now() - interval '2 days' AND now()"
     ),
+    "report_verification_passes": (
+        "SELECT * FROM report_verification_passes WHERE list = 'big' AND target = 'document'"
+        " AND started_at BETWEEN now() - interval '7 days' AND now()"
+    ),
+    "report_verification_partitions": (
+        "SELECT * FROM report_verification_partitions WHERE list = 'big' AND target = 'document'"
+        " AND pass_id = (SELECT last_pass_id FROM report_verification_status"
+        " WHERE list = 'big' AND target = 'document')"
+    ),
+    "report_verification_runs": (
+        "SELECT * FROM report_verification_runs WHERE list = 'big' AND target = 'document'"
+        " AND started_at BETWEEN now() - interval '7 days' AND now()"
+    ),
+    "report_verification_status": "SELECT * FROM report_verification_status WHERE list = 'big'",
+    **{
+        view: (
+            f"SELECT * FROM {view} WHERE list = 'big' AND target = 'document'"
+            " AND time BETWEEN now() - interval '2 days' AND now()"
+        )
+        for view in ("report_reappeared", "report_verification_checks")
+    },
 }
 
 

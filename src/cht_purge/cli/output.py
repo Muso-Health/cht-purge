@@ -14,8 +14,10 @@ from typing import Any, Protocol, TextIO
 from cht_purge.adapters.audit_codec import encode
 from cht_purge.application.use_cases.check_health import HealthReport
 from cht_purge.application.use_cases.run_until_stopped import RunReport
+from cht_purge.application.use_cases.verify_purged import VerificationReport
 from cht_purge.domain.audit import BatchRecord
 from cht_purge.domain.stop import RunEnd
+from cht_purge.domain.verification import VerificationBatch
 
 from . import render
 
@@ -33,6 +35,12 @@ class Output(Protocol):
     def stopped(self, report: RunReport, end: RunEnd, exit_code: int) -> None: ...
 
     def health(self, report: HealthReport) -> None: ...
+
+    def verification_batch(self, batch: VerificationBatch) -> None: ...
+
+    def verification_stopped(
+        self, report: VerificationReport, end: RunEnd | None, exit_code: int
+    ) -> None: ...
 
     def warning(self, message: str) -> None: ...
 
@@ -62,6 +70,15 @@ class TextOutput:
 
     def health(self, report: HealthReport) -> None:
         for text in render.health(report):
+            self.line(text)
+
+    def verification_batch(self, batch: VerificationBatch) -> None:
+        self.line(render.verification_batch_line(batch))
+
+    def verification_stopped(
+        self, report: VerificationReport, end: RunEnd | None, exit_code: int
+    ) -> None:
+        for text in render.verification_summary(report):
             self.line(text)
 
     def warning(self, message: str) -> None:
@@ -113,6 +130,55 @@ class JsonOutput:
             " | ".join(render.health(report)),
             healthy=report.healthy,
             stops=[{"reason": s.reason.value, "detail": s.detail} for s in report.stops],
+        )
+
+    def verification_batch(self, batch: VerificationBatch) -> None:
+        reappeared = batch.reappeared
+        self._emit(
+            self._out,
+            "WARNING" if reappeared else "INFO",
+            "verification_batch",
+            render.verification_batch_line(batch),
+            pass_id=batch.pass_id,
+            run_id=batch.run_id,
+            partition=batch.partition,
+            checked=len(batch.findings),
+            reappeared=[
+                {
+                    "candidate_id": f.candidate_id,
+                    "document_id": f.document_id,
+                    "revision": f.revision,
+                    "deleted": f.deleted,
+                }
+                for f in reappeared
+            ],
+            check_seconds=batch.check_seconds,
+            check_method=batch.check_method,
+            stop_reason=batch.stop.reason.value if batch.stop else None,
+        )
+
+    def verification_stopped(
+        self, report: VerificationReport, end: RunEnd | None, exit_code: int
+    ) -> None:
+        verification, stop = report.verification, report.stop
+        self._emit(
+            self._out,
+            "ERROR" if end is RunEnd.ALARM else "NOTICE",
+            "verification_stopped",
+            " ".join(render.verification_summary(report)),
+            pass_id=verification.pass_id if verification else None,
+            run_id=report.run_id,
+            scope=verification.scope.key if verification else None,
+            complete=bool(verification and verification.complete),
+            already_complete=report.already_complete,
+            end=end.value if end else None,
+            stop_reason=stop.reason.value if stop else None,
+            stop_detail=stop.detail if stop else None,
+            checked=verification.checked if verification else 0,
+            reappeared=verification.reappeared if verification else 0,
+            open_reappeared=verification.open_reappeared if verification else 0,
+            abandoned_runs=list(report.abandoned),
+            exit_code=exit_code,
         )
 
     def warning(self, message: str) -> None:

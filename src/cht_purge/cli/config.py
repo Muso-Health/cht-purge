@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, tzinfo
 from functools import partial
 from pathlib import Path
@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 
-from cht_purge.application.settings import PurgeSettings
+from cht_purge.application.settings import PurgeSettings, VerificationSettings
 from cht_purge.domain.batch import MAX_BATCH_SIZE, BatchSize
 from cht_purge.domain.eligibility import (
     DateBefore,
@@ -39,6 +39,7 @@ from cht_purge.domain.schedule import (
     Window,
 )
 from cht_purge.domain.targets import Target
+from cht_purge.domain.verification import MAX_CHECK_SIZE
 
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -110,6 +111,15 @@ class ProbeConfig:
     probes_per_path: int
 
 
+PRESENCE_CHECKS = ("auto", "bulk", "per_document")
+
+
+@dataclass(frozen=True)
+class VerificationConfig:
+    settings: VerificationSettings = field(default_factory=VerificationSettings)
+    presence_check: str = "auto"
+
+
 @dataclass(frozen=True)
 class Config:
     name: str
@@ -119,6 +129,7 @@ class Config:
     probes: ProbeConfig
     audit: JsonlAuditConfig | PostgresqlAuditConfig
     postgresql: PostgresqlConfig | None = None
+    verification: VerificationConfig = field(default_factory=VerificationConfig)
 
     @property
     def audit_path(self) -> Path | None:
@@ -357,19 +368,19 @@ def _boundary(section: _Section) -> datetime | None:
 
 
 def _rule(section: _Section) -> Rule | None:
-    field = section.text("field")
+    field_name = section.text("field")
     conditions = [key for key in ("equals", "in", "before") if section.raw(key, None) is not None]
     rule: Rule | None = None
     if len(conditions) != 1:
         section.errors.append(f"{section.path}: needs exactly one of equals, in, before")
     elif conditions == ["equals"]:
-        rule = FieldEquals(field, section.raw("equals"))
+        rule = FieldEquals(field_name, section.raw("equals"))
     elif conditions == ["in"]:
         values = section.raw("in")
         if not isinstance(values, list) or not values:
             section.error("in", "must be a non-empty list")
         else:
-            rule = FieldIn(field, tuple(values))
+            rule = FieldIn(field_name, tuple(values))
     else:
         boundary = _boundary(section)
         date_format = section.text("format")
@@ -377,7 +388,7 @@ def _rule(section: _Section) -> Rule | None:
         if date_format and date_format not in known:
             section.error("format", f"must be one of {known}")
         elif boundary is not None and date_format:
-            rule = DateBefore(field, boundary, DateFormat(date_format))
+            rule = DateBefore(field_name, boundary, DateFormat(date_format))
     section.raw("format", None)
     section.finish()
     return rule
@@ -646,6 +657,18 @@ def _probes(root: _Section) -> ProbeConfig:
     return ProbeConfig(probe_paths, probes_per_path)
 
 
+def _verification(root: _Section) -> VerificationConfig:
+    section = root.section("verification", required=False)
+    check_size = section.integer("check_size", 500, low=1, high=MAX_CHECK_SIZE)
+    pause = section.number("pause_seconds", 2.0)
+    presence_check = section.text("presence_check", "auto")
+    if presence_check not in PRESENCE_CHECKS:
+        section.error("presence_check", f"must be one of {', '.join(PRESENCE_CHECKS)}")
+    section.finish()
+    settings = _guard(root.errors, "verification", partial(VerificationSettings, check_size, pause))
+    return VerificationConfig(settings or VerificationSettings(), presence_check)
+
+
 def _fail(errors: list[str]) -> ConfigError:
     return ConfigError("invalid configuration:\n  " + "\n  ".join(errors))
 
@@ -665,6 +688,7 @@ def parse_config(data: object, base_dir: Path) -> Config:
     index_options = _index_options(root)
     thresholds = _thresholds(root)
     probes = _probes(root)
+    verification = _verification(root)
     audit = _audit(root, base_dir, candidates.kind)
     postgresql = _postgresql(root)
     if postgresql is None and candidates.kind == "postgresql":
@@ -716,4 +740,5 @@ def parse_config(data: object, base_dir: Path) -> Config:
         probes=probes,
         audit=audit,
         postgresql=postgresql,
+        verification=verification,
     )

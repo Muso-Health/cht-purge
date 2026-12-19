@@ -1,11 +1,13 @@
 """The command line on the PostgreSQL system of record, against a fake CHT."""
 
+import json
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from cht_purge.cli.main import EXIT_ERROR, EXIT_OK
+from tests.adapters.fake_couch import FakeLeaf
 from tests.cli.test_main import ENV, Cli
 
 DSN_ENV = "PURGE_DATABASE_URL"
@@ -119,4 +121,65 @@ def test_grant_reporting_needs_an_existing_role(cli: Cli) -> None:
 def test_grant_reporting_to_a_dashboard_role(cli: Cli, role: tuple[str, str]) -> None:
     ready(cli)
     assert cli("grant-reporting", "--role", role[0]) == EXIT_OK
-    assert f"role {role[0]} can read 12 reporting views" in cli.output
+    assert f"role {role[0]} can read 18 reporting views" in cli.output
+
+
+PURGE_ALL = ("run", "--execute", "--confirm-host", "cht.example.org", "--max-batches", "unlimited")
+
+
+class TestVerify:
+    def test_finds_a_document_that_came_back(self, cli: Cli) -> None:
+        ready(cli)
+        assert cli(*PURGE_ALL) == EXIT_OK
+        cli.couch.documents["d"] = [FakeLeaf("1-back", {"type": "data_record"})]
+        purges = len(cli.couch.purge_requests())
+        assert cli("verify") == EXIT_OK
+        assert "pass complete: 3 checked, 2 still absent, 1 reappeared" in cli.output
+        assert "reappeared: d (revision 1-back)" in cli.output
+        assert len(cli.couch.purge_requests()) == purges
+        assert cli("status") == EXIT_OK
+        assert "last verification pass" in cli.output
+        assert "3 checked, 1 reappeared, 1 open" in cli.output
+
+    def test_a_complete_pass_is_reported_not_repeated(self, cli: Cli) -> None:
+        ready(cli)
+        assert cli(*PURGE_ALL) == EXIT_OK
+        assert cli("verify", "--partition", "2019") == EXIT_OK
+        assert "pass complete: 2 checked" in cli.output
+        assert cli("verify", "--partition", "2019") == EXIT_OK
+        assert "already complete" in cli.output
+        assert cli("verify", "--partition", "2019", "--new-pass") == EXIT_OK
+        assert "pass complete: 2 checked" in cli.output
+
+    def test_resumes_where_it_stopped(self, cli: Cli) -> None:
+        ready(cli)
+        cli.data["verification"] = {"check_size": 1, "pause_seconds": 0}
+        assert cli(*PURGE_ALL) == EXIT_OK
+        assert cli("verify", "--max-batches", "2", "--log-format", "json") == EXIT_OK
+        events = [json.loads(line) for line in cli.output.splitlines() if line.startswith("{")]
+        (stopped,) = [e for e in events if e["event"] == "verification_stopped"]
+        assert stopped["stop_reason"] == "max_batches_reached"
+        assert stopped["end"] == "stopped"
+        assert stopped["checked"] == 2
+        assert len([e for e in events if e["event"] == "verification_batch"]) == 2
+        assert cli("verify") == EXIT_OK
+        assert "resuming pass" in cli.output
+        assert "pass complete: 3 checked" in cli.output
+
+    def test_scope_options_are_checked(self, cli: Cli) -> None:
+        ready(cli)
+        assert cli("verify", "--purged-after", "2026-03-01T10:00") == EXIT_ERROR
+        assert "time zone" in cli.output
+        assert cli("verify", "--sample-size", "0") == EXIT_ERROR
+        assert "sample" in cli.output
+
+    def test_a_sample_checks_part_of_the_scope(self, cli: Cli) -> None:
+        ready(cli)
+        assert cli(*PURGE_ALL) == EXIT_OK
+        assert cli("verify", "--sample-size", "1") == EXIT_OK
+        assert "pass complete: 1 checked" in cli.output
+
+    def test_needs_postgresql(self, tmp_path: Path) -> None:
+        csv_cli = Cli(tmp_path)
+        assert csv_cli("verify") == EXIT_ERROR
+        assert "verify needs candidates of type postgresql" in csv_cli.output

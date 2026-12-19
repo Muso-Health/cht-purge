@@ -6,12 +6,19 @@ from collections import Counter
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from cht_purge.application.use_cases import HealthReport, Preview, RunReport, StatusReport
+from cht_purge.application.use_cases import (
+    HealthReport,
+    Preview,
+    RunReport,
+    StatusReport,
+    VerificationReport,
+)
 from cht_purge.domain.audit import BatchRecord
 from cht_purge.domain.health import HealthSnapshot
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WindowState
 from cht_purge.domain.stop import Stop
+from cht_purge.domain.verification import VerificationBatch, VerificationPass, VerificationScope
 
 from .config import Config
 
@@ -141,6 +148,82 @@ def run_summary(report: RunReport) -> list[str]:
     return lines
 
 
+def scope_line(scope: VerificationScope) -> str:
+    parts = [
+        "partitions " + (", ".join(scope.partitions) if scope.partitions else "all"),
+    ]
+    if scope.purged_after is not None:
+        parts.append(f"purged from {_when(scope.purged_after)}")
+    if scope.purged_before is not None:
+        parts.append(f"purged before {_when(scope.purged_before)}")
+    if scope.sample is not None:
+        sample = scope.sample
+        parts.append(
+            f"sample of {sample.percent:g}%"
+            if sample.percent is not None
+            else f"sample of about {sample.size}"
+        )
+    return "; ".join(parts)
+
+
+def verification_counts(verification: VerificationPass) -> str:
+    return (
+        f"{verification.checked} checked, {verification.absent} still absent, "
+        f"{verification.reappeared} reappeared"
+    )
+
+
+def verification_batch_line(batch: VerificationBatch) -> str:
+    reappeared = batch.reappeared
+    line = (
+        f"check {batch.partition}: {len(batch.findings)} checked, {len(reappeared)} reappeared "
+        f"in {batch.check_seconds:.1f}s ({batch.check_method}) | {_health_brief(batch.health)}"
+    )
+    if batch.stop is not None:
+        line += f" | stop {batch.stop.reason}"
+    return line
+
+
+def verification_summary(report: VerificationReport) -> list[str]:
+    verification = report.verification
+    if verification is None:
+        return [stop_line(report.stop)]
+    lines = [f"pass {verification.pass_id}: {scope_line(verification.scope)}"]
+    if report.already_complete:
+        lines.append(
+            f"already complete: {verification_counts(verification)}; "
+            "use --new-pass to check this scope again"
+        )
+        return lines
+    if report.preflight is not None and not report.preflight.healthy:
+        lines.append("pre-flight health check failed:")
+        lines.extend(f"  {s.reason}: {s.detail}" for s in report.preflight.stops)
+    for batch in report.batches:
+        lines.extend(
+            f"reappeared: {f.candidate_id} (revision {f.revision}"
+            + (", deleted" if f.deleted else "")
+            + ")"
+            for f in batch.reappeared
+        )
+    state = "pass complete" if verification.complete else "pass open"
+    lines.append(f"{state}: {verification_counts(verification)}")
+    lines.append(stop_line(report.stop))
+    return lines
+
+
+def last_verification(verification: VerificationPass | None) -> list[str]:
+    if verification is None:
+        return ["no verification pass recorded yet"]
+    state = f"complete {_when(verification.finished_at)}" if verification.complete else "open"
+    return [
+        f"last verification pass {verification.pass_id} ({state}): "
+        f"{scope_line(verification.scope)}",
+        f"  {verification.checked} checked, {verification.reappeared} reappeared, "
+        f"{verification.open_reappeared} open, {verification.repaired} purged again, "
+        f"{verification.left_alone} left alone",
+    ]
+
+
 def preview(report: Preview, status: StatusReport) -> list[str]:
     lines = [f"{p.key}: {p.done}/{p.total} done" for p in status.summary.partitions]
     candidates = report.candidates
@@ -246,4 +329,6 @@ def status(report: StatusReport) -> list[str]:
             f"  {_when(a.at)} run {a.run_id} ({a.mode}) {a.stop.reason}: {a.stop.detail}"
             for a in summary.last_alerts
         )
+    if report.verification_kept:
+        lines.extend(last_verification(report.last_verification))
     return lines
