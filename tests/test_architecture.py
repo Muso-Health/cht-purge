@@ -46,3 +46,12 @@ def test_application_never_depends_on_adapters_or_entry_points(path: Path) -> No
 )
 def test_psycopg_stays_in_its_adapter(path: Path) -> None:
     assert not any(m.split(".")[0] == "psycopg" for m in imports_of(path))
+
+
+@pytest.mark.parametrize(
+    "path",
+    [p for p in sorted(PACKAGE.rglob("*.py")) if p.name != "cloud_storage.py"],
+    ids=lambda p: str(p.relative_to(PACKAGE)),
+)
+def test_google_cloud_stays_in_its_adapter(path: Path) -> None:
+    assert not any(m.split(".")[0] == "google" for m in imports_of(path))

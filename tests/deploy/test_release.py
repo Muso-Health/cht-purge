@@ -309,7 +309,7 @@ class TestLockedRequirements:
             for line in locked.splitlines()
             if "==" in line and not line.startswith(" ")
         }
-        for needed in ("httpx", "pyyaml", "psycopg", "psycopg-binary"):
+        for needed in ("httpx", "pyyaml", "psycopg", "psycopg-binary", "google-cloud-storage"):
             assert needed in names
         pins = [line for line in locked.splitlines() if "==" in line and not line.startswith(" ")]
         assert all(line.rstrip().endswith("\\") for line in pins), "every pin needs hashes"

@@ -65,7 +65,15 @@ def postgresql_adapters() -> ModuleType:
 
 
 def candidate_files(location: str) -> CandidateFiles:
-    return LocalCandidateFiles()
+    if not location.startswith("gs://"):
+        return LocalCandidateFiles()
+    try:
+        from cht_purge.adapters.cloud_storage import CloudStorageCandidateFiles  # noqa: PLC0415
+    except ImportError as error:
+        raise ConfigError(
+            "Cloud Storage support is not installed: pip install 'cht-purge[gcs]'"
+        ) from error
+    return CloudStorageCandidateFiles()
 
 
 def import_candidates(database: Database, location: str, clock: Clock) -> ImportCandidates:

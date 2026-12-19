@@ -26,6 +26,8 @@ jobs:
     env:
       CHT_PURGE_TEST_DATABASE_URL: postgresql://postgres:ci-only@localhost:5432/cht_purge_test
       CHT_PURGE_REQUIRE_POSTGRESQL: "1"
+      CHT_PURGE_TEST_GCS_URL: http://127.0.0.1:4443
+      CHT_PURGE_REQUIRE_GCS: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -42,5 +44,9 @@ jobs:
         run: shellcheck release.sh
       - name: Type check
         run: python -m mypy
+      - name: Cloud Storage emulator
+        run: >-
+          docker run -d --name gcs -p 127.0.0.1:4443:4443 fsouza/fake-gcs-server:1.52
+          -scheme http -port 4443 -public-host 127.0.0.1:4443
       - name: Test
         run: python -m pytest -q
