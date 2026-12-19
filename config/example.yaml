@@ -1,0 +1,118 @@
+# Example configuration for one purge target.
+#
+# One file per target: an instance plus a database plus a candidate list plus an
+# eligibility policy. Relative paths are resolved from the directory of this file.
+# Copy it, adapt every value, and keep the copy out of version control if it
+# names your organisation's deployment.
+
+# Identifies this purge job. Used in the audit file name, so progress for
+# different jobs (for example "<id>" in one database and "<id>-info" in another)
+# is tracked separately. Letters, digits, ".", "_" and "-" only.
+name: old-reports
+
+instance:
+  # Short name of the instance, also part of the audit file name.
+  name: example-instance
+  # Free label shown in every output, e.g. test, staging, production.
+  environment: test
+  # Base URL of the CHT instance. Requests go through the CHT API proxy.
+  # --confirm-host must equal this URL's host name for a real purge.
+  base_url: https://cht.example.org
+  # Names of the environment variables holding the credentials of a CouchDB
+  # admin. The values themselves never appear in this file.
+  credentials:
+    username_env: CHT_PURGE_USERNAME
+    password_env: CHT_PURGE_PASSWORD
+  # Timeout for each HTTP request.
+  request_timeout_seconds: 30
+  # Plain http is refused unless this is true (local test instances only).
+  allow_insecure_http: false
+
+target:
+  # Database to purge from.
+  database: medic
+  # How a candidate id becomes a document id. "{candidate_id}" is replaced by
+  # the id read from the candidate source. Use e.g. "{candidate_id}-info" with
+  # database: medic-sentinel in a second configuration for related documents.
+  # Ids starting with "_" (design and local documents) are never purged.
+  document_id_template: "{candidate_id}"
+
+eligibility:
+  # A document is purged only if every rule holds for every live (non-deleted)
+  # leaf revision. Anything else is skipped and recorded with the reason.
+  # Each rule has a dotted field path and exactly one of:
+  #   equals: <value>            the field equals the value
+  #   in: [<value>, ...]         the field equals one of the values
+  #   before: <date>             the field is a date strictly before this one;
+  #     format: epoch_millis | epoch_seconds | iso8601   (required with before)
+  # A date-time boundary must carry a timezone; a plain date means 00:00 UTC.
+  rules:
+    - field: type
+      equals: data_record
+    - field: form
+      in: [example_form_a, example_form_b]
+    - field: reported_date
+      before: "2020-01-01T00:00:00Z"
+      format: epoch_millis
+
+candidates:
+  # Only "csv" is available.
+  type: csv
+  path: data/candidates.csv
+  # Column holding the candidate id.
+  id_column: uuid
+  # Optional column grouping candidates into partitions processed in file
+  # order. Rows of one partition must be contiguous. Without it, the whole file
+  # is a single partition named "all".
+  partition_column: partition
+  delimiter: ","
+
+batch:
+  # Documents per batch, between 1 and 100 (the default _purge limit).
+  size: 50
+  # Pause after each batch, in seconds.
+  pause_seconds: 30
+
+indexes:
+  # Design documents whose view index must catch up after each batch (bare
+  # names, without "_design/"). All views of a design document share one index.
+  views:
+    - example-ddoc
+  # Nouveau indexes to watch, by design document and index name.
+  nouveau:
+    - design_doc: example-ddoc
+      index: example_index
+  # How often index state is polled while waiting.
+  poll_interval_seconds: 5
+  # Stop if any watched index has not caught up within this time.
+  catch_up_timeout_seconds: 900
+  # Pending changes still counted as caught up, to tolerate normal traffic.
+  caught_up_tolerance: 0
+  # Also require each index's purge_seq to reach the database's purge_seq.
+  compare_purge_seq: true
+
+thresholds:
+  # Pending changes in one index (or one indexer task on the target database)
+  # above which a full index rebuild is assumed and the run stops.
+  rebuild_pending_changes: 20000
+  # Median response time of the application probes above which the run stops.
+  max_response_time_ms: 3000
+  # Share of failed probes (0 to 1) above which the run stops.
+  max_error_rate: 0.0
+  # Sentinel backlog reported by /api/v2/monitoring above which the run stops.
+  # Leave empty to ignore it.
+  max_sentinel_backlog: 1000
+  # Number of CouchDB nodes that must be up. Leave empty to rely only on the
+  # cluster membership reported by CouchDB.
+  expected_nodes:
+
+health:
+  # Application paths timed in every health snapshot, besides /api/v2/monitoring.
+  probe_paths:
+    - /api/info
+  probes_per_path: 3
+
+audit:
+  # Directory of the JSON Lines audit log. Keep it private: it lists document
+  # ids and the field values that made documents ineligible.
+  directory: audit

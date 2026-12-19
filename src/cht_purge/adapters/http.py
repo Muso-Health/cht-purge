@@ -22,9 +22,14 @@ class JsonResponse:
 
 
 def make_client(
-    base_url: str, username: str, password: str, timeout_seconds: float
+    base_url: str,
+    username: str,
+    password: str,
+    timeout_seconds: float,
+    transport: httpx.BaseTransport | None = None,
 ) -> httpx.Client:
     return httpx.Client(
+        transport=transport,
         base_url=base_url,
         auth=httpx.BasicAuth(username, password),
         timeout=timeout_seconds,

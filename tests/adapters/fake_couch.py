@@ -52,6 +52,9 @@ class FakeCouch:
     purge_ignores: set[str] = field(default_factory=set)
     requests: list[httpx.Request] = field(default_factory=list)
 
+    def purge_requests(self) -> list[httpx.Request]:
+        return [r for r in self.requests if r.url.path.endswith("/_purge")]
+
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handle)
 
@@ -182,7 +185,7 @@ class FakeCouch:
     def _view_info(self, ddoc: str) -> httpx.Response:
         if ddoc not in self.views:
             return httpx.Response(404, json={"error": "not_found", "reason": "missing"})
-        state = self.views[ddoc]
+        state = {"pending": 0, "purge_seq": self.purge_seq, **self.views[ddoc]}
         return httpx.Response(
             200,
             json={
@@ -207,9 +210,10 @@ class FakeCouch:
         )
 
     def _nouveau_info(self, ddoc: str, index: str) -> httpx.Response:
-        state = self.nouveau.get((ddoc, index))
-        if state is None:
+        known = self.nouveau.get((ddoc, index))
+        if known is None:
             return httpx.Response(404, json={"error": "not_found"})
+        state = {"update_seq": self.update_seq, "purge_seq": self.purge_seq, **known}
         return httpx.Response(
             200,
             json={

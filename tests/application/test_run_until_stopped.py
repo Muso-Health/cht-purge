@@ -260,3 +260,12 @@ def test_every_batch_is_audited_with_its_mode(mode: RunMode) -> None:
     world = World()
     world.runner().execute(mode, max_batches=2)
     assert [r.mode for r in world.audit.records()] == [mode, mode]
+
+
+def test_reports_each_batch_as_it_finishes() -> None:
+    world = World()
+    seen: list[int] = []
+    report = world.runner().execute(
+        RunMode.DRY_RUN, max_batches=2, on_batch=lambda r: seen.append(r.batch_number)
+    )
+    assert seen == [r.batch_number for r in report.records] == [1, 2]

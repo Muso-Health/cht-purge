@@ -1,0 +1,203 @@
+import io
+import json
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from cht_purge.adapters.memory import FakeClock
+from cht_purge.cli.main import EXIT_ALERT, EXIT_ERROR, EXIT_OK, run_cli
+from tests.adapters.fake_couch import PASSWORD, USER, FakeCouch, FakeLeaf
+from tests.cli.sample_config import config_data, write_config
+
+ENV = {"PURGE_USER": USER, "PURGE_PASS": PASSWORD}
+JAN_2020_MS = int(datetime(2020, 1, 1, tzinfo=UTC).timestamp() * 1000)
+
+
+def eligible(form: str = "a") -> list[FakeLeaf]:
+    return [FakeLeaf("1-x", {"type": "data_record", "form": form, "reported_date": JAN_2020_MS})]
+
+
+@dataclass
+class Cli:
+    tmp_path: Path
+    couch: FakeCouch = field(
+        default_factory=lambda: FakeCouch(
+            documents={"a": eligible(), "b": eligible(), "c": eligible("other"), "d": eligible()},
+            views={"medic": {}},
+            nouveau={("medic", "contacts"): {}},
+        )
+    )
+    data: dict[str, Any] = field(default_factory=config_data)
+
+    def __post_init__(self) -> None:
+        (self.tmp_path / "candidates.csv").write_text(
+            "uuid,period\na,2019\nb,2019\nc,2019\nd,2020\ne,2020\n", encoding="utf-8"
+        )
+        self.clock = FakeClock(datetime(2026, 3, 1, 9, 0, tzinfo=UTC))
+        self.out = io.StringIO()
+        self.err = io.StringIO()
+
+    def __call__(self, *args: str, environ: dict[str, str] | None = None) -> int:
+        config = write_config(self.tmp_path, self.data)
+        command, *rest = args
+        return run_cli(
+            [command, "--config", str(config), *rest],
+            environ=ENV if environ is None else environ,
+            out=self.out,
+            err=self.err,
+            transport=self.couch.transport(),
+            clock=self.clock,
+        )
+
+    @property
+    def output(self) -> str:
+        return self.out.getvalue() + self.err.getvalue()
+
+    def audit(self) -> list[dict[str, Any]]:
+        path = self.tmp_path / "audit" / "example--old-reports.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+@pytest.fixture
+def cli(tmp_path: Path) -> Cli:
+    return Cli(tmp_path)
+
+
+class TestOfflineCommands:
+    def test_validate_checks_config_and_candidates_without_network(self, cli: Cli) -> None:
+        assert cli("validate") == EXIT_OK
+        assert "2019: 3 candidates" in cli.output
+        assert "PURGE_PASS is set" in cli.output
+        assert cli.couch.requests == []
+
+    def test_validate_reports_missing_credentials(self, cli: Cli) -> None:
+        assert cli("validate", environ={}) == EXIT_ERROR
+        assert "PURGE_USER is not set" in cli.output
+
+    def test_plan_shows_next_batch_without_network(self, cli: Cli) -> None:
+        assert cli("plan") == EXIT_OK
+        assert "next batch 1: partition 2019, offset 0" in cli.output
+        assert "a, b" in cli.output
+        assert cli.couch.requests == []
+
+    def test_invalid_config(self, cli: Cli) -> None:
+        cli.data["batch"]["size"] = 1000
+        assert cli("plan") == EXIT_ERROR
+        assert "batch.size" in cli.output
+
+
+class TestRun:
+    def test_default_is_a_dry_run(self, cli: Cli) -> None:
+        assert cli("run") == EXIT_OK
+        assert cli.couch.purge_requests() == []
+        assert "DRY RUN" in cli.output
+        assert "skipped_dry_run (2 document(s) eligible)" in cli.output
+        assert cli.audit()[0]["mode"] == "dry_run"
+        assert cli.audit()[0]["purge"]["status"] == "skipped_dry_run"
+
+    def test_execute_requires_confirm_host(self, cli: Cli) -> None:
+        assert cli("run", "--execute") == EXIT_ERROR
+        assert "--confirm-host" in cli.output
+        assert cli.couch.requests == []
+
+    def test_confirm_host_must_match(self, cli: Cli) -> None:
+        assert cli("run", "--execute", "--confirm-host", "cht.other.org") == EXIT_ERROR
+        assert "does not match" in cli.output
+        assert cli.couch.requests == []
+
+    def test_confirm_host_without_execute_is_refused(self, cli: Cli) -> None:
+        assert cli("run", "--confirm-host", "cht.example.org") == EXIT_ERROR
+
+    def test_execute_one_batch_by_default(self, cli: Cli) -> None:
+        assert cli("run", "--execute", "--confirm-host", "cht.example.org") == EXIT_OK
+        assert len(cli.couch.purge_requests()) == 1
+        assert set(cli.couch.documents) == {"c", "d"}
+        record = cli.audit()[0]
+        assert record["purged"] == ["a", "b"]
+        assert record["stop"]["reason"] == "max_batches_reached"
+        assert "EXECUTE" in cli.output
+        assert "max_batches_reached" in cli.output
+
+    def test_execute_until_exhausted_and_resume(self, cli: Cli) -> None:
+        host = ("--execute", "--confirm-host", "CHT.example.org")
+        assert cli("run", *host) == EXIT_OK
+        assert cli("run", *host, "--max-batches", "10") == EXIT_OK
+        assert set(cli.couch.documents) == {"c"}
+        records = cli.audit()
+        assert [r["batch_number"] for r in records] == [1, 2, 3]
+        assert records[1]["discarded"][0]["kind"] == "ineligible"
+        assert records[2]["discarded"][0] == {
+            "candidate_id": "e",
+            "document_id": "e",
+            "kind": "missing",
+            "detail": "",
+        }
+        assert records[-1]["stop"]["reason"] == "candidates_exhausted"
+
+    def test_alert_exits_with_alert_code(self, cli: Cli) -> None:
+        cli.couch.down_nodes = {"couchdb@node2"}
+        assert cli("run", "--execute", "--confirm-host", "cht.example.org") == EXIT_ALERT
+        assert "node_missing" in cli.output
+        assert cli.couch.purge_requests() == []
+
+    def test_purge_failure_is_audited(self, cli: Cli) -> None:
+        cli.couch.overrides[("POST", "/medic/_purge")] = httpx.Response(500, json={"error": "x"})
+        assert cli("run", "--execute", "--confirm-host", "cht.example.org") == EXIT_ALERT
+        assert cli.audit()[0]["stop"]["reason"] == "purge_failed"
+        assert cli.audit()[0]["consumed"] == 0
+
+    def test_missing_credentials_stop_before_any_request(self, cli: Cli) -> None:
+        assert cli("run", environ={"PURGE_USER": USER}) == EXIT_ERROR
+        assert "PURGE_PASS is not set" in cli.output
+        assert cli.couch.requests == []
+
+    def test_max_batches_must_be_positive(self, cli: Cli) -> None:
+        with pytest.raises(SystemExit):
+            cli("run", "--max-batches", "0")
+
+
+class TestHealthAndStatus:
+    def test_health_reports_every_part(self, cli: Cli) -> None:
+        assert cli("health") == EXIT_OK
+        output = cli.output
+        assert "couchdb@node1" in output
+        assert "couchdb@node2" in output
+        assert "view:medic" in output
+        assert "nouveau:medic/contacts" in output
+        assert "sentinel backlog 3" in output
+        assert "HEALTHY" in output
+        assert cli.couch.purge_requests() == []
+
+    def test_unhealthy(self, cli: Cli) -> None:
+        cli.couch.views["medic"] = {"pending": 5000}
+        assert cli("health") == EXIT_ALERT
+        assert "index_rebuild_alarm" in cli.output
+
+    def test_status_after_runs(self, cli: Cli) -> None:
+        cli("run", "--execute", "--confirm-host", "cht.example.org", "--max-batches", "2")
+        cli.out.truncate(0)
+        assert cli("status") == EXIT_OK
+        output = cli.output
+        assert "2019" in output
+        assert "100.0%" in output
+        assert "max_batches_reached" in output
+
+    def test_status_without_records(self, cli: Cli) -> None:
+        assert cli("status") == EXIT_OK
+        assert "no batch recorded yet" in cli.output
+
+
+def test_password_never_appears_in_any_output(cli: Cli) -> None:
+    cli("validate")
+    cli("plan")
+    cli("health")
+    cli("run")
+    cli("run", "--execute", "--confirm-host", "cht.example.org")
+    cli("status")
+    audit_text = (cli.tmp_path / "audit" / "example--old-reports.jsonl").read_text()
+    assert PASSWORD not in cli.output
+    assert PASSWORD not in audit_text

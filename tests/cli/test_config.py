@@ -1,0 +1,171 @@
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from cht_purge.cli.config import ConfigError, load_config, read_credentials
+from cht_purge.domain.batch import BatchSize
+from cht_purge.domain.eligibility import DateBefore, DateFormat, FieldEquals, FieldIn
+from cht_purge.domain.indexes import WatchedIndex
+
+from .sample_config import config_data, write_config
+
+EXAMPLE = Path(__file__).resolve().parents[2] / "config" / "example.yaml"
+
+
+def load(tmp_path: Path, data: dict[str, Any]) -> Any:
+    return load_config(write_config(tmp_path, data))
+
+
+def errors_of(tmp_path: Path, data: dict[str, Any]) -> str:
+    with pytest.raises(ConfigError) as caught:
+        load(tmp_path, data)
+    return str(caught.value)
+
+
+class TestValidConfig:
+    def test_builds_settings_and_adapter_options(self, tmp_path: Path) -> None:
+        config = load(tmp_path, config_data())
+        settings = config.settings
+        assert config.name == "old-reports"
+        assert config.instance.hostname == "cht.example.org"
+        assert config.instance.environment == "test"
+        assert settings.database == "medic"
+        assert settings.batch_size == BatchSize(2)
+        assert settings.indexes == (
+            WatchedIndex.view("medic"),
+            WatchedIndex.nouveau("medic", "contacts"),
+        )
+        assert settings.policy.rules == (
+            FieldEquals("type", "data_record"),
+            FieldIn("form", ("a", "b")),
+            DateBefore("reported_date", datetime(2021, 1, 1, tzinfo=UTC), DateFormat.EPOCH_MILLIS),
+        )
+        assert settings.health.expected_nodes == 2
+        assert config.candidates.path == tmp_path / "candidates.csv"
+        assert config.audit_path == tmp_path / "audit" / "example--old-reports.jsonl"
+
+    def test_defaults(self, tmp_path: Path) -> None:
+        data = config_data()
+        del data["thresholds"]
+        del data["health"]
+        data["indexes"] = {"views": ["medic"]}
+        config = load(tmp_path, data)
+        assert config.settings.catch_up.tolerance == 0
+        assert config.settings.catch_up.compare_purge_seq is True
+        assert config.settings.health.max_sentinel_backlog is None
+        assert config.probes.probe_paths == ("/api/info",)
+        assert config.instance.request_timeout_seconds == 30.0
+
+    def test_yaml_dates_are_accepted(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["eligibility"]["rules"][2]["before"] = date(2020, 6, 1)
+        rule = load(tmp_path, data).settings.policy.rules[2]
+        assert rule.boundary == datetime(2020, 6, 1, tzinfo=UTC)
+
+    def test_template_for_related_documents(self, tmp_path: Path) -> None:
+        data = config_data(
+            target={"database": "medic-sentinel", "document_id_template": "{candidate_id}-info"}
+        )
+        config = load(tmp_path, data)
+        assert config.settings.document_id_template.template == "{candidate_id}-info"
+        assert config.settings.database == "medic-sentinel"
+
+    def test_shipped_example_is_valid(self) -> None:
+        config = load_config(EXAMPLE)
+        assert config.settings.batch_size.value <= 100
+
+
+class TestInvalidConfig:
+    def test_reports_every_problem_with_its_path(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["batch"] = {"size": 500, "pause_seconds": -1}
+        data["instance"]["base_url"] = "ftp://x"
+        message = errors_of(tmp_path, data)
+        assert "batch.size" in message
+        assert "batch.pause_seconds" in message
+        assert "instance.base_url" in message
+
+    def test_unknown_keys_are_rejected(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["batch"]["sise"] = 3
+        assert "batch.sise: unknown key" in errors_of(tmp_path, data)
+
+    def test_missing_section(self, tmp_path: Path) -> None:
+        data = config_data()
+        del data["target"]
+        assert "target: required" in errors_of(tmp_path, data)
+
+    def test_plain_http_needs_explicit_opt_in(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["instance"]["base_url"] = "http://localhost:5988"
+        assert "allow_insecure_http" in errors_of(tmp_path, data)
+        data["instance"]["allow_insecure_http"] = True
+        assert load(tmp_path, data).instance.hostname == "localhost"
+
+    def test_url_must_not_embed_credentials(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["instance"]["base_url"] = "https://user:pw@cht.example.org"
+        message = errors_of(tmp_path, data)
+        assert "credentials" in message
+        assert "pw" not in message
+
+    def test_rule_needs_exactly_one_condition(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["eligibility"]["rules"] = [{"field": "type", "equals": "x", "in": ["y"]}]
+        assert "eligibility.rules[0]" in errors_of(tmp_path, data)
+
+    def test_date_rule_needs_format_and_timezone(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["eligibility"]["rules"] = [{"field": "d", "before": "2020-01-01T00:00:00"}]
+        message = errors_of(tmp_path, data)
+        assert "eligibility.rules[0].format" in message
+        assert "timezone" in message
+
+    def test_empty_rules(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["eligibility"]["rules"] = []
+        assert "at least one rule" in errors_of(tmp_path, data)
+
+    def test_bad_template(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["target"]["document_id_template"] = "{uuid}"
+        assert "target.document_id_template" in errors_of(tmp_path, data)
+
+    def test_no_index_watched(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["indexes"] = {"views": [], "nouveau": []}
+        assert "indexes" in errors_of(tmp_path, data)
+
+    def test_names_are_safe_for_file_names(self, tmp_path: Path) -> None:
+        assert "name" in errors_of(tmp_path, config_data(name="../etc"))
+
+    def test_credential_variable_names(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["instance"]["credentials"]["password_env"] = "not valid"
+        assert "instance.credentials.password_env" in errors_of(tmp_path, data)
+
+    def test_unreadable_yaml(self, tmp_path: Path) -> None:
+        path = tmp_path / "purge.yaml"
+        path.write_text("name: [unclosed", encoding="utf-8")
+        with pytest.raises(ConfigError, match="YAML"):
+            load_config(path)
+
+    def test_missing_file(self, tmp_path: Path) -> None:
+        with pytest.raises(ConfigError, match="cannot read"):
+            load_config(tmp_path / "absent.yaml")
+
+
+class TestCredentials:
+    def test_read_from_named_variables(self, tmp_path: Path) -> None:
+        config = load(tmp_path, config_data())
+        assert read_credentials(config.instance, {"PURGE_USER": "u", "PURGE_PASS": "p"}) == (
+            "u",
+            "p",
+        )
+
+    def test_missing_variable_is_named_but_no_value_is_shown(self, tmp_path: Path) -> None:
+        config = load(tmp_path, config_data())
+        with pytest.raises(ConfigError, match="PURGE_PASS is not set"):
+            read_credentials(config.instance, {"PURGE_USER": "u"})

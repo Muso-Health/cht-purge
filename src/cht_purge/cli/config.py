@@ -1,0 +1,490 @@
+"""Loading and validation of one target's YAML configuration."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from functools import partial
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import yaml
+
+from cht_purge.application.settings import PurgeSettings
+from cht_purge.domain.batch import MAX_BATCH_SIZE, BatchSize
+from cht_purge.domain.eligibility import (
+    DateBefore,
+    DateFormat,
+    EligibilityPolicy,
+    FieldEquals,
+    FieldIn,
+    Rule,
+)
+from cht_purge.domain.health import HealthThresholds
+from cht_purge.domain.identifiers import DocumentIdTemplate
+from cht_purge.domain.indexes import CatchUpPolicy, WatchedIndex
+
+SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+class ConfigError(Exception):
+    """The configuration cannot be used; the message lists every problem found."""
+
+
+@dataclass(frozen=True)
+class Credentials:
+    username_env: str
+    password_env: str
+
+
+@dataclass(frozen=True)
+class InstanceConfig:
+    name: str
+    environment: str
+    base_url: str
+    credentials: Credentials
+    request_timeout_seconds: float
+    allow_insecure_http: bool
+
+    @property
+    def hostname(self) -> str:
+        return urlsplit(self.base_url).hostname or ""
+
+
+@dataclass(frozen=True)
+class CsvCandidatesConfig:
+    path: Path
+    id_column: str
+    partition_column: str | None
+    delimiter: str
+
+
+@dataclass(frozen=True)
+class ProbeConfig:
+    probe_paths: tuple[str, ...]
+    probes_per_path: int
+
+
+@dataclass(frozen=True)
+class Config:
+    name: str
+    instance: InstanceConfig
+    settings: PurgeSettings
+    candidates: CsvCandidatesConfig
+    probes: ProbeConfig
+    audit_directory: Path
+
+    @property
+    def audit_path(self) -> Path:
+        return self.audit_directory / f"{self.instance.name}--{self.name}.jsonl"
+
+
+def read_credentials(instance: InstanceConfig, environ: Mapping[str, str]) -> tuple[str, str]:
+    values = []
+    for variable in (instance.credentials.username_env, instance.credentials.password_env):
+        value = environ.get(variable)
+        if not value:
+            raise ConfigError(f"environment variable {variable} is not set")
+        values.append(value)
+    return values[0], values[1]
+
+
+def load_config(path: Path) -> Config:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ConfigError(f"cannot read configuration {path}: {error}") from error
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as error:
+        raise ConfigError(f"{path}: invalid YAML: {error}") from error
+    return parse_config(data, path.parent)
+
+
+_MISSING: Any = object()
+
+
+class _Section:
+    """A mapping being read, with every problem collected under its dotted path."""
+
+    def __init__(self, data: object, path: str, errors: list[str]) -> None:
+        self.path = path
+        self.errors = errors
+        if not isinstance(data, dict):
+            errors.append(f"{path or 'configuration'}: must be a mapping")
+            data = {}
+        self._data: dict[str, Any] = data
+        self._used: set[str] = set()
+
+    def where(self, key: str) -> str:
+        return f"{self.path}.{key}" if self.path else key
+
+    def error(self, key: str, message: str) -> None:
+        self.errors.append(f"{self.where(key)}: {message}")
+
+    def raw(self, key: str, default: Any = _MISSING) -> Any:
+        self._used.add(key)
+        if key in self._data and self._data[key] is not None:
+            return self._data[key]
+        if default is _MISSING:
+            self.error(key, "required")
+        return default
+
+    def section(self, key: str, *, required: bool = True) -> _Section:
+        value = self.raw(key, _MISSING if required else {})
+        return _Section(value if value is not _MISSING else {}, self.where(key), self.errors)
+
+    def typed[T](
+        self, key: str, kind: type[T], default: Any, check: Callable[[T], str | None] | None = None
+    ) -> T:
+        value = self.raw(key, default)
+        if value is _MISSING:
+            return default  # type: ignore[no-any-return]
+        if kind is float and isinstance(value, int) and not isinstance(value, bool):
+            value = float(value)
+        if not isinstance(value, kind) or (kind is not bool and isinstance(value, bool)):
+            self.error(key, f"must be {kind.__name__}")
+            return default  # type: ignore[no-any-return]
+        problem = check(value) if check else None
+        if problem:
+            self.error(key, problem)
+        return value
+
+    def text(
+        self, key: str, default: Any = _MISSING, pattern: re.Pattern[str] | None = None
+    ) -> str:
+        def check(value: str) -> str | None:
+            if not value:
+                return "must not be empty"
+            if pattern and not pattern.match(value):
+                return f"must match {pattern.pattern}"
+            return None
+
+        result = self.typed(key, str, default, check)
+        return result if isinstance(result, str) else ""
+
+    def number(self, key: str, default: Any = _MISSING, *, positive: bool = False) -> float:
+        def check(value: float) -> str | None:
+            if positive and value <= 0:
+                return "must be greater than 0"
+            if value < 0:
+                return "must not be negative"
+            return None
+
+        result = self.typed(key, float, default, check)
+        return result if isinstance(result, float) else 1.0
+
+    def integer(
+        self, key: str, default: Any = _MISSING, *, low: int = 0, high: int | None = None
+    ) -> int:
+        def check(value: int) -> str | None:
+            if high is not None and not low <= value <= high:
+                return f"must be between {low} and {high}"
+            if value < low:
+                return f"must be at least {low}"
+            return None
+
+        result = self.typed(key, int, default, check)
+        return result if isinstance(result, int) else low
+
+    def optional_integer(self, key: str, *, low: int = 0) -> int | None:
+        if self.raw(key, None) is None:
+            return None
+        return self.integer(key, low=low)
+
+    def flag(self, key: str, default: bool) -> bool:
+        return bool(self.typed(key, bool, default))
+
+    def strings(self, key: str, default: Any = _MISSING) -> tuple[str, ...]:
+        value = self.raw(key, default)
+        if value is _MISSING:
+            return ()
+        if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+            self.error(key, "must be a list of non-empty strings")
+            return ()
+        return tuple(value)
+
+    def items(self, key: str) -> list[_Section]:
+        value = self.raw(key, [])
+        if not isinstance(value, list):
+            self.error(key, "must be a list")
+            return []
+        return [_Section(v, f"{self.where(key)}[{i}]", self.errors) for i, v in enumerate(value)]
+
+    def finish(self) -> None:
+        for key in sorted(set(self._data) - self._used):
+            self.error(key, "unknown key")
+
+
+def _optional_text(section: _Section, key: str) -> str | None:
+    value = section.raw(key, None)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value:
+        section.error(key, "must be a non-empty string")
+        return None
+    return value
+
+
+def _guard[T](errors: list[str], where: str, build: Callable[[], T]) -> T | None:
+    try:
+        return build()
+    except ValueError as error:
+        errors.append(f"{where}: {error}")
+        return None
+
+
+def _instance(root: _Section) -> InstanceConfig:
+    section = root.section("instance")
+    name = section.text("name", pattern=SAFE_NAME)
+    environment = section.text("environment")
+    base_url = section.text("base_url").rstrip("/")
+    allow_insecure = section.flag("allow_insecure_http", False)
+    timeout = section.number("request_timeout_seconds", 30.0, positive=True)
+    credentials = section.section("credentials")
+    username_env = credentials.text("username_env", pattern=ENV_NAME)
+    password_env = credentials.text("password_env", pattern=ENV_NAME)
+    credentials.finish()
+    section.finish()
+    if base_url:
+        parts = urlsplit(base_url)
+        if parts.scheme not in ("https", "http") or not parts.hostname:
+            section.error("base_url", "must be an http(s) URL with a host name")
+        elif parts.scheme == "http" and not allow_insecure:
+            section.error("base_url", "plain http requires allow_insecure_http: true")
+        if "@" in parts.netloc:
+            section.error("base_url", "must not embed credentials; use the credentials section")
+    return InstanceConfig(
+        name,
+        environment,
+        base_url,
+        Credentials(username_env, password_env),
+        timeout,
+        allow_insecure,
+    )
+
+
+def _boundary(section: _Section) -> datetime | None:
+    value = section.raw("before")
+    if isinstance(value, datetime):
+        moment = value
+    elif isinstance(value, date):
+        moment = datetime(value.year, value.month, value.day)
+        moment = moment.replace(tzinfo=UTC)
+    elif isinstance(value, str):
+        try:
+            moment = datetime.fromisoformat(value)
+        except ValueError:
+            section.error("before", "must be an ISO 8601 date or date-time")
+            return None
+        if len(value) == 10:
+            moment = moment.replace(tzinfo=UTC)
+    else:
+        section.error("before", "must be an ISO 8601 date or date-time")
+        return None
+    if moment.tzinfo is None:
+        section.error("before", "a date-time must carry a timezone, e.g. 2021-01-01T00:00:00Z")
+        return None
+    return moment
+
+
+def _rule(section: _Section) -> Rule | None:
+    field = section.text("field")
+    conditions = [key for key in ("equals", "in", "before") if section.raw(key, None) is not None]
+    rule: Rule | None = None
+    if len(conditions) != 1:
+        section.errors.append(f"{section.path}: needs exactly one of equals, in, before")
+    elif conditions == ["equals"]:
+        rule = FieldEquals(field, section.raw("equals"))
+    elif conditions == ["in"]:
+        values = section.raw("in")
+        if not isinstance(values, list) or not values:
+            section.error("in", "must be a non-empty list")
+        else:
+            rule = FieldIn(field, tuple(values))
+    else:
+        boundary = _boundary(section)
+        date_format = section.text("format")
+        known = [f.value for f in DateFormat]
+        if date_format and date_format not in known:
+            section.error("format", f"must be one of {known}")
+        elif boundary is not None and date_format:
+            rule = DateBefore(field, boundary, DateFormat(date_format))
+    section.raw("format", None)
+    section.finish()
+    return rule
+
+
+def _policy(root: _Section) -> EligibilityPolicy | None:
+    section = root.section("eligibility")
+    rules = [_rule(item) for item in section.items("rules")]
+    section.finish()
+    built = tuple(rule for rule in rules if rule is not None)
+    if len(built) != len(rules):
+        return None
+    return _guard(root.errors, "eligibility.rules", lambda: EligibilityPolicy(built))
+
+
+def _indexes(section: _Section) -> tuple[WatchedIndex, ...]:
+    watched: list[WatchedIndex] = []
+    for name in section.strings("views", []):
+        try:
+            watched.append(WatchedIndex.view(name))
+        except ValueError as error:
+            section.error("views", str(error))
+    for item in section.items("nouveau"):
+        design_doc, name = item.text("design_doc"), item.text("index")
+        item.finish()
+        if design_doc and name:
+            try:
+                watched.append(WatchedIndex.nouveau(design_doc, name))
+            except ValueError as error:
+                section.errors.append(f"{item.path}: {error}")
+    if not watched:
+        section.errors.append("indexes: watch at least one view design document or Nouveau index")
+    return tuple(watched)
+
+
+def _candidates(root: _Section, base_dir: Path) -> CsvCandidatesConfig:
+    section = root.section("candidates")
+    if section.text("type", "csv") != "csv":
+        section.error("type", "only 'csv' is available")
+    path = section.text("path")
+    config = CsvCandidatesConfig(
+        path=base_dir / path if path else base_dir,
+        id_column=section.text("id_column"),
+        partition_column=_optional_text(section, "partition_column"),
+        delimiter=section.text("delimiter", ","),
+    )
+    section.finish()
+    return config
+
+
+@dataclass(frozen=True)
+class _IndexOptions:
+    indexes: tuple[WatchedIndex, ...]
+    poll_interval_seconds: float
+    catch_up_timeout_seconds: float
+    tolerance: int
+    compare_purge_seq: bool
+
+
+def _index_options(root: _Section) -> _IndexOptions:
+    section = root.section("indexes")
+    options = _IndexOptions(
+        indexes=_indexes(section),
+        poll_interval_seconds=section.number("poll_interval_seconds", 5.0, positive=True),
+        catch_up_timeout_seconds=section.number("catch_up_timeout_seconds", 900.0, positive=True),
+        tolerance=section.integer("caught_up_tolerance", 0),
+        compare_purge_seq=section.flag("compare_purge_seq", True),
+    )
+    section.finish()
+    return options
+
+
+def _thresholds(root: _Section) -> HealthThresholds | None:
+    section = root.section("thresholds", required=False)
+    values = (
+        section.number("max_response_time_ms", 3000.0, positive=True),
+        section.number("max_error_rate", 0.0),
+        section.optional_integer("max_sentinel_backlog"),
+        section.optional_integer("expected_nodes", low=1),
+        section.integer("rebuild_pending_changes", 20_000, low=1),
+    )
+    section.finish()
+    return _guard(root.errors, "thresholds", partial(HealthThresholds, *values))
+
+
+def _probes(root: _Section) -> ProbeConfig:
+    section = root.section("health", required=False)
+    probe_paths = section.strings("probe_paths", ["/api/info"])
+    probes_per_path = section.integer("probes_per_path", 3, low=1, high=20)
+    for path in probe_paths:
+        if not path.startswith("/"):
+            section.error("probe_paths", f"{path!r} must start with '/'")
+    section.finish()
+    return ProbeConfig(probe_paths, probes_per_path)
+
+
+def _fail(errors: list[str]) -> ConfigError:
+    return ConfigError("invalid configuration:\n  " + "\n  ".join(errors))
+
+
+def parse_config(data: object, base_dir: Path) -> Config:
+    errors: list[str] = []
+    root = _Section(data, "", errors)
+    name = root.text("name", pattern=SAFE_NAME)
+    instance = _instance(root)
+    target = root.section("target")
+    database = target.text("database")
+    template = _guard(
+        errors,
+        "target.document_id_template",
+        partial(DocumentIdTemplate, target.text("document_id_template", "{candidate_id}")),
+    )
+    target.finish()
+    policy = _policy(root)
+    candidates = _candidates(root, base_dir)
+    batch = root.section("batch")
+    size = _guard(
+        errors, "batch.size", partial(BatchSize, batch.integer("size", low=1, high=MAX_BATCH_SIZE))
+    )
+    pause = batch.number("pause_seconds", 30.0)
+    batch.finish()
+    index_options = _index_options(root)
+    thresholds = _thresholds(root)
+    probes = _probes(root)
+    audit = root.section("audit")
+    audit_dir = audit.text("directory")
+    audit.finish()
+    root.finish()
+    catch_up = _guard(
+        errors,
+        "indexes",
+        partial(
+            CatchUpPolicy,
+            index_options.tolerance,
+            index_options.compare_purge_seq,
+            thresholds.rebuild_pending_changes if thresholds else 1,
+        ),
+    )
+    if (
+        errors
+        or template is None
+        or policy is None
+        or size is None
+        or thresholds is None
+        or catch_up is None
+    ):
+        raise _fail(errors)
+    settings = _guard(
+        errors,
+        "configuration",
+        partial(
+            PurgeSettings,
+            database=database,
+            document_id_template=template,
+            policy=policy,
+            batch_size=size,
+            pause_seconds=pause,
+            indexes=index_options.indexes,
+            catch_up=catch_up,
+            poll_interval_seconds=index_options.poll_interval_seconds,
+            catch_up_timeout_seconds=index_options.catch_up_timeout_seconds,
+            health=thresholds,
+        ),
+    )
+    if settings is None:
+        raise _fail(errors)
+    return Config(
+        name=name,
+        instance=instance,
+        settings=settings,
+        candidates=candidates,
+        probes=probes,
+        audit_directory=base_dir / audit_dir,
+    )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from cht_purge.application.ports import AuditLog, Clock
@@ -41,7 +42,12 @@ class RunUntilStopped:
         self._clock = clock
         self._settings = settings
 
-    def execute(self, mode: RunMode, max_batches: int) -> RunReport:
+    def execute(
+        self,
+        mode: RunMode,
+        max_batches: int,
+        on_batch: Callable[[BatchRecord], None] | None = None,
+    ) -> RunReport:
         with self._audit.exclusive():
             try:
                 run = self._plan.execute(mode, max_batches)
@@ -58,7 +64,10 @@ class RunUntilStopped:
 
             records: list[BatchRecord] = []
             while run.next_position() is not None:
-                records.append(self._execute_batch.execute(run))
+                record = self._execute_batch.execute(run)
+                records.append(record)
+                if on_batch is not None:
+                    on_batch(record)
                 if run.stop is None:
                     self._clock.sleep(self._settings.pause_seconds)
             return RunReport(run.run_id, mode, tuple(records), run.stop, preflight)
