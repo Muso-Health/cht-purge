@@ -9,7 +9,6 @@ from cht_purge.adapters.postgresql import (
     Database,
     PostgresAuditLog,
     PostgresCandidateSource,
-    import_candidates,
 )
 from cht_purge.application.ports import AuditLogBusyError, UnexpectedResponseError
 from cht_purge.application.settings import PurgeSettings
@@ -23,6 +22,7 @@ from cht_purge.application.use_cases import (
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.stop import StopReason
 from tests.application.world import INFO, World, eligible, ineligible, settings
+from tests.postgresql import load_csv
 
 LIST = "old-reports"
 
@@ -66,7 +66,7 @@ def world(database: Database, tmp_path: Path) -> World:
     path = tmp_path / "candidates.csv"
     path.write_text("id,form,partition\na,f,2019\nb,f,2019\nc,f,2019\nd,f,2020\ne,f,2020\n")
     world = World(documents=[eligible("a"), ineligible("b"), eligible("d")])
-    import_candidates(database, LIST, path, FakeClock(world.clock.now()))
+    load_csv(database, LIST, path, FakeClock(world.clock.now()))
     return world
 
 

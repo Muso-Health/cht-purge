@@ -16,6 +16,7 @@ import yaml
 
 from cht_purge.application.settings import PurgeSettings, VerificationSettings
 from cht_purge.domain.batch import MAX_BATCH_SIZE, BatchSize
+from cht_purge.domain.candidate_files import CandidateFields, FileFormat
 from cht_purge.domain.eligibility import (
     DateBefore,
     DateFormat,
@@ -80,9 +81,18 @@ class PostgresqlConfig:
 
 
 @dataclass(frozen=True)
+class CandidateImportConfig:
+    """``file_format`` None: each file's name says its format."""
+
+    fields: CandidateFields = field(default_factory=CandidateFields)
+    file_format: FileFormat | None = None
+
+
+@dataclass(frozen=True)
 class PostgresqlCandidatesConfig:
     kind: ClassVar[str] = "postgresql"
     list: str
+    importing: CandidateImportConfig = field(default_factory=CandidateImportConfig)
 
 
 @dataclass(frozen=True)
@@ -578,8 +588,9 @@ def _candidates(root: _Section, base_dir: Path) -> CsvCandidatesConfig | Postgre
     kind = section.text("type", "csv")
     if kind == "postgresql":
         list_name = section.text("list", pattern=SAFE_NAME)
+        importing = _importing(section.section("import", required=False))
         section.finish()
-        return PostgresqlCandidatesConfig(list_name)
+        return PostgresqlCandidatesConfig(list_name, importing)
     if kind != "csv":
         section.error("type", "must be csv or postgresql")
     path = section.text("path")
@@ -591,6 +602,22 @@ def _candidates(root: _Section, base_dir: Path) -> CsvCandidatesConfig | Postgre
     )
     section.finish()
     return config
+
+
+def _importing(section: _Section) -> CandidateImportConfig:
+    file_format = section.text("format", "auto")
+    formats = ["auto", *(f.value for f in FileFormat)]
+    if file_format not in formats:
+        section.error("format", f"must be one of {', '.join(formats)}")
+    fields = section.section("fields", required=False)
+    defaults = CandidateFields()
+    names = {key: fields.text(key, getattr(defaults, key)) for key in ("id", "form", "partition")}
+    fields.finish()
+    section.finish()
+    built = _guard(section.errors, fields.path, lambda: CandidateFields(**names))
+    return CandidateImportConfig(
+        built or defaults, None if file_format not in formats[1:] else FileFormat(file_format)
+    )
 
 
 def _audit(

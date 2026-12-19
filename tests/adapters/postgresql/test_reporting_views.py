@@ -13,7 +13,6 @@ from cht_purge.adapters.postgresql import (
     Database,
     PostgresAuditLog,
     PostgresCandidateSource,
-    import_candidates,
 )
 from cht_purge.adapters.postgresql.demo import LIST
 from cht_purge.domain.audit import RunRecord
@@ -23,6 +22,7 @@ from cht_purge.domain.schedule import WindowSpan
 from cht_purge.domain.stop import Stop, StopReason
 from cht_purge.domain.targets import Target
 from tests.adapters.test_jsonl_audit import full_record
+from tests.postgresql import load_csv
 
 REPORTING_VIEWS = (
     "report_targets",
@@ -250,7 +250,7 @@ DOCUMENT = Target("document", "medic", DocumentIdTemplate("{candidate_id}"))
 def status(database: Database, tmp_path: Any) -> PostgresAuditLog:
     path = tmp_path / "c.csv"
     path.write_text("id,partition\na,2019\n", encoding="utf-8")
-    import_candidates(database, "l", path, FakeClock(datetime.now(UTC)))
+    load_csv(database, "l", path, FakeClock(datetime.now(UTC)))
     PostgresCandidateSource(database, "l").register(DOCUMENT)
     return PostgresAuditLog(database, "l", "document")
 

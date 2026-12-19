@@ -18,7 +18,14 @@ from cht_purge.adapters.csv_source import CandidateFileError
 from cht_purge.adapters.jsonl_audit import AuditLogError
 from cht_purge.adapters.record_keeping import RecordKeepingError
 from cht_purge.adapters.system_clock import SystemClock
-from cht_purge.application.ports import AuditLogBusyError, Clock
+from cht_purge.application.ports import (
+    AuditLogBusyError,
+    CandidateFilesError,
+    CandidateImportRefusedError,
+    Clock,
+)
+from cht_purge.application.use_cases.import_candidates import ImportRequest
+from cht_purge.domain.candidate_files import MalformedCandidateError
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WhenClosed
 from cht_purge.domain.stop import RunEnd, run_end
@@ -91,9 +98,15 @@ def _parser() -> argparse.ArgumentParser:
     importer = commands.add_parser(
         "import-candidates",
         parents=[common],
-        help="load a CSV with columns id, partition and optionally form into the candidate list",
+        help="load candidate files (CSV or JSON Lines) into the candidate list",
     )
-    importer.add_argument("--file", required=True, type=Path, help="CSV file to import")
+    importer.add_argument(
+        "--source",
+        "--file",
+        dest="source",
+        required=True,
+        help="a file or a folder, read recursively; gs://bucket/object or gs://bucket/prefix/",
+    )
     commands.add_parser(
         "plan", parents=[common], help="show progress and the next batch (no CHT access)"
     )
@@ -204,6 +217,9 @@ def run_cli(
         AuditLogError,
         AuditLogBusyError,
         RecordKeepingError,
+        CandidateFilesError,
+        CandidateImportRefusedError,
+        MalformedCandidateError,
     ) as error:
         output.error(str(error))
         return EXIT_ERROR
@@ -261,12 +277,19 @@ def _import_candidates(context: _Context) -> int:
     config = context.config
     if not isinstance(config.candidates, PostgresqlCandidatesConfig):
         raise ConfigError("import-candidates needs candidates of type postgresql")
-    adapters = composition.postgresql_adapters()
+    options = config.candidates
+    request = ImportRequest(
+        options.list,
+        context.args.source,
+        options.importing.fields,
+        options.importing.file_format,
+    )
     with composition.postgresql_database(config, context.environ) as database:
-        report = adapters.import_candidates(
-            database, config.candidates.list, context.args.file, context.clock
+        use_case = composition.import_candidates(database, request.source, context.clock)
+        loaded = use_case.execute(
+            request, on_file=lambda imported: context.say(render.file_import_line(imported))
         )
-    for line in render.import_report(report, config.candidates.list):
+    for line in render.import_summary(loaded, options.list):
         context.say(line)
     return EXIT_OK
 

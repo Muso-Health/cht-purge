@@ -10,7 +10,6 @@ from cht_purge.adapters.postgresql import (
     Database,
     PostgresCandidateSource,
     PostgresVerificationLog,
-    import_candidates,
 )
 from cht_purge.domain.candidates import CandidateCursor
 from cht_purge.domain.identifiers import CandidateId, DocumentId, DocumentIdTemplate, Revision
@@ -31,6 +30,7 @@ from cht_purge.domain.verification import (
     VerificationScope,
 )
 from tests.adapters.test_jsonl_audit import T0
+from tests.postgresql import load_csv
 
 LIST = "old-reports"
 DOCUMENT = Target("document", "medic", DocumentIdTemplate("{candidate_id}"))
@@ -43,7 +43,7 @@ def source(database: Database, tmp_path: Path) -> PostgresCandidateSource:
     path = tmp_path / "candidates.csv"
     rows = [f"{c},{p}" for p, ids in IDS.items() for c in ids]
     path.write_text("id,partition\n" + "\n".join(rows) + "\n", encoding="utf-8")
-    import_candidates(database, LIST, path, FakeClock(T0))
+    load_csv(database, LIST, path, FakeClock(T0))
     source = PostgresCandidateSource(database, LIST)
     source.register(DOCUMENT)
     statuses = {"a": "purged", "b": "absent", "c": "purged", "d": "purged", "e": "purged"}
@@ -119,7 +119,7 @@ class TestPurgedCandidates:
         path.write_text(
             "id,partition\n" + "".join(f"c{i:05d},2019\n" for i in range(5000)), encoding="utf-8"
         )
-        import_candidates(database, "many", path, FakeClock(T0))
+        load_csv(database, "many", path, FakeClock(T0))
         many = PostgresCandidateSource(database, "many")
         many.register(DOCUMENT)
         many.record_outcomes(

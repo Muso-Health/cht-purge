@@ -7,6 +7,7 @@ import pytest
 
 from cht_purge.application.settings import VerificationSettings
 from cht_purge.cli.config import (
+    CandidateImportConfig,
     ConfigError,
     JsonlAuditConfig,
     PostgresqlAuditConfig,
@@ -19,6 +20,7 @@ from cht_purge.cli.config import (
     read_dsn,
 )
 from cht_purge.domain.batch import BatchSize
+from cht_purge.domain.candidate_files import CandidateFields, FileFormat
 from cht_purge.domain.eligibility import DateBefore, DateFormat, FieldEquals, FieldIn
 from cht_purge.domain.identifiers import DocumentIdTemplate
 from cht_purge.domain.indexes import WatchedIndex
@@ -329,6 +331,38 @@ class TestPostgresql:
         assert config.postgresql == PostgresqlConfig("PURGE_DATABASE_URL", "cht_purge")
         assert config.candidates == PostgresqlCandidatesConfig("old-reports")
         assert config.audit == PostgresqlAuditConfig()
+
+    def test_import_defaults_to_the_csv_header_and_the_file_name(self, tmp_path: Path) -> None:
+        config = load(tmp_path, postgresql_data())
+        assert isinstance(config.candidates, PostgresqlCandidatesConfig)
+        assert config.candidates.importing == CandidateImportConfig(CandidateFields(), None)
+
+    def test_import_fields_and_format(self, tmp_path: Path) -> None:
+        data = postgresql_data()
+        data["candidates"]["import"] = {
+            "format": "jsonl",
+            "fields": {"id": "uuid", "partition": "reported_year"},
+        }
+        config = load(tmp_path, data)
+        assert isinstance(config.candidates, PostgresqlCandidatesConfig)
+        assert config.candidates.importing == CandidateImportConfig(
+            CandidateFields("uuid", "form", "reported_year"), FileFormat.JSON_LINES
+        )
+
+    @pytest.mark.parametrize(
+        ("section", "where"),
+        [
+            ({"format": "parquet"}, "candidates.import.format"),
+            ({"fields": {"id": "x", "partition": "x"}}, "candidates.import.fields"),
+            ({"fields": {"uuid": "x"}}, "candidates.import.fields.uuid"),
+            ({"fields": {"id": ""}}, "candidates.import.fields.id"),
+            ({"other": 1}, "candidates.import.other"),
+        ],
+    )
+    def test_invalid_import(self, tmp_path: Path, section: dict[str, Any], where: str) -> None:
+        data = postgresql_data()
+        data["candidates"]["import"] = section
+        assert where in errors_of(tmp_path, data)
 
     def test_password_and_reconnection(self, tmp_path: Path) -> None:
         data = postgresql_data()

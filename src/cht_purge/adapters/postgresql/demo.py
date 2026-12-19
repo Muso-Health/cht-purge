@@ -8,17 +8,17 @@ Never point this at a database holding real records: it writes a made-up candida
 from __future__ import annotations
 
 import argparse
-import csv
 import random
-import tempfile
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, time, timedelta
-from pathlib import Path
 
 from cht_purge.adapters.memory import FakeClock
 from cht_purge.domain.audit import BatchRecord, IndexCatchUp, PurgeOutcome, RunRecord
 from cht_purge.domain.batch import BatchSize, Discarded, DiscardKind, PurgeStatus
+from cht_purge.domain.candidate_files import CandidateFile
+from cht_purge.domain.candidates import Candidate
 from cht_purge.domain.health import (
     ApplicationHealth,
     ClusterHealth,
@@ -56,7 +56,7 @@ from cht_purge.domain.verification import (
 from .audit_log import PostgresAuditLog
 from .candidate_source import PostgresCandidateSource
 from .database import Database
-from .importer import import_candidates
+from .importer import PostgresCandidateLoader
 from .migrations import migrate
 from .verification_log import PostgresVerificationLog
 
@@ -88,6 +88,23 @@ DEFAULT_PARTITIONS = {
     "2020": 50_000,
     "2021": 50_000,
 }
+
+
+class _Rows:
+    def __init__(self, queue: list[tuple[str, str]]) -> None:
+        self._queue = queue
+
+    def __iter__(self) -> Iterator[Candidate]:
+        return (Candidate(CandidateId(cid), p, "demo_form") for p, cid in self._queue)
+
+    @property
+    def sha256(self) -> str:
+        return "0" * 64
+
+
+@contextmanager
+def _rows(queue: list[tuple[str, str]]) -> Iterator[_Rows]:
+    yield _Rows(queue)
 
 
 @dataclass(frozen=True)
@@ -131,13 +148,9 @@ def load_demo(
     sizes = partitions or DEFAULT_PARTITIONS
     start = (now - timedelta(days=days)).replace(hour=12, minute=0, second=0, microsecond=0)
     queue = [(p, f"{p}-{n:07d}") for p in sorted(sizes) for n in range(sizes[p])]
-    with tempfile.TemporaryDirectory() as directory:
-        path = Path(directory) / "candidates.csv"
-        with path.open("w", newline="", encoding="utf-8") as handle:
-            writer = csv.writer(handle)
-            writer.writerow(["id", "form", "partition"])
-            writer.writerows((cid, "demo_form", p) for p, cid in queue)
-        import_candidates(database, LIST, path, FakeClock(start))
+    PostgresCandidateLoader(database, FakeClock(start)).load(
+        LIST, CandidateFile("demo/candidates.jsonl", 1, "demo"), lambda: _rows(queue)
+    )
     source = PostgresCandidateSource(database, LIST)
     source.register(DOCUMENT)
     rng = random.Random(seed)

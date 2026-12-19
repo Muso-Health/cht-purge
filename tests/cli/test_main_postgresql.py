@@ -46,6 +46,46 @@ def test_migrate_then_import(cli: Cli) -> None:
     assert "rows read 5, new candidates 0, already known 5" in cli.output
 
 
+def write_export(root: Path, files: dict[str, str]) -> Path:
+    for name, text in files.items():
+        path = root / "export" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return root / "export"
+
+
+def jsonl(*rows: tuple[str, object]) -> str:
+    return "".join(
+        json.dumps({"uuid": cid, "form": "home_visit", "reported_year": year}) + "\n"
+        for cid, year in rows
+    )
+
+
+def test_import_a_folder_of_json_lines_with_configured_fields(cli: Cli) -> None:
+    cli.data["candidates"]["import"] = {"fields": {"id": "uuid", "partition": "reported_year"}}
+    export = write_export(
+        cli.tmp_path,
+        {
+            "2018/part-0.json": jsonl(("u1", "2018"), ("u2", 2018)),
+            "2018/part-1.json": "",
+            "2019/part-0.json": jsonl(("u3", 2019)),
+        },
+    )
+    assert cli("migrate") == EXIT_OK
+    assert cli("import-candidates", "--source", str(export)) == EXIT_OK
+    assert f"{export}/2018/part-0.json: rows 2, new 2, already known 0" in cli.output
+    assert "rows read 3, new candidates 3, already known 0" in cli.output
+    assert cli("validate") == EXIT_OK
+    assert "2018: 2 candidates, 2 pending" in cli.output
+
+
+def test_import_reports_a_malformed_line(cli: Cli) -> None:
+    export = write_export(cli.tmp_path, {"2018/part-0.jsonl": '{"id":"a","partition":1}\n{x\n'})
+    assert cli("migrate") == EXIT_OK
+    assert cli("import-candidates", "--source", str(export)) == EXIT_ERROR
+    assert f"{export}/2018/part-0.jsonl line 2: not valid JSON" in cli.output
+
+
 def test_import_refuses_changes(cli: Cli) -> None:
     ready(cli)
     changed = cli.tmp_path / "changed.csv"

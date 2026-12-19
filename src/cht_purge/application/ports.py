@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime
@@ -10,6 +10,7 @@ from typing import Protocol
 
 from cht_purge.domain.audit import BatchRecord, RunRecord
 from cht_purge.domain.batch import PurgeRequest
+from cht_purge.domain.candidate_files import CandidateFile, FileImport
 from cht_purge.domain.candidates import Candidate, CandidateCursor, CandidateSlice
 from cht_purge.domain.documents import StoredDocument
 from cht_purge.domain.health import ApplicationHealth, ClusterHealth
@@ -48,6 +49,49 @@ class PurgeResponse:
     purged: Mapping[DocumentId, tuple[Revision, ...]]
     http_status: int
     latency_ms: float
+
+
+class CandidateFilesError(Exception):
+    """Candidate files cannot be listed or read, or not imported as asked."""
+
+
+class CandidateImportRefusedError(Exception):
+    """A candidate file contradicts itself or the list; nothing of it was loaded."""
+
+
+class CandidateFiles(Protocol):
+    """Where candidate files are kept: one file, or every file under a folder or prefix."""
+
+    def files(self, location: str) -> Sequence[CandidateFile]:
+        """The file at ``location``, or every file under it, recursively, in name order."""
+        ...
+
+    def lines(self, file: CandidateFile) -> AbstractContextManager[Iterable[bytes]]:
+        """The file's lines, decompressed, read as they are consumed."""
+        ...
+
+
+class CandidateReading(Protocol):
+    """The candidates of one file; ``sha256`` is that of its content once read to the end."""
+
+    def __iter__(self) -> Iterator[Candidate]: ...
+
+    @property
+    def sha256(self) -> str: ...
+
+
+class CandidateLoader(Protocol):
+    """Adds the candidates of a file to a list, in one transaction."""
+
+    def load(
+        self,
+        list_name: str,
+        file: CandidateFile,
+        read: Callable[[], AbstractContextManager[CandidateReading]],
+    ) -> FileImport:
+        """``read`` opens the file again from its start each time it is called, so a load
+        interrupted by a dropped connection is done again from the start."""
+        ...
 
 
 class CandidateSource(Protocol):

@@ -12,7 +12,6 @@ from cht_purge.adapters.postgresql import (
     LockLostError,
     PostgresAuditLog,
     PostgresCandidateSource,
-    import_candidates,
 )
 from cht_purge.application.ports import AuditLogUnavailableError
 from cht_purge.domain.audit import RunRecord
@@ -22,6 +21,7 @@ from cht_purge.domain.run import RunMode
 from cht_purge.domain.stop import StopReason
 from cht_purge.domain.targets import Target
 from tests.adapters.test_jsonl_audit import T0, full_record
+from tests.postgresql import load_csv
 
 LIST = "big"
 DOCUMENT = Target("document", "medic", DocumentIdTemplate("{candidate_id}"))
@@ -43,7 +43,7 @@ def outcome(candidate: str, status: OutcomeStatus) -> Outcome:
 def source(database: Database, tmp_path: Path) -> PostgresCandidateSource:
     path = tmp_path / "c.csv"
     path.write_text("id,partition\na,2019\nb,2019\nc,2020\n", encoding="utf-8")
-    import_candidates(database, LIST, path, FakeClock(T0))
+    load_csv(database, LIST, path, FakeClock(T0))
     source = PostgresCandidateSource(database, LIST)
     source.register(DOCUMENT)
     return source
@@ -135,7 +135,7 @@ class TestCounters:
         source.register(INFO)
         more = tmp_path / "more.csv"
         more.write_text("id,partition\nd,2020\ne,2021\n", encoding="utf-8")
-        import_candidates(database, LIST, more, FakeClock(T0))
+        load_csv(database, LIST, more, FakeClock(T0))
         counted = database.connection.execute(
             "SELECT target, partition, status, n FROM outcome_count WHERE n > 0 ORDER BY 1, 2, 3"
         ).fetchall()

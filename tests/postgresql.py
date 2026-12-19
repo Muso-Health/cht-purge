@@ -10,9 +10,15 @@ import secrets
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
+
+from cht_purge.adapters.local_files import LocalCandidateFiles
+from cht_purge.application.ports import Clock
+from cht_purge.application.use_cases.import_candidates import ImportCandidates, ImportRequest
+from cht_purge.domain.candidate_files import FileImport
 
 DATABASE_URL_ENV = "CHT_PURGE_TEST_DATABASE_URL"
 REQUIRED_ENV = "CHT_PURGE_REQUIRE_POSTGRESQL"
@@ -21,12 +27,21 @@ try:
     import psycopg
     from psycopg import sql
 
-    from cht_purge.adapters.postgresql import Database, migrate
+    from cht_purge.adapters.postgresql import Database, PostgresCandidateLoader, migrate
     from cht_purge.adapters.postgresql.demo import load_demo
 
     HAVE_PSYCOPG = True
 except ImportError:  # pragma: no cover - the postgresql extra is not installed
     HAVE_PSYCOPG = False
+
+
+def load_csv(database: Any, list_name: str, path: Path, clock: Clock) -> FileImport:
+    """Import one local CSV file with the default columns id, form and partition."""
+    loader = PostgresCandidateLoader(database, clock)
+    (imported,) = ImportCandidates(LocalCandidateFiles(), loader).execute(
+        ImportRequest(list_name, str(path))
+    )
+    return imported
 
 
 def _unavailable(reason: str) -> None:

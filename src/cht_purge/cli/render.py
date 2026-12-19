@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -14,6 +15,7 @@ from cht_purge.application.use_cases import (
     VerificationReport,
 )
 from cht_purge.domain.audit import BatchRecord
+from cht_purge.domain.candidate_files import FileImport
 from cht_purge.domain.health import HealthSnapshot
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WindowState
@@ -23,7 +25,7 @@ from cht_purge.domain.verification import VerificationBatch, VerificationPass, V
 from .config import Config
 
 if TYPE_CHECKING:
-    from cht_purge.adapters.postgresql import ImportReport, ReportingGrant
+    from cht_purge.adapters.postgresql import ReportingGrant
 
 
 def config_facts(config: Config) -> list[str]:
@@ -102,11 +104,18 @@ def batch_line(record: BatchRecord) -> str:
     )
 
 
-def import_report(report: ImportReport, list_name: str) -> list[str]:
+def file_import_line(imported: FileImport) -> str:
+    return (
+        f"{imported.file.location}: rows {imported.rows}, new {imported.new}, "
+        f"already known {imported.known} (import {imported.import_id})"
+    )
+
+
+def import_summary(loaded: Sequence[FileImport], list_name: str) -> list[str]:
     return [
-        f"imported into list {list_name} (import {report.import_id}, sha256 {report.file_sha256})",
-        f"rows read {report.rows_read}, new candidates {report.rows_inserted}, "
-        f"already known {report.rows_unchanged}",
+        f"imported {len(loaded)} file(s) into list {list_name}",
+        f"rows read {sum(f.rows for f in loaded)}, new candidates {sum(f.new for f in loaded)}, "
+        f"already known {sum(f.known for f in loaded)}",
     ]
 
 

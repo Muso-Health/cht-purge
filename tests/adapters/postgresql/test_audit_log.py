@@ -8,7 +8,6 @@ from cht_purge.adapters.postgresql import (
     Database,
     PostgresAuditLog,
     PostgresCandidateSource,
-    import_candidates,
 )
 from cht_purge.application.ports import AuditLogBusyError
 from cht_purge.domain.audit import RunRecord
@@ -18,6 +17,7 @@ from cht_purge.domain.schedule import WindowSpan
 from cht_purge.domain.stop import Stop, StopReason
 from cht_purge.domain.targets import Target
 from tests.adapters.test_jsonl_audit import T0, full_record
+from tests.postgresql import load_csv
 
 LIST = "old-reports"
 DOCUMENT = Target("document", "medic", DocumentIdTemplate("{candidate_id}"))
@@ -28,7 +28,7 @@ RUN_ID = "20260301T090000000000Z"
 def audit(database: Database, tmp_path: Path) -> PostgresAuditLog:
     path = tmp_path / "candidates.csv"
     path.write_text("id,partition\na,2019\n", encoding="utf-8")
-    import_candidates(database, LIST, path, FakeClock(T0))
+    load_csv(database, LIST, path, FakeClock(T0))
     PostgresCandidateSource(database, LIST).register(DOCUMENT)
     return PostgresAuditLog(database, LIST, DOCUMENT.name)
 

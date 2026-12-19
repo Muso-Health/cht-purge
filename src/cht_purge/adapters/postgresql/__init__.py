@@ -8,7 +8,7 @@ from .candidate_source import PostgresCandidateSource
 from .connection import Connection, connect
 from .database import Database
 from .errors import DatabaseUnavailableError, LockLostError, RecordKeepingError
-from .importer import CandidateImportError, ImportReport, import_candidates
+from .importer import CandidateImportError, PostgresCandidateLoader
 from .migrations import Migration, available_migrations, check_schema, migrate
 from .reporting_access import ReportingGrant, grant_reporting
 from .verification_log import PostgresVerificationLog
@@ -18,10 +18,10 @@ __all__ = [
     "Connection",
     "Database",
     "DatabaseUnavailableError",
-    "ImportReport",
     "LockLostError",
     "Migration",
     "PostgresAuditLog",
+    "PostgresCandidateLoader",
     "PostgresCandidateSource",
     "PostgresVerificationLog",
     "RecordKeepingError",
@@ -30,6 +30,5 @@ __all__ = [
     "check_schema",
     "connect",
     "grant_reporting",
-    "import_candidates",
     "migrate",
 ]

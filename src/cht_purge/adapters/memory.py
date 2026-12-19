@@ -6,18 +6,22 @@ import dataclasses
 import hashlib
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime, timedelta
 
 from cht_purge.application.ports import (
     AuditLogBusyError,
     AuditLogUnavailableError,
+    CandidateFilesError,
+    CandidateImportRefusedError,
+    CandidateReading,
     PresenceCheck,
     PurgeResponse,
     UnexpectedResponseError,
 )
 from cht_purge.domain.audit import BatchRecord, RunRecord
 from cht_purge.domain.batch import PurgeRequest
+from cht_purge.domain.candidate_files import CandidateFile, FileImport, PartitionCount
 from cht_purge.domain.candidates import Candidate, CandidateCursor, CandidateSlice
 from cht_purge.domain.documents import StoredDocument
 from cht_purge.domain.health import (
@@ -58,6 +62,90 @@ def sample_key(seed: int, candidate_id: str) -> float:
     """A stable number in [0, 1) per candidate and seed, for sampling."""
     digest = hashlib.sha256(f"{seed}:{candidate_id}".encode()).digest()
     return int.from_bytes(digest[:8], "big") / 2**64
+
+
+class InMemoryCandidateFiles:
+    """Files by location; a location ending without a file name lists what lies under it."""
+
+    def __init__(self, contents: Mapping[str, bytes]) -> None:
+        self.contents = dict(contents)
+        self.opened: list[str] = []
+
+    def sha256(self, location: str) -> str:
+        return hashlib.sha256(self.contents[location]).hexdigest()
+
+    def files(self, location: str) -> Sequence[CandidateFile]:
+        if location in self.contents:
+            names = [location]
+        else:
+            folder = location.rstrip("/") + "/"
+            names = sorted(name for name in self.contents if name.startswith(folder))
+        return [
+            CandidateFile(name, len(self.contents[name]), f"sha256:{self.sha256(name)}")
+            for name in names
+        ]
+
+    @contextmanager
+    def lines(self, file: CandidateFile) -> Iterator[Iterable[bytes]]:
+        if file.location not in self.contents:
+            raise CandidateFilesError(f"cannot read {file.location}")
+        self.opened.append(file.location)
+        yield iter(self.contents[file.location].splitlines(keepends=True))
+
+
+class InMemoryCandidateLoader:
+    """Candidate lists with the loading rules of the real system of record."""
+
+    def __init__(self) -> None:
+        self.candidates: dict[str, dict[str, Candidate]] = {}
+        self.imports: list[FileImport] = []
+        self.fail_first_attempts = 0
+
+    def load(
+        self,
+        list_name: str,
+        file: CandidateFile,
+        read: Callable[[], AbstractContextManager[CandidateReading]],
+    ) -> FileImport:
+        while True:
+            with read() as reading:
+                rows = iter(reading)
+                if self.fail_first_attempts:
+                    self.fail_first_attempts -= 1
+                    next(rows, None)
+                    continue
+                staged = list(rows)
+                sha256 = reading.sha256
+            break
+        known = self.candidates.setdefault(list_name, {})
+        distinct = {c.id: c for c in staged}
+        if len({(c.id, c.form, c.partition) for c in staged}) != len(distinct):
+            raise CandidateImportRefusedError(
+                "candidate(s) listed more than once with different form or partition"
+            )
+        changed = sorted(
+            cid
+            for cid, c in distinct.items()
+            if cid in known and (known[cid].form, known[cid].partition) != (c.form, c.partition)
+        )
+        if changed:
+            raise CandidateImportRefusedError(
+                f"{len(changed)} candidate(s) already in list {list_name!r} differ in form or "
+                f"partition; refusing to change them: {', '.join(changed)}"
+            )
+        rows_of = Counter(c.partition for c in staged)
+        new_of = Counter(c.partition for cid, c in distinct.items() if cid not in known)
+        known_of = Counter(c.partition for cid, c in distinct.items() if cid in known)
+        for cid, c in distinct.items():
+            known.setdefault(cid, c)
+        imported = FileImport(
+            file,
+            len(self.imports) + 1,
+            sha256,
+            tuple(PartitionCount(p, rows_of[p], new_of[p], known_of[p]) for p in sorted(rows_of)),
+        )
+        self.imports.append(imported)
+        return imported
 
 
 class InMemoryCandidateSource:

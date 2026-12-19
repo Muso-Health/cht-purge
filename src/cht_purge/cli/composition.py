@@ -20,8 +20,10 @@ from cht_purge.adapters.couchdb3 import (
 from cht_purge.adapters.csv_source import CsvCandidateSource
 from cht_purge.adapters.http import JsonHttp, make_client
 from cht_purge.adapters.jsonl_audit import JsonlAuditLog
+from cht_purge.adapters.local_files import LocalCandidateFiles
 from cht_purge.application.ports import (
     AuditLog,
+    CandidateFiles,
     CandidateSource,
     Clock,
     VerificationLog,
@@ -30,6 +32,7 @@ from cht_purge.application.ports import (
 from cht_purge.application.use_cases import (
     CheckHealth,
     ExecuteNextBatch,
+    ImportCandidates,
     PlanRun,
     ReportStatus,
     RunUntilStopped,
@@ -59,6 +62,15 @@ def postgresql_adapters() -> ModuleType:
             "PostgreSQL support is not installed: pip install 'cht-purge[postgresql]'"
         ) from error
     return postgresql
+
+
+def candidate_files(location: str) -> CandidateFiles:
+    return LocalCandidateFiles()
+
+
+def import_candidates(database: Database, location: str, clock: Clock) -> ImportCandidates:
+    loader = postgresql_adapters().PostgresCandidateLoader(database, clock)
+    return ImportCandidates(candidate_files(location), loader)
 
 
 @contextmanager
