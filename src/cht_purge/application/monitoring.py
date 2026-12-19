@@ -1,0 +1,102 @@
+"""Polling of index catch-up and health snapshots, shared by the use cases."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from cht_purge.domain.audit import IndexCatchUp
+from cht_purge.domain.health import HealthSnapshot
+from cht_purge.domain.indexes import CatchUpPolicy, IndexLag, lag_of, laggards
+from cht_purge.domain.stop import Stop, StopReason
+
+from .ports import (
+    ApplicationHealthProbe,
+    Clock,
+    ClusterHealthProbe,
+    DocumentStore,
+    IndexMonitor,
+    UnexpectedResponseError,
+)
+from .settings import PurgeSettings
+
+
+@dataclass(frozen=True)
+class CatchUpResult:
+    catch_up: tuple[IndexCatchUp, ...]
+    stop: Stop | None
+
+
+def observe_lags(
+    store: DocumentStore, monitor: IndexMonitor, settings: PurgeSettings
+) -> tuple[IndexLag, ...]:
+    database = store.database_info()
+    states = monitor.observe(settings.indexes)
+    if tuple(state.index for state in states) != settings.indexes:
+        raise UnexpectedResponseError("index monitor did not report every watched index")
+    return tuple(lag_of(state, database) for state in states)
+
+
+def _catch_up(
+    lags: tuple[IndexLag, ...], policy: CatchUpPolicy, caught_at: dict[int, float]
+) -> tuple[IndexCatchUp, ...]:
+    return tuple(
+        IndexCatchUp(
+            index=lag.index,
+            caught_up=policy.is_caught_up(lag),
+            seconds=caught_at.get(i) if policy.is_caught_up(lag) else None,
+            pending_changes=lag.pending_changes,
+            purge_seq_behind=lag.purge_seq_behind,
+        )
+        for i, lag in enumerate(lags)
+    )
+
+
+def wait_for_indexes(
+    store: DocumentStore, monitor: IndexMonitor, clock: Clock, settings: PurgeSettings
+) -> CatchUpResult:
+    """Poll until every watched index has caught up with the database, or a limit is hit."""
+    policy = settings.catch_up
+    started = clock.monotonic()
+    caught_at: dict[int, float] = {}
+    while True:
+        lags = observe_lags(store, monitor, settings)
+        elapsed = clock.monotonic() - started
+        for position, lag in enumerate(lags):
+            if policy.is_caught_up(lag):
+                caught_at.setdefault(position, elapsed)
+
+        alarms = [lag for lag in lags if policy.is_rebuild_alarm(lag)]
+        if alarms:
+            detail = ", ".join(
+                f"{lag.index.label} has {lag.pending_changes} pending" for lag in alarms
+            )
+            return CatchUpResult(
+                _catch_up(lags, policy, caught_at), Stop(StopReason.INDEX_REBUILD_ALARM, detail)
+            )
+        behind = laggards(lags, policy)
+        if not behind:
+            return CatchUpResult(_catch_up(lags, policy, caught_at), None)
+        if elapsed >= settings.catch_up_timeout_seconds:
+            detail = ", ".join(
+                f"{lag.index.label} ({lag.pending_changes} pending, "
+                f"purge_seq {lag.purge_seq_behind} behind)"
+                for lag in behind
+            )
+            return CatchUpResult(
+                _catch_up(lags, policy, caught_at),
+                Stop(
+                    StopReason.INDEX_CATCH_UP_TIMEOUT,
+                    f"not caught up after {settings.catch_up_timeout_seconds:g}s: {detail}",
+                ),
+            )
+        clock.sleep(settings.poll_interval_seconds)
+
+
+def take_snapshot(
+    cluster: ClusterHealthProbe, application: ApplicationHealthProbe, clock: Clock
+) -> HealthSnapshot:
+    return HealthSnapshot(
+        taken_at=clock.now(),
+        cluster=cluster.cluster_health(),
+        application=application.application_health(),
+    )

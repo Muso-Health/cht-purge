@@ -1,0 +1,262 @@
+from collections.abc import Mapping
+
+import pytest
+
+from cht_purge.application.ports import UnexpectedResponseError
+from cht_purge.domain.batch import BatchSize, DiscardKind, PurgeStatus
+from cht_purge.domain.health import ProbeSample
+from cht_purge.domain.identifiers import DocumentId, Revision
+from cht_purge.domain.run import RunMode
+from cht_purge.domain.stop import StopReason
+
+from .world import NOUVEAU, VIEW, World, eligible, ineligible, settings
+
+
+class TestDryRun:
+    def test_never_purges_and_reports_the_skip(self) -> None:
+        world = World()
+        report = world.runner().execute(RunMode.DRY_RUN, max_batches=2)
+
+        assert world.store.purge_calls == []
+        assert [r.purge.status for r in report.records] == [PurgeStatus.SKIPPED_DRY_RUN] * 2
+        assert [r.requested for r in report.records] == [("a", "b"), ("c",)]
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.MAX_BATCHES_REACHED
+
+    def test_dry_run_does_not_move_the_checkpoint(self) -> None:
+        world = World()
+        world.runner().execute(RunMode.DRY_RUN, max_batches=2)
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.records[0].requested == ("a", "b")
+
+    def test_explains_discarded_candidates(self) -> None:
+        world = World(documents=[eligible("a"), ineligible("b")])
+        record = world.runner().execute(RunMode.DRY_RUN, max_batches=1).records[0]
+        assert [(d.candidate_id, d.kind) for d in record.discarded] == [
+            ("b", DiscardKind.INELIGIBLE)
+        ]
+        assert record.purged == ()
+
+
+class TestExecute:
+    def test_purges_every_leaf_revision_of_eligible_documents(self) -> None:
+        world = World(documents=[eligible("a", conflict=True), eligible("b")])
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+
+        assert world.store.purge_calls == [
+            {
+                DocumentId("a"): (Revision("2-a"), Revision("2-ac"), Revision("3-ad")),
+                DocumentId("b"): (Revision("2-b"), Revision("3-bd")),
+            }
+        ]
+        record = report.records[0]
+        assert record.purged == ("a", "b")
+        assert record.purge.status is PurgeStatus.COMPLETED
+        assert record.consumed == 2
+        assert record.database_before is not None
+        assert record.database_after is not None
+        assert record.database_after.purge_seq.number > record.database_before.purge_seq.number
+        assert record.health is not None
+        assert record.stop is not None
+        assert record.stop.reason is StopReason.MAX_BATCHES_REACHED
+        assert world.audit.records() == (record,)
+
+    def test_missing_documents_are_skipped_not_errors(self) -> None:
+        world = World(documents=[eligible("b")])
+        record = world.runner().execute(RunMode.EXECUTE, max_batches=1).records[0]
+        assert record.purged == ("b",)
+        assert [(d.candidate_id, d.kind) for d in record.discarded] == [("a", DiscardKind.MISSING)]
+
+    def test_nothing_to_purge_still_advances(self) -> None:
+        world = World(documents=[])
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.records[0].purge.status is PurgeStatus.NOTHING_TO_PURGE
+        assert report.records[0].consumed == 2
+        assert world.store.purge_calls == []
+
+    def test_fetches_at_most_one_batch_and_never_spans_partitions(self) -> None:
+        world = World(config=settings(batch_size=BatchSize(100)))
+        world.runner().execute(RunMode.EXECUTE, max_batches=5)
+        assert world.store.fetch_calls == [["a", "b", "c"], ["d", "e"]]
+
+    def test_pauses_between_batches_but_not_after_the_last(self) -> None:
+        world = World()
+        world.runner().execute(RunMode.EXECUTE, max_batches=2)
+        assert world.clock.sleeps.count(30.0) == 1
+
+    def test_waits_for_indexes_and_records_catch_up_time(self) -> None:
+        world = World()
+        world.monitor.polls_to_catch_up = 3
+        record = world.runner().execute(RunMode.EXECUTE, max_batches=1).records[0]
+        assert [(c.index, c.caught_up) for c in record.catch_up] == [(VIEW, True), (NOUVEAU, True)]
+        assert record.catch_up[0].seconds == 15.0
+        assert world.clock.sleeps.count(5.0) == 3
+
+    def test_index_never_more_than_one_batch_behind(self) -> None:
+        world = World()
+        world.monitor.polls_to_catch_up = 2
+        lag_at_purge: list[int] = []
+
+        def before_purge(_: Mapping[DocumentId, tuple[Revision, ...]]) -> None:
+            lag_at_purge.append(world.monitor.max_purge_seq_behind())
+
+        world.store.before_purge = before_purge
+        world.runner().execute(RunMode.EXECUTE, max_batches=3)
+        assert lag_at_purge == [0, 0, 0]
+
+    def test_resumes_after_last_batch_without_repurging(self) -> None:
+        world = World()
+        world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        world.runner().execute(RunMode.EXECUTE, max_batches=10)
+
+        purged = [doc_id for call in world.store.purge_calls for doc_id in call]
+        assert purged == ["a", "b", "c", "d", "e"]
+        numbers = [r.batch_number for r in world.audit.records()]
+        assert numbers == [1, 2, 3]
+        last_stop = world.audit.records()[-1].stop
+        assert last_stop is not None
+        assert last_stop.reason is StopReason.CANDIDATES_EXHAUSTED
+
+    def test_run_with_nothing_left_reports_exhausted(self) -> None:
+        world = World(partitions={"p": []})
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.records == ()
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.CANDIDATES_EXHAUSTED
+
+    def test_holds_the_audit_lock_while_running(self) -> None:
+        world = World()
+        held: list[bool] = []
+        world.store.before_purge = lambda _: held.append(world.audit.locked)
+        world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert held == [True]
+        assert not world.audit.locked
+
+
+class TestStopConditions:
+    def test_purge_error_stops_and_keeps_candidates_for_retry(self) -> None:
+        world = World()
+        world.store.purge_error = UnexpectedResponseError("HTTP 500 from _purge")
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=5)
+
+        assert len(report.records) == 1
+        record = report.records[0]
+        assert record.purge.status is PurgeStatus.FAILED
+        assert record.consumed == 0
+        assert record.stop is not None
+        assert record.stop.reason is StopReason.PURGE_FAILED
+        assert "HTTP 500" in record.stop.detail
+
+    def test_partial_purge_stops_and_rerun_retries_only_the_rest(self) -> None:
+        world = World()
+        world.store.ignore_on_purge = {DocumentId("b")}
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=5)
+        record = report.records[0]
+        assert record.purge.status is PurgeStatus.PARTIAL
+        assert record.purged == ("a",)
+        assert record.stop is not None
+        assert record.stop.reason is StopReason.PARTIAL_PURGE
+        assert "b" in record.stop.detail
+
+        world.store.ignore_on_purge = set()
+        retry = world.runner().execute(RunMode.EXECUTE, max_batches=1).records[0]
+        assert retry.requested == ("a", "b")
+        assert retry.purged == ("b",)
+        assert [d.kind for d in retry.discarded] == [DiscardKind.MISSING]
+
+    def test_index_catch_up_timeout_after_purge(self) -> None:
+        world = World()
+        world.monitor.polls_to_catch_up = None
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=5)
+        record = report.records[0]
+        assert record.purge.status is PurgeStatus.COMPLETED
+        assert record.consumed == 2
+        assert record.stop is not None
+        assert record.stop.reason is StopReason.INDEX_CATCH_UP_TIMEOUT
+        assert [c.caught_up for c in record.catch_up] == [False, False]
+        assert len(world.store.purge_calls) == 1
+
+    def test_index_behind_before_purge_prevents_purge(self) -> None:
+        world = World()
+        world.store.advance_purge_seq(1)
+        world.monitor.polls_to_catch_up = None
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        record = report.records[0]
+        assert record.purge.status is PurgeStatus.NOT_ATTEMPTED
+        assert record.consumed == 0
+        assert record.stop is not None
+        assert record.stop.reason is StopReason.INDEX_CATCH_UP_TIMEOUT
+        assert world.store.purge_calls == []
+
+    def test_rebuild_alarm_prevents_purge(self) -> None:
+        world = World()
+        world.monitor.pending[VIEW] = 5000
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.INDEX_REBUILD_ALARM
+        assert world.store.purge_calls == []
+
+    def test_slow_application_after_batch_stops_the_run(self) -> None:
+        world = World()
+
+        def slow_after_purge(_: Mapping[DocumentId, tuple[Revision, ...]]) -> None:
+            world.application.samples = (ProbeSample("/api/info", 5000.0, ok=True, detail="200"),)
+
+        world.store.before_purge = slow_after_purge
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=5)
+        assert len(report.records) == 1
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.APPLICATION_SLOW
+        assert len(world.store.purge_calls) == 1
+
+    def test_missing_node_at_preflight_purges_nothing(self) -> None:
+        world = World()
+        world.cluster.all_nodes = ("couchdb@a",)
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.records == ()
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.NODE_MISSING
+        assert world.store.fetch_calls == []
+
+    def test_unexpected_response_stops_the_run(self) -> None:
+        world = World()
+        world.store.fetch_error = UnexpectedResponseError("HTTP 502 from bulk fetch")
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=3)
+        record = report.records[0]
+        assert record.stop is not None
+        assert record.stop.reason is StopReason.UNEXPECTED_RESPONSE
+        assert record.purge.status is PurgeStatus.NOT_ATTEMPTED
+        assert record.consumed == 0
+        assert world.store.purge_calls == []
+
+    def test_unexpected_response_at_preflight(self) -> None:
+        world = World()
+        world.cluster.error = UnexpectedResponseError("HTTP 401")
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.UNEXPECTED_RESPONSE
+        assert report.records == ()
+
+    def test_changed_candidate_source_refuses_to_resume(self) -> None:
+        world = World()
+        world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        world.source.fingerprint_value = "edited"
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.CANDIDATE_SOURCE_CHANGED
+        assert len(world.store.purge_calls) == 1
+
+    def test_short_candidate_slice_is_unexpected(self) -> None:
+        world = World()
+        world.source.truncate_to = 1
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.UNEXPECTED_RESPONSE
+        assert world.store.purge_calls == []
+
+
+@pytest.mark.parametrize("mode", [RunMode.DRY_RUN, RunMode.EXECUTE])
+def test_every_batch_is_audited_with_its_mode(mode: RunMode) -> None:
+    world = World()
+    world.runner().execute(mode, max_batches=2)
+    assert [r.mode for r in world.audit.records()] == [mode, mode]

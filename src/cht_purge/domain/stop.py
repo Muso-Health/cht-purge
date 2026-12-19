@@ -18,6 +18,7 @@ class StopReason(StrEnum):
     SENTINEL_BACKLOG = "sentinel_backlog"
     NODE_MISSING = "node_missing"
     UNEXPECTED_RESPONSE = "unexpected_response"
+    CANDIDATE_SOURCE_CHANGED = "candidate_source_changed"
 
     @property
     def is_alert(self) -> bool:
