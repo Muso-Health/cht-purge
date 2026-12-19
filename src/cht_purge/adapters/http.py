@@ -33,9 +33,30 @@ def make_client(
     )
 
 
+@dataclass(frozen=True)
+class ProbeResult:
+    ok: bool
+    status: int | None
+    latency_ms: float
+    detail: str
+
+
 class JsonHttp:
     def __init__(self, client: httpx.Client) -> None:
         self._client = client
+
+    def probe(self, path: str) -> ProbeResult:
+        """GET a path for its status and latency only; any 2xx counts as success."""
+        started = time.perf_counter()
+        try:
+            response = self._client.get(path)
+        except httpx.HTTPError as error:
+            latency_ms = (time.perf_counter() - started) * 1000
+            return ProbeResult(False, None, latency_ms, f"GET {path}: {error}")
+        latency_ms = (time.perf_counter() - started) * 1000
+        ok = response.is_success
+        detail = f"HTTP {response.status_code}" + ("" if ok else f" {_excerpt(response)}")
+        return ProbeResult(ok, response.status_code, latency_ms, detail)
 
     def get(
         self,
