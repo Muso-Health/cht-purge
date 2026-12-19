@@ -108,3 +108,15 @@ def test_connection_string_never_printed(cli: Cli, database_url: str) -> None:
     password = database_url.split("@", maxsplit=1)[0].rsplit(":", 1)[-1]
     if password:
         assert f":{password}@" not in cli.output
+
+
+def test_grant_reporting_needs_an_existing_role(cli: Cli) -> None:
+    ready(cli)
+    assert cli("grant-reporting", "--role", "no_such_dashboard_role") == EXIT_ERROR
+    assert "role no_such_dashboard_role does not exist" in cli.output
+
+
+def test_grant_reporting_to_a_dashboard_role(cli: Cli, role: tuple[str, str]) -> None:
+    ready(cli)
+    assert cli("grant-reporting", "--role", role[0]) == EXIT_OK
+    assert f"role {role[0]} can read 12 reporting views" in cli.output

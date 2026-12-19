@@ -10,6 +10,7 @@ from .database import Database
 from .errors import DatabaseUnavailableError, LockLostError, RecordKeepingError
 from .importer import CandidateImportError, ImportReport, import_candidates
 from .migrations import Migration, available_migrations, check_schema, migrate
+from .reporting_access import ReportingGrant, grant_reporting
 
 __all__ = [
     "CandidateImportError",
@@ -22,9 +23,11 @@ __all__ = [
     "PostgresAuditLog",
     "PostgresCandidateSource",
     "RecordKeepingError",
+    "ReportingGrant",
     "available_migrations",
     "check_schema",
     "connect",
+    "grant_reporting",
     "import_candidates",
     "migrate",
 ]

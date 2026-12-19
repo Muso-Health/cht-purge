@@ -16,7 +16,7 @@ from cht_purge.domain.stop import Stop
 from .config import Config
 
 if TYPE_CHECKING:
-    from cht_purge.adapters.postgresql import ImportReport
+    from cht_purge.adapters.postgresql import ImportReport, ReportingGrant
 
 
 def config_facts(config: Config) -> list[str]:
@@ -101,6 +101,19 @@ def import_report(report: ImportReport, list_name: str) -> list[str]:
         f"rows read {report.rows_read}, new candidates {report.rows_inserted}, "
         f"already known {report.rows_unchanged}",
     ]
+
+
+def reporting_grant(grant: ReportingGrant, schema: str) -> list[str]:
+    lines = [f"role {grant.role} can read {len(grant.views)} reporting views in schema {schema}"]
+    if grant.search_path_set:
+        lines.append(f"queries by role {grant.role} find them without naming the schema")
+    else:
+        lines.append(
+            "could not set the role's search_path; ask a database administrator to run: "
+            f"{grant.search_path_statement}"
+        )
+    lines.append("run grant-reporting again after each migrate, for views added later")
+    return lines
 
 
 def waiting_line(moment: datetime) -> str:

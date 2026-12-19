@@ -6,6 +6,7 @@ CHT_PURGE_REQUIRE_POSTGRESQL set, as in CI, a missing database fails instead of 
 """
 
 import os
+import secrets
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -155,3 +156,20 @@ def scale_database(session_database_url: str) -> Iterator[Any]:
                 if statement.strip():
                     opened.connection.execute(statement.encode(), parameters)
         yield opened
+
+
+@pytest.fixture
+def role(database_url: str) -> Iterator[tuple[str, str]]:
+    """A login role created for the test, with a random password, dropped afterwards."""
+    name = f"reader_{uuid.uuid4().hex[:10]}"
+    password = secrets.token_urlsafe(18)
+    with psycopg.connect(database_url, autocommit=True) as admin:
+        admin.execute(
+            sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+                sql.Identifier(name), sql.Literal(password)
+            )
+        )
+    yield name, password
+    with psycopg.connect(database_url, autocommit=True) as admin:
+        admin.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(name)))
+        admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(name)))

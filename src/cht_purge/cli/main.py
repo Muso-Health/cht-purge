@@ -80,6 +80,12 @@ def _parser() -> argparse.ArgumentParser:
     commands.add_parser(
         "migrate", parents=[common], help="apply pending PostgreSQL schema migrations"
     )
+    grant = commands.add_parser(
+        "grant-reporting",
+        parents=[common],
+        help="let an existing database role read the reporting views and nothing else",
+    )
+    grant.add_argument("--role", required=True, help="the dashboard's own database role")
     importer = commands.add_parser(
         "import-candidates",
         parents=[common],
@@ -192,6 +198,17 @@ def _migrate(context: _Context) -> int:
     return EXIT_OK
 
 
+def _grant_reporting(context: _Context) -> int:
+    adapters = composition.postgresql_adapters()
+    schema = context.config.postgresql.schema if context.config.postgresql else ""
+    role = context.args.role
+    with composition.postgresql_database(context.config, context.environ) as database:
+        grant = database.run(lambda connection: adapters.grant_reporting(connection, schema, role))
+    for line in render.reporting_grant(grant, schema):
+        context.say(line)
+    return EXIT_OK
+
+
 def _import_candidates(context: _Context) -> int:
     config = context.config
     if not isinstance(config.candidates, PostgresqlCandidatesConfig):
@@ -275,6 +292,7 @@ _COMMANDS: dict[str, Callable[[_Context], int]] = {
     "validate": _validate,
     "check-config": _check_config,
     "migrate": _migrate,
+    "grant-reporting": _grant_reporting,
     "import-candidates": _import_candidates,
     "plan": _plan,
     "status": _status,

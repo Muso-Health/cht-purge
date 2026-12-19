@@ -446,6 +446,45 @@ below; `health_snapshot.snapshot` holds the full health snapshot. Use `outcome`
 for questions about individual candidates; a candidate with no row there is
 still pending.
 
+## Read-only access for dashboards
+
+A dashboard gets a database role of its own that can read the
+[reporting views](reporting.md) and nothing else: not the candidate list, not the outcomes, not
+the internal tables, and it can write nowhere. The views run with their owner's rights, so the
+role needs no grant on any table.
+
+1. A database administrator creates the role and types its password interactively, so it never
+   lands in a file or in the shell history:
+
+   ```sql
+   CREATE ROLE purge_dashboard LOGIN;
+   \password purge_dashboard
+   ```
+
+   On Cloud SQL, `gcloud sql users create purge_dashboard --instance=INSTANCE --prompt-for-password`
+   does the same, but makes the role a member of `cloudsqlsuperuser`; remove that with
+   `REVOKE cloudsqlsuperuser FROM purge_dashboard;` before going on.
+
+2. The tool grants it the views, with the same configuration and credentials as `migrate`:
+
+   ```sh
+   cht-purge grant-reporting --config my-target.yaml --role purge_dashboard
+   ```
+
+   It refuses superusers and the role running it, revokes anything else the role holds in the
+   schema, refuses (granting nothing) a role that would still reach a table through `PUBLIC` or
+   a role it belongs to, grants `USAGE` on the schema and `SELECT` on every `report_*` view, and sets the
+   role's `search_path` to the schema so dashboard queries need not name it. If the tool's own
+   role may not change another role's settings, it prints the one `ALTER ROLE` statement for an
+   administrator to run.
+
+3. Run `grant-reporting` again after each `migrate`: a view added by a later version is not
+   readable until then. Running it twice changes nothing.
+
+The role keeps the defaults PostgreSQL gives every role: it can connect to the database and
+create temporary tables, which last only for its own session. Revoke `TEMPORARY` on the
+database from `PUBLIC` if your policy forbids even that.
+
 ## Reading the JSON Lines audit log
 
 The audit log is `<audit.directory>/<instance.name>--<name>.jsonl`: one JSON
