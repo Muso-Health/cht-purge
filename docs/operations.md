@@ -239,35 +239,110 @@ candidate source and audit log. `release.sh` uploads the file named by
 `TARGET_CONFIG_FILE` as a new version of `TARGET_CONFIG_SECRET`, mounts that
 version at `/config/target.yaml` and sets `DATABASE_URL_ENV` to
 `host=/cloudsql/<connection name> dbname=<DATABASE_NAME> user=<DATABASE_USER>`.
-Changing the configuration, windows included, never needs a new image: edit the
-YAML and run `release.sh` again (the image is rebuilt from the same commit, and
-the job is pinned to the new configuration version).
+Changing the configuration, windows included, never needs a new image: see
+[Publishing a configuration change](#publishing-a-configuration-change).
 
 ### Constants and release
 
 Copy `config/example.env` to `config/<env>.env` (git-ignored) and fill in every
-key; each is explained in the example. Then:
+key; each is explained in the example. For production, start from
+`config/example-production.env`, which shows what differs. Then:
 
 ```sh
 ./release.sh test
 ```
 
-It refuses to start if a constant is missing, unknown or invalid, if a secret
-does not exist, or if the working tree has uncommitted changes (set `IMAGE_TAG`
-to override). It then:
+Before any call to Google Cloud, it refuses to start:
 
-1. builds the image on Cloud Build and pushes it, tagged with the commit;
+- if a constant is missing, unknown or invalid;
+- if the target configuration is invalid (checked locally with
+  `cht-purge check-config`, so the tool must be installed where you run
+  `release.sh`);
+- if `CONFIRM_HOST` is set and differs from the host of the target
+  configuration;
+- if another `config/*.env` names the same job, scheduler job, secret or
+  database in the same project (`example*.env` files are ignored);
+- in a production environment (`PRODUCTION=true`), without `--image`;
+- when building, if the working tree has uncommitted changes (set `IMAGE_TAG`
+  to override).
+
+It then checks that the secrets exist, and:
+
+1. builds the image on Cloud Build, tagged with the commit, and reads its
+   digest from the registry; or, with `--image`, checks that the given image
+   exists with exactly that digest and builds nothing;
 2. uploads the target configuration as a new secret version;
-3. deploys the job: one task, no retries, `TASK_TIMEOUT`, the Cloud SQL
-   connection, secrets as environment variables and the configuration as a
+3. deploys the job by digest: one task, no retries, `TASK_TIMEOUT`, the Cloud
+   SQL connection, secrets as environment variables and the configuration as a
    file, and the run arguments (`PURGE_MODE`, `MAX_BATCHES`, `WHEN_CLOSED`);
-4. creates or updates the Cloud Scheduler job (`SCHEDULE`, `SCHEDULE_TIME_ZONE`);
+4. creates or updates the Cloud Scheduler job (`SCHEDULE`, `SCHEDULE_TIME_ZONE`)
+   and leaves it enabled or paused (`SCHEDULER_STATE`);
 5. applies the schema migrations (`migrate`);
-6. smoke checks with `validate` and `health`, both read-only.
+6. smoke checks with `validate` and `health`, both read-only;
+7. prints the deployed image digest and appends a line to `releases/<env>.log`
+   (git-ignored): time, action, job, image digest, configuration version,
+   purge mode and commit.
 
 With `PURGE_MODE=dry-run` (the default), scheduled runs never purge. Real
 purging needs `PURGE_MODE=execute` and `CONFIRM_HOST` equal to the instance
 host name; the job then runs with `--execute --confirm-host <host>`.
+
+### Publishing a configuration change
+
+Operating windows, pace, thresholds and eligibility rules live in the target
+configuration. To change them, edit the YAML named by `TARGET_CONFIG_FILE` and:
+
+```sh
+./release.sh test --config-only
+```
+
+It validates the file locally, checks the confirmed host against it, uploads it
+as a new version of `TARGET_CONFIG_SECRET`, points the existing job at that
+version (`gcloud run jobs update --update-secrets`), and runs the `validate`
+and `health` smoke check. Nothing is built or redeployed, and the schedule, the
+image and the run arguments stay as they are. The job must already exist. The
+change applies from the next execution; a run in progress keeps the
+configuration it started with. The record in `releases/<env>.log` names the
+image the job is running.
+
+Changes to `config/<env>.env` itself (mode, batches, schedule, resources) need
+a full release.
+
+### Promoting an image from test to production
+
+Build once in test, check it there, then deploy the very same image to
+production by digest:
+
+```sh
+./release.sh test                                   # builds; prints "deployed image ...@sha256:<digest>"
+# ...dry runs and real batches on the test instance...
+tail -n 1 releases/test.log                         # the tested image digest
+./release.sh production --image europe-west1-docker.pkg.dev/my-project/cht-purge/cht-purge@sha256:<digest>
+```
+
+`--image` accepts `<repository>/<name>@sha256:<digest>`, or `sha256:<digest>`
+alone for an image in the environment's own `ARTIFACT_REPOSITORY`. A tag is
+refused: only a digest names one image for sure. Production refuses to build
+from source, so every production image has been through test first.
+
+When test and production are separate projects, production pulls from the
+test repository. Allow it once:
+
+```sh
+PROD_NUMBER=$(gcloud projects describe my-production-project --format 'value(projectNumber)')
+gcloud artifacts repositories add-iam-policy-binding cht-purge \
+  --location europe-west1 --project my-project --role roles/artifactregistry.reader \
+  --member serviceAccount:service-$PROD_NUMBER@serverless-robot-prod.iam.gserviceaccount.com
+```
+
+The account running `release.sh` also needs read access to that repository, to
+check the digest.
+
+A production environment ships paused and in dry run
+(`config/example-production.env`). A sensible first production sequence:
+promote the image, start single dry runs by hand (below), read them, switch to
+`PURGE_MODE=execute` with `CONFIRM_HOST`, promote the same digest again, start
+one real batch by hand, and only then set `SCHEDULER_STATE=enabled`.
 
 ### Importing candidates into Cloud SQL
 
@@ -307,11 +382,18 @@ gcloud logging read --project $P --freshness 1d \
   --format 'table(timestamp, jsonPayload.end, jsonPayload.stop_reason, jsonPayload.purged)'
 ```
 
-An execution succeeds on exit code `0`, for every normal ending: finished
-(nothing left) or a clean stop. An alarm (`2`) or an error (`1`) fails the
-execution, so the platform reports it; set an alert on failed executions of the
-job. When the `run_stopped` event says `"end": "finished"`, pause the scheduler
-(`gcloud scheduler jobs pause <name> --location $R`).
+| Exit code | Execution | Meaning | Run end (`run_stopped` event, `run.run_end`) |
+|---|---|---|---|
+| `0` | Succeeded | Nothing left to purge for the target. | `finished` |
+| `0` | Succeeded | Clean stop: batch limit, window closed, maximum duration. The next run resumes. | `stopped` |
+| `2` | Failed | Alarm: the run stopped on an alert (see the stop reasons below), or `health` found a problem. | `alarm` |
+| `1` | Failed | Error: invalid configuration or arguments, missing credentials, records unreachable at start. No batch ran. | none |
+| `130` | Failed | Interrupted by an operator (`Ctrl+C`); not raised on Cloud Run. | `stopped` |
+
+Set an alert on failed executions of the job: every failure is an alarm or an
+error. When a run ends `finished`, pause the scheduler
+(`gcloud scheduler jobs pause <name> --location $R`, or
+`SCHEDULER_STATE=paused` and a release).
 
 If the task timeout kills a run mid-batch, outcomes already recorded stand; the
 next run closes the killed run as `abandoned` and redoes the unrecorded batch

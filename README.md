@@ -121,9 +121,16 @@ The tool ships as a small, non-root container image. `./release.sh <env>`
 builds it, deploys it as a Cloud Run Job started by Cloud Scheduler, with
 PostgreSQL on Cloud SQL, credentials and the target configuration in Secret
 Manager, and then runs a read-only smoke check. Every non-secret setting comes
-from `config/<env>.env` (see `config/example.env`). The job does a dry run
-unless that file explicitly says otherwise, with the confirmed host name. See
-[Deploying on Google Cloud](docs/operations.md#deploying-on-google-cloud).
+from `config/<env>.env` (see `config/example.env` and
+`config/example-production.env`). The job does a dry run unless that file
+explicitly says otherwise, with the confirmed host name.
+
+- `./release.sh <env> --config-only` publishes a changed target configuration
+  (windows, pace, thresholds) without rebuilding or redeploying.
+- `./release.sh <env> --image <...@sha256:digest>` deploys an image already
+  built and tested elsewhere. Production environments accept nothing else.
+
+See [Deploying on Google Cloud](docs/operations.md#deploying-on-google-cloud).
 
 Read [docs/operations.md](docs/operations.md) before the first real purge.
 

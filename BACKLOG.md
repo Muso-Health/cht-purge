@@ -32,8 +32,23 @@ Deliberately left out, or unresolved.
 - **One-time setup as code.** Project services, Artifact Registry, Cloud SQL,
   service accounts, IAM bindings and secrets are created by hand (documented in
   `docs/operations.md`); Terraform or a setup script would make them repeatable.
-- **Pausing when finished.** A job that finds nothing left exits with `3`, which
-  the platform shows as a failure; the scheduler is paused by hand.
+- **Pausing when finished.** A run that finds nothing left exits `0` with run
+  end `finished`; the scheduler is paused by hand (or with
+  `SCHEDULER_STATE=paused`). It could pause itself, given the permission.
+- **Release records are local.** `releases/<env>.log` lives where `release.sh`
+  runs. The deployed digest is also in the job definition, but a shared,
+  append-only record (a bucket, a table) would serve a team better.
+- **Promotion across projects pulls from the test repository.** Copying the
+  image into the production repository by digest would remove that
+  cross-project read access.
+- **Image provenance.** Promotion checks the digest exists; it does not verify
+  a signature or attestation (Binary Authorization).
+- **Graceful termination.** Cancelling an execution sends `SIGTERM`, which ends
+  the process without recording the run's end; the next run closes it as
+  `abandoned`. Handling `SIGTERM` like `Ctrl+C` would record `interrupted`.
+- **Sharing checks see local files only.** release.sh compares the
+  environment files present in `config/`; an environment defined elsewhere is
+  not checked.
 - **Old configuration versions.** Each release adds a secret version and leaves
   the previous ones; disable or destroy them as you see fit.
 - **Other platforms.** Only Google Cloud is scripted. The image runs anywhere
