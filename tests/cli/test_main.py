@@ -256,3 +256,24 @@ class TestOperatingWindows:
     def test_status_without_schedule(self, cli: Cli) -> None:
         assert cli("status") == EXIT_OK
         assert "window: always open (no schedule configured)" in cli.output
+
+
+class TestCheckConfig:
+    def test_reports_the_configuration_as_key_values_without_network_or_secrets(
+        self, cli: Cli
+    ) -> None:
+        assert cli("check-config", environ={}) == EXIT_OK
+        assert cli.out.getvalue().splitlines() == [
+            "valid=true",
+            "instance=example",
+            "host=cht.example.org",
+            "environment=test",
+            "target=document",
+            "database=medic",
+        ]
+        assert cli.couch.requests == []
+
+    def test_an_invalid_configuration_fails(self, cli: Cli) -> None:
+        cli.data["batch"]["size"] = 500
+        assert cli("check-config", environ={}) == EXIT_ERROR
+        assert "batch.size" in cli.err.getvalue()

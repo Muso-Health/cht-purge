@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Build the image, deploy the Cloud Run Job and its schedule, then run a read-only smoke check.
+# Release the Cloud Run Job of one environment, then run a read-only smoke check.
 #
-#   ./release.sh <env>        reads every constant from config/<env>.env (see config/example.env)
+#   ./release.sh <env>                  full release: build, deploy, schedule, migrate, smoke check
+#   ./release.sh <env> --config-only    publish the target configuration only: validate it,
+#                                       upload it, point the existing job at it, smoke check
 #
-# Steps: check constants and secrets, build and push the image (Cloud Build), upload the target
-# configuration as a new secret version, deploy the job pinned to that version, create or update
-# the schedule, apply schema migrations, then smoke check with validate and health.
+# Every constant comes from config/<env>.env (see config/example.env). The target configuration
+# is checked locally with `cht-purge check-config` before anything is sent (CHT_PURGE overrides
+# the command; default .venv/bin/cht-purge, then cht-purge on PATH).
 # IMAGE_TAG overrides the image tag (default: the current commit, which must be clean).
 set -euo pipefail
 
@@ -116,37 +118,77 @@ execute_job() {
     --args="$command,--config,$CONFIG_MOUNT,--log-format,json"
 }
 
-main() {
-  (($# == 1)) || fail "usage: release.sh <env>   (reads config/<env>.env)"
-  [[ "$1" =~ ^[A-Za-z0-9_-]+$ ]] || fail "environment name must be letters, digits, - or _"
-  CONSTANTS="${RELEASE_CONFIG_DIR:-$ROOT/config}/$1.env"
-  load_constants "$CONSTANTS"
-  check_constants
-  command -v gcloud >/dev/null || fail "gcloud is not installed"
+usage() {
+  fail "usage: release.sh <env> [--config-only]   (reads config/<env>.env)"
+}
 
-  local tag image secret version
-  tag="$(image_tag)"
-  image="$ARTIFACT_REPOSITORY/$IMAGE_NAME:$tag"
+cht_purge() {
+  local command="${CHT_PURGE:-}"
+  if [[ -z "$command" ]]; then
+    if [[ -x "$ROOT/.venv/bin/cht-purge" ]]; then
+      command="$ROOT/.venv/bin/cht-purge"
+    else
+      command="$(command -v cht-purge || true)"
+    fi
+  fi
+  [[ -n "$command" ]] || fail "cht-purge is not installed (needed to check the configuration)"
+  "$command" "$@"
+}
 
+check_target_config() {
+  cht_purge check-config --config "$TARGET_CONFIG_PATH" >/dev/null ||
+    fail "the target configuration $TARGET_CONFIG_FILE is invalid (see above)"
+}
+
+require_secrets() {
+  local secret
   step "checking secrets exist"
-  for secret in "$TARGET_CONFIG_SECRET" "$COUCH_USERNAME_SECRET" "$COUCH_PASSWORD_SECRET" \
-    "$DATABASE_PASSWORD_SECRET"; do
+  for secret in "$@"; do
     gcloud secrets describe "$secret" --project "$PROJECT_ID" --format="value(name)" >/dev/null ||
       fail "secret $secret does not exist in project $PROJECT_ID (see docs/operations.md)"
   done
+}
+
+upload_config() {
+  local version
+  step "uploading the target configuration to secret $TARGET_CONFIG_SECRET"
+  version="$(gcloud secrets versions add "$TARGET_CONFIG_SECRET" --project "$PROJECT_ID" \
+    --data-file "$TARGET_CONFIG_PATH" --format="value(name)")"
+  version="${version##*/}"
+  [[ "$version" =~ ^[0-9]+$ ]] || fail "unexpected secret version '$version'"
+  CONFIG_VERSION="$version"
+}
+
+config_only() {
+  require_secrets "$TARGET_CONFIG_SECRET"
+  gcloud run jobs describe "$JOB_NAME" --project "$PROJECT_ID" --region "$REGION" \
+    --format="value(spec.template.spec.template.spec.containers[0].image)" >/dev/null ||
+    fail "job $JOB_NAME does not exist in $PROJECT_ID/$REGION: run a full release first"
+  upload_config
+  step "pointing job $JOB_NAME at configuration version $CONFIG_VERSION"
+  gcloud run jobs update "$JOB_NAME" --project "$PROJECT_ID" --region "$REGION" \
+    --update-secrets "$CONFIG_MOUNT=$TARGET_CONFIG_SECRET:$CONFIG_VERSION"
+  execute_job validate
+  execute_job health
+  step "published configuration version $CONFIG_VERSION to job $JOB_NAME"
+}
+
+full_release() {
+  local tag image
+  tag="$(image_tag)"
+  image="$ARTIFACT_REPOSITORY/$IMAGE_NAME:$tag"
+
+  require_secrets "$TARGET_CONFIG_SECRET" "$COUCH_USERNAME_SECRET" "$COUCH_PASSWORD_SECRET" \
+    "$DATABASE_PASSWORD_SECRET"
 
   step "building $image"
   gcloud builds submit "$ROOT" --project "$PROJECT_ID" --region "$REGION" \
     --config "$ROOT/deploy/cloudbuild.yaml" \
     --substitutions "_IMAGE=$image,_BASE_IMAGE=$BASE_IMAGE"
 
-  step "uploading the target configuration to secret $TARGET_CONFIG_SECRET"
-  version="$(gcloud secrets versions add "$TARGET_CONFIG_SECRET" --project "$PROJECT_ID" \
-    --data-file "$TARGET_CONFIG_PATH" --format="value(name)")"
-  version="${version##*/}"
-  [[ "$version" =~ ^[0-9]+$ ]] || fail "unexpected secret version '$version'"
+  upload_config
 
-  step "deploying job $JOB_NAME ($PURGE_MODE, config version $version)"
+  step "deploying job $JOB_NAME ($PURGE_MODE, config version $CONFIG_VERSION)"
   gcloud run jobs deploy "$JOB_NAME" --project "$PROJECT_ID" --region "$REGION" \
     --image "$image" \
     --service-account "$JOB_SERVICE_ACCOUNT" \
@@ -155,7 +197,7 @@ main() {
     --cpu "$JOB_CPU" --memory "$JOB_MEMORY" \
     --set-cloudsql-instances "$CLOUD_SQL_CONNECTION_NAME" \
     --set-env-vars "$DATABASE_URL_ENV=host=/cloudsql/$CLOUD_SQL_CONNECTION_NAME dbname=$DATABASE_NAME user=$DATABASE_USER" \
-    --set-secrets "$COUCH_USERNAME_ENV=$COUCH_USERNAME_SECRET:latest,$COUCH_PASSWORD_ENV=$COUCH_PASSWORD_SECRET:latest,$DATABASE_PASSWORD_ENV=$DATABASE_PASSWORD_SECRET:latest,$CONFIG_MOUNT=$TARGET_CONFIG_SECRET:$version" \
+    --set-secrets "$COUCH_USERNAME_ENV=$COUCH_USERNAME_SECRET:latest,$COUCH_PASSWORD_ENV=$COUCH_PASSWORD_SECRET:latest,$DATABASE_PASSWORD_ENV=$DATABASE_PASSWORD_SECRET:latest,$CONFIG_MOUNT=$TARGET_CONFIG_SECRET:$CONFIG_VERSION" \
     --args="$(job_args)"
 
   local uri="https://run.googleapis.com/v2/projects/$PROJECT_ID/locations/$REGION/jobs/$JOB_NAME:run"
@@ -177,6 +219,30 @@ main() {
   execute_job validate
   execute_job health
   step "released $image as job $JOB_NAME ($PURGE_MODE)"
+}
+
+main() {
+  (($# >= 1)) || usage
+  local environment="$1" mode=full
+  shift
+  while (($#)); do
+    case "$1" in
+      --config-only) mode=config ;;
+      *) usage ;;
+    esac
+    shift
+  done
+  [[ "$environment" =~ ^[A-Za-z0-9_-]+$ ]] || fail "environment name must be letters, digits, - or _"
+  CONSTANTS="${RELEASE_CONFIG_DIR:-$ROOT/config}/$environment.env"
+  load_constants "$CONSTANTS"
+  check_constants
+  check_target_config
+  command -v gcloud >/dev/null || fail "gcloud is not installed"
+
+  case "$mode" in
+    full) full_release ;;
+    config) config_only ;;
+  esac
 }
 
 main "$@"

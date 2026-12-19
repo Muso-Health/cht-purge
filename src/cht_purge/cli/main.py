@@ -75,6 +75,11 @@ def _parser() -> argparse.ArgumentParser:
         "validate", parents=[common], help="check configuration, credentials and candidates"
     )
     commands.add_parser(
+        "check-config",
+        parents=[common],
+        help="check the configuration file only, offline; prints key=value lines",
+    )
+    commands.add_parser(
         "migrate", parents=[common], help="apply pending PostgreSQL schema migrations"
     )
     importer = commands.add_parser(
@@ -138,7 +143,8 @@ def run_cli(
     try:
         config = load_config(args.config)
         context = _Context(args, config, environ, transport, clock or SystemClock(), output)
-        output.line(render.header(config))
+        if args.command != "check-config":
+            output.line(render.header(config))
         return _COMMANDS[args.command](context)
     except (
         ConfigError,
@@ -168,6 +174,12 @@ def _validate(context: _Context) -> int:
         say(f"candidates: {books.description}")
         for partition in books.source.progress(config.settings.target):
             say(f"  {partition.key}: {partition.total} candidates, {partition.pending} pending")
+    return EXIT_OK
+
+
+def _check_config(context: _Context) -> int:
+    for line in render.config_facts(context.config):
+        context.say(line)
     return EXIT_OK
 
 
@@ -263,6 +275,7 @@ def _run(context: _Context) -> int:
 
 _COMMANDS: dict[str, Callable[[_Context], int]] = {
     "validate": _validate,
+    "check-config": _check_config,
     "migrate": _migrate,
     "import-candidates": _import_candidates,
     "plan": _plan,

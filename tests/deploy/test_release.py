@@ -18,6 +18,8 @@ case "$1 $2 $3" in
   "secrets versions add") echo "projects/p/secrets/s/versions/7" ;;
   "scheduler jobs describe") [[ -n "${{SCHEDULER_EXISTS:-}}" ]] || exit 1 ;;
   "secrets describe "*) [[ "$3" != "${{MISSING_SECRET:-}}" ]] || exit 1 ;;
+  "run jobs describe") [[ -z "${{JOB_MISSING:-}}" ]] || exit 1
+    echo "europe-west1-docker.pkg.dev/my-project/cht-purge/cht-purge@sha256:{"a" * 64}" ;;
 esac
 """
 
@@ -47,6 +49,11 @@ class Release:
         self.log = self.tmp_path / "gcloud.log"
         self.log.touch()
         self.extra_env: dict[str, str] = {}
+
+    def target_config(self, text: str) -> str:
+        path = self.tmp_path / "target.yaml"
+        path.write_text(text, encoding="utf-8")
+        return str(path)
 
     def write(self, text: str, name: str = "test") -> None:
         (self.config_dir / f"{name}.env").write_text(text, encoding="utf-8")
@@ -298,3 +305,53 @@ class TestLockedRequirements:
             assert needed in names
         pins = [line for line in locked.splitlines() if "==" in line and not line.startswith(" ")]
         assert all(line.rstrip().endswith("\\") for line in pins), "every pin needs hashes"
+
+
+class TestConfigOnly:
+    def test_publishes_the_configuration_without_building_or_deploying(
+        self, release: Release
+    ) -> None:
+        release.write(constants())
+        result = release("test", "--config-only")
+        assert result.returncode == 0, result.stderr
+        steps = [" ".join(c[:3]) for c in release.calls()]
+        assert steps == [
+            "secrets describe cht-purge-example-config",
+            "run jobs describe",
+            "secrets versions add",
+            "run jobs update",
+            "run jobs execute",
+            "run jobs execute",
+        ]
+        update = release.call("run", "jobs", "update")
+        assert update[3] == "cht-purge-example"
+        assert flag(update, "--update-secrets") == "/config/target.yaml=cht-purge-example-config:7"
+        assert not any(a.startswith("--image") for a in update)
+        executions = [flag(c, "--args").split(",")[0] for c in release.calls() if c[2] == "execute"]
+        assert executions == ["validate", "health"]
+
+    def test_needs_an_existing_job(self, release: Release) -> None:
+        release.write(constants())
+        release.extra_env["JOB_MISSING"] = "1"
+        result = release("test", "--config-only")
+        assert result.returncode != 0
+        assert "full release first" in result.stderr
+        assert not any(c[:3] == ["secrets", "versions", "add"] for c in release.calls())
+
+    @pytest.mark.parametrize("option", [(), ("--config-only",)])
+    def test_an_invalid_configuration_is_refused_before_any_call(
+        self, release: Release, option: tuple[str, ...]
+    ) -> None:
+        broken = (ROOT / "config" / "example.yaml").read_text(encoding="utf-8")
+        broken = broken.replace("size: 50", "size: 500", 1)
+        release.write(constants(TARGET_CONFIG_FILE=release.target_config(broken)))
+        result = release("test", *option)
+        assert result.returncode != 0
+        assert "batch" in result.stderr
+        assert release.calls() == []
+
+    def test_unknown_options_are_refused(self, release: Release) -> None:
+        release.write(constants())
+        result = release("test", "--fast")
+        assert result.returncode != 0
+        assert "usage" in result.stderr

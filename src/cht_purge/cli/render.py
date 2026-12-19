@@ -19,6 +19,20 @@ if TYPE_CHECKING:
     from cht_purge.adapters.postgresql import ImportReport
 
 
+def config_facts(config: Config) -> list[str]:
+    """Stable ``key=value`` lines, for scripts."""
+    instance = config.instance
+    target = config.settings.target
+    return [
+        "valid=true",
+        f"instance={instance.name}",
+        f"host={instance.hostname}",
+        f"environment={instance.environment}",
+        f"target={target.name}",
+        f"database={target.database}",
+    ]
+
+
 def header(config: Config) -> str:
     instance = config.instance
     target = config.settings.target
