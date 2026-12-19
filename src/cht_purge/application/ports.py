@@ -10,16 +10,17 @@ from typing import Protocol
 
 from cht_purge.domain.audit import BatchRecord, RunRecord
 from cht_purge.domain.batch import PurgeRequest
-from cht_purge.domain.candidates import CandidateCursor, CandidateSlice
+from cht_purge.domain.candidates import Candidate, CandidateCursor, CandidateSlice
 from cht_purge.domain.documents import StoredDocument
 from cht_purge.domain.health import ApplicationHealth, ClusterHealth
-from cht_purge.domain.identifiers import DocumentId, Revision
+from cht_purge.domain.identifiers import CandidateId, DocumentId, Revision
 from cht_purge.domain.indexes import DatabaseInfo, IndexState, WatchedIndex
 from cht_purge.domain.outcomes import Outcome
 from cht_purge.domain.progress import Alert, PartitionProgress
 from cht_purge.domain.targets import Target
 from cht_purge.domain.verification import (
     CheckSlice,
+    Finding,
     Presence,
     Repair,
     Sampling,
@@ -110,6 +111,12 @@ class VerificationSource(Protocol):
         """Purged candidates of the target in these partitions (all when empty)."""
         ...
 
+    def purged_candidates(
+        self, target: Target, ids: Sequence[CandidateId]
+    ) -> tuple[Candidate, ...]:
+        """Those of ``ids`` recorded as purged for the target, in the given order."""
+        ...
+
     def next_purged(
         self,
         target: Target,
@@ -139,6 +146,13 @@ class VerificationLog(Protocol):
 
     def record_repairs(self, verification: VerificationPass, repairs: Sequence[Repair]) -> None:
         """Close reappeared findings; a finding already closed is left as it is."""
+        ...
+
+    def open_findings(
+        self, pass_id: str, after: CandidateCursor | None, limit: int
+    ) -> tuple[Finding, ...]:
+        """Reappeared findings of the pass neither purged again nor left alone, in (partition,
+        candidate id) order after ``after``."""
         ...
 
     def finish_pass(self, verification: VerificationPass) -> None: ...

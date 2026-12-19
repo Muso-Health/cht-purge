@@ -301,3 +301,37 @@ class TestVerificationLog:
         verification = dataclasses.replace(a_pass(scope), sampling=Sampling(0.025, 9, None))
         log.start_pass(verification)
         assert log.latest_pass(scope.key) == verification
+
+
+class TestRepairSupport:
+    def test_purged_candidates_in_order_with_prerequisite(
+        self, source: PostgresCandidateSource
+    ) -> None:
+        found = source.purged_candidates(
+            DOCUMENT, [CandidateId("e"), CandidateId("b"), CandidateId("a")]
+        )
+        assert [(c.id, c.partition) for c in found] == [("e", "2020"), ("a", "2019")]
+
+    def test_open_findings_page_through_what_is_not_closed(
+        self, log: PostgresVerificationLog
+    ) -> None:
+        verification = a_pass(VerificationScope())
+        log.start_pass(verification)
+        log.start_run(VerificationRun("v1", "p1", "document", None, T0))
+        findings = (reappeared("a"), reappeared("c"), reappeared("d"))
+        batch = a_batch(verification, findings, "d")
+        verification = verification.advance(findings, batch.cursor, "bulk")
+        log.record_batch(verification, batch)
+        later = dataclasses.replace(
+            a_batch(verification, (reappeared("e", "2020"),), "e"),
+            partition="2020",
+            cursor=CandidateCursor("2020", "e"),
+        )
+        log.record_batch(verification.advance(later.findings, later.cursor, "bulk"), later)
+        log.record_repairs(verification, (Repair(CandidateId("c"), RepairStatus.REPAIRED, "", T0),))
+        first = log.open_findings("p1", None, 1)
+        assert [f.candidate_id for f in first] == ["a"]
+        assert first[0] == reappeared("a")
+        rest = log.open_findings("p1", CandidateCursor("2019", "a"), 10)
+        assert [(f.partition, f.candidate_id) for f in rest] == [("2019", "d"), ("2020", "e")]
+        assert log.open_findings("other", None, 10) == ()

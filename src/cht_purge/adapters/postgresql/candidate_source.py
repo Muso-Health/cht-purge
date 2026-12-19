@@ -273,6 +273,37 @@ class PostgresCandidateSource:
         return int(row[0]) if row else 0
 
     @unexpected
+    def purged_candidates(
+        self, target: Target, ids: Sequence[CandidateId]
+    ) -> tuple[Candidate, ...]:
+        if not ids:
+            return ()
+        rows = self._database.run(
+            lambda connection: connection.execute(
+                "SELECT o.candidate_id, o.partition, p.status FROM unnest(%(ids)s::text[])"
+                " WITH ORDINALITY AS u(candidate_id, n)"
+                " JOIN outcome o ON o.list = %(list)s AND o.target = %(target)s"
+                " AND o.candidate_id = u.candidate_id AND o.status = 'purged'"
+                " LEFT JOIN outcome p ON p.list = o.list AND p.target = %(requires)s"
+                " AND p.candidate_id = o.candidate_id ORDER BY u.n",
+                {
+                    "ids": list(ids),
+                    "list": self._list,
+                    "target": target.name,
+                    "requires": target.requires,
+                },
+            ).fetchall()
+        )
+        return tuple(
+            Candidate(
+                CandidateId(candidate_id),
+                partition,
+                prerequisite=OutcomeStatus(status) if status else None,
+            )
+            for candidate_id, partition, status in rows
+        )
+
+    @unexpected
     def next_purged(
         self,
         target: Target,

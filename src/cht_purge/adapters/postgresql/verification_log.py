@@ -7,8 +7,11 @@ from datetime import datetime
 from typing import Any, LiteralString
 
 from cht_purge.domain.candidates import CandidateCursor
+from cht_purge.domain.identifiers import CandidateId, DocumentId, Revision
 from cht_purge.domain.stop import abandoned
 from cht_purge.domain.verification import (
+    Finding,
+    FindingStatus,
     Repair,
     RepairStatus,
     SampleSpec,
@@ -238,6 +241,39 @@ class PostgresVerificationLog:
             f"'{RepairStatus.LEFT_ALONE.value}')"
             " WHERE list = %(list)s AND target = %(target)s AND pass_id = %(pass_id)s",
             parameters,
+        )
+
+    @record_keeping
+    def open_findings(
+        self, pass_id: str, after: CandidateCursor | None, limit: int
+    ) -> tuple[Finding, ...]:
+        rows = self._database.run(
+            lambda connection: connection.execute(
+                "SELECT candidate_id, partition, document_id, revision, deleted, found_at"
+                " FROM verification_finding WHERE list = %(list)s AND target = %(target)s"
+                " AND pass_id = %(pass_id)s AND repair IS NULL"
+                " AND (partition, candidate_id) > (%(partition)s, %(position)s)"
+                " ORDER BY partition, candidate_id LIMIT %(limit)s",
+                {
+                    **self._key(),
+                    "pass_id": pass_id,
+                    "partition": after.partition if after else "",
+                    "position": after.position if after else "",
+                    "limit": limit,
+                },
+            ).fetchall()
+        )
+        return tuple(
+            Finding(
+                CandidateId(candidate_id),
+                partition,
+                DocumentId(document_id),
+                FindingStatus.REAPPEARED,
+                Revision(revision),
+                deleted,
+                found_at,
+            )
+            for candidate_id, partition, document_id, revision, deleted, found_at in rows
         )
 
     @record_keeping

@@ -1,5 +1,6 @@
 """The command line on the PostgreSQL system of record, against a fake CHT."""
 
+import dataclasses
 import json
 from pathlib import Path
 from typing import Any
@@ -8,7 +9,7 @@ import pytest
 
 from cht_purge.cli.main import EXIT_ERROR, EXIT_OK
 from tests.adapters.fake_couch import FakeLeaf
-from tests.cli.test_main import ENV, Cli
+from tests.cli.test_main import ENV, Cli, eligible
 
 DSN_ENV = "PURGE_DATABASE_URL"
 CANDIDATES = "id,form,partition\na,a,2019\nb,a,2019\nc,other,2019\nd,a,2020\ne,a,2020\n"
@@ -183,3 +184,32 @@ class TestVerify:
         csv_cli = Cli(tmp_path)
         assert csv_cli("verify") == EXIT_ERROR
         assert "verify needs candidates of type postgresql" in csv_cli.output
+
+
+class TestRepair:
+    def test_dry_then_real_repair(self, cli: Cli) -> None:
+        ready(cli)
+        assert cli(*PURGE_ALL) == EXIT_OK
+        cli.couch.documents["d"] = [dataclasses.replace(eligible()[0], rev="2-back")]
+        cli.couch.documents["a"] = [FakeLeaf("1-person", {"type": "person"})]
+        assert cli("verify") == EXIT_OK
+        purges = len(cli.couch.purge_requests())
+        assert cli("verify", "--repair") == EXIT_OK
+        assert "DRY RUN" in cli.output
+        assert len(cli.couch.purge_requests()) == purges
+        args = ("verify", "--repair", "--execute", "--confirm-host", "cht.example.org")
+        assert cli(*args) == EXIT_OK
+        assert len(cli.couch.purge_requests()) == purges + 1
+        assert "d" not in cli.couch.documents
+        assert "a" in cli.couch.documents
+        assert cli("status") == EXIT_OK
+        assert "2 reappeared, 0 open, 1 purged again, 1 left alone" in cli.output
+
+    def test_execute_needs_repair_and_the_host(self, cli: Cli) -> None:
+        ready(cli)
+        assert cli("verify", "--execute", "--confirm-host", "cht.example.org") == EXIT_ERROR
+        assert "--execute is only meaningful with --repair" in cli.output
+        assert cli("verify", "--repair", "--execute") == EXIT_ERROR
+        assert "--execute requires --confirm-host" in cli.output
+        assert cli("verify", "--repair", "--execute", "--confirm-host", "other.org") == EXIT_ERROR
+        assert "does not match the configured host" in cli.output

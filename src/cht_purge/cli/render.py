@@ -166,6 +166,16 @@ def scope_line(scope: VerificationScope) -> str:
     return "; ".join(parts)
 
 
+def verification_banner(scope: VerificationScope, repair: RunMode | None) -> str:
+    if repair is None:
+        what = "read-only"
+    elif repair is RunMode.DRY_RUN:
+        what = "repair as a DRY RUN: nothing will be purged"
+    else:
+        what = "REPAIR: reappeared eligible documents WILL BE PURGED"
+    return f"verification ({what}): {scope_line(scope)}"
+
+
 def verification_counts(verification: VerificationPass) -> str:
     return (
         f"{verification.checked} checked, {verification.absent} still absent, "
@@ -205,8 +215,18 @@ def verification_summary(report: VerificationReport) -> list[str]:
             + ")"
             for f in batch.reappeared
         )
+    if report.repair_records:
+        lines.append(
+            f"repair: {len(report.repair_records)} batch(es), "
+            f"{sum(len(r.purged) for r in report.repair_records)} document(s) purged again"
+        )
     state = "pass complete" if verification.complete else "pass open"
     lines.append(f"{state}: {verification_counts(verification)}")
+    if verification.reappeared:
+        lines.append(
+            f"open: {verification.open_reappeared}, purged again: {verification.repaired}, "
+            f"left alone: {verification.left_alone}"
+        )
     lines.append(stop_line(report.stop))
     return lines
 

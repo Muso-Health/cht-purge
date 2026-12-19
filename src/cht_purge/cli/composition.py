@@ -223,4 +223,15 @@ def verify_purged(config: Config, books: Bookkeeping, ports: Remote, clock: Cloc
         clock,
         config.settings,
         config.verification.settings,
+        plan=plan_run(config, books, clock),
+        execute_batch=ExecuteNextBatch(
+            books.source,
+            ports.store,
+            ports.monitor,
+            ports.cluster,
+            ports.application,
+            books.audit,
+            clock,
+            config.settings,
+        ),
     )

@@ -4,16 +4,18 @@ import pytest
 
 from cht_purge.application.ports import AuditLogBusyError, UnexpectedResponseError
 from cht_purge.application.settings import VerificationSettings
+from cht_purge.application.use_cases import VerifyPurged
 from cht_purge.domain.batch import BatchSize
 from cht_purge.domain.documents import Leaf, StoredDocument
 from cht_purge.domain.health import ProbeSample
-from cht_purge.domain.identifiers import DocumentId, Revision
+from cht_purge.domain.identifiers import CandidateId, DocumentId, Revision
 from cht_purge.domain.pace import Pace
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import Schedule, TimeRange, Weekday, Window
 from cht_purge.domain.stop import StopReason
 from cht_purge.domain.verification import (
     FindingStatus,
+    RepairStatus,
     SampleSpec,
     VerificationScope,
 )
@@ -262,3 +264,137 @@ def test_verification_settings_bounds() -> None:
 
 def test_clock_start() -> None:
     assert World().clock.now() == datetime(2026, 3, 1, 9, 0, tzinfo=UTC)
+
+
+class TestRepair:
+    def test_a_dry_repair_purges_nothing_and_closes_nothing(self) -> None:
+        world = purged_world()
+        reappear(world, "b")
+        purges = len(world.store.purge_calls)
+        report = world.verifier().execute(EVERYTHING, repair=RunMode.DRY_RUN)
+        assert len(world.store.purge_calls) == purges
+        assert report.verification is not None
+        assert (report.verification.reappeared, report.verification.open_reappeared) == (1, 1)
+        (record,) = report.repair_records
+        assert record.mode is RunMode.DRY_RUN
+        assert record.requested == ("b",)
+        assert world.verification_log.repairs == {}
+
+    def test_purges_a_reappeared_eligible_document_again(self) -> None:
+        world = purged_world()
+        reappear(world, "b", "4-back")
+        report = world.verifier().execute(EVERYTHING, repair=RunMode.EXECUTE)
+        assert world.store.purge_calls[-1] == {"b": ("4-back",)}
+        assert "b" not in world.store.document_ids()
+        verification = report.verification
+        assert verification is not None
+        assert (verification.repaired, verification.open_reappeared) == (1, 0)
+        assert world.verification_log.repairs[CandidateId("b")].status is RepairStatus.REPAIRED
+        (record,) = report.repair_records
+        assert record.run_id == report.run_id
+        assert record.catch_up
+        (purge_run,) = [r for r in world.audit.runs if r.run_id == report.run_id]
+        assert purge_run.mode is RunMode.EXECUTE
+        assert purge_run.finished_at is not None
+        (run,) = world.verification_log.runs
+        assert (run.repair, run.repaired) == (RunMode.EXECUTE, 1)
+
+    def test_leaves_alone_what_no_longer_meets_the_rules(self) -> None:
+        world = purged_world()
+        world.store.write(
+            StoredDocument(DocumentId("d"), (Leaf(Revision("2-p"), False, {"type": "person"}),))
+        )
+        world.store.write(StoredDocument(DocumentId("a"), (Leaf(Revision("3-t"), True, {}),)))
+        purges = len(world.store.purge_calls)
+        report = world.verifier().execute(EVERYTHING, repair=RunMode.EXECUTE)
+        assert len(world.store.purge_calls) == purges
+        assert report.verification is not None
+        assert (report.verification.left_alone, report.verification.open_reappeared) == (2, 0)
+        repairs = world.verification_log.repairs
+        assert repairs[CandidateId("d")].status is RepairStatus.LEFT_ALONE
+        assert repairs[CandidateId("d")].detail.startswith("ineligible")
+        assert repairs[CandidateId("a")].detail.startswith("deleted")
+        assert {"a", "d"} <= set(world.store.document_ids())
+
+    def test_repairs_in_batches_of_the_window_pace(self) -> None:
+        world = purged_world()
+        for doc_id in "abc":
+            reappear(world, doc_id)
+        report = world.verifier().execute(EVERYTHING, repair=RunMode.EXECUTE)
+        assert [r.requested for r in report.repair_records] == [("a", "b"), ("c",)]
+        assert report.verification is not None
+        assert report.verification.repaired == 3
+
+    def test_a_failed_repair_stops_with_an_alarm(self) -> None:
+        world = purged_world()
+        reappear(world, "b")
+        world.store.purge_error = UnexpectedResponseError("HTTP 500")
+        report = world.verifier().execute(EVERYTHING, repair=RunMode.EXECUTE)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.PURGE_FAILED
+        assert report.verification is not None
+        assert report.verification.open_reappeared == 1
+        assert not report.verification.complete
+
+    def test_repair_needs_the_batch_path(self) -> None:
+        world = purged_world()
+        verifier = VerifyPurged(
+            world.source,
+            world.store,
+            world.verification_log,
+            world.audit,
+            world.check_health(),
+            world.cluster,
+            world.application,
+            world.clock,
+            world.config,
+            world.verification_settings,
+        )
+        with pytest.raises(ValueError, match="repair"):
+            verifier.execute(EVERYTHING, repair=RunMode.EXECUTE)
+
+
+class TestRepairOfEarlierFindings:
+    def test_repairs_what_a_read_only_pass_found(self) -> None:
+        world = purged_world()
+        reappear(world, "b")
+        reappear(world, "d")
+        world.verifier().execute(EVERYTHING)
+        checks = len(world.store.presence_calls)
+        report = world.verifier().execute(EVERYTHING, repair=RunMode.EXECUTE)
+        assert len(world.store.presence_calls) == checks
+        assert [r.requested for r in report.repair_records] == [("b",), ("d",)]
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.CANDIDATES_EXHAUSTED
+        assert report.verification is not None
+        assert (report.verification.repaired, report.verification.open_reappeared) == (2, 0)
+
+    def test_a_dry_repair_leaves_them_open_for_a_real_one(self) -> None:
+        world = purged_world()
+        reappear(world, "b")
+        world.verifier().execute(EVERYTHING, repair=RunMode.DRY_RUN)
+        again = world.verifier().execute(EVERYTHING, repair=RunMode.DRY_RUN)
+        assert [r.requested for r in again.repair_records] == [("b",)]
+        real = world.verifier().execute(EVERYTHING, repair=RunMode.EXECUTE)
+        assert real.verification is not None
+        assert real.verification.repaired == 1
+
+    def test_a_failed_repair_is_retried_by_the_next_run(self) -> None:
+        world = purged_world()
+        reappear(world, "b")
+        world.store.purge_error = UnexpectedResponseError("HTTP 500")
+        world.verifier().execute(EVERYTHING, repair=RunMode.EXECUTE)
+        world.store.purge_error = None
+        report = world.verifier().execute(EVERYTHING, repair=RunMode.EXECUTE)
+        assert report.verification is not None
+        assert report.verification.complete
+        assert (report.verification.repaired, report.verification.open_reappeared) == (1, 0)
+
+    def test_nothing_open_on_a_complete_pass_ends_at_once(self) -> None:
+        world = purged_world()
+        world.verifier().execute(EVERYTHING)
+        report = world.verifier().execute(EVERYTHING, repair=RunMode.EXECUTE)
+        assert report.repair_records == ()
+        assert not report.already_complete
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.CANDIDATES_EXHAUSTED

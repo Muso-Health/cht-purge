@@ -28,9 +28,11 @@ class PlanRun:
         self._clock = clock
         self._settings = settings
 
-    def execute(self, mode: RunMode, max_batches: int | None) -> PurgeRun:
+    def execute(
+        self, mode: RunMode, max_batches: int | None, *, run_id: str | None = None
+    ) -> PurgeRun:
         return PurgeRun.start(
-            run_id=f"{self._clock.now():%Y%m%dT%H%M%S%fZ}-{uuid.uuid4().hex[:8]}",
+            run_id=run_id or f"{self._clock.now():%Y%m%dT%H%M%S%fZ}-{uuid.uuid4().hex[:8]}",
             target=self._settings.target.name,
             mode=mode,
             max_batches=max_batches,

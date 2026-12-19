@@ -139,6 +139,8 @@ class World:
             self.clock,
             self.config,
             self.verification_settings,
+            plan=self.plan(),
+            execute_batch=self.execute_batch(),
         )
 
     def mark_purged(self, ids: list[str], target: Target = DOCUMENT) -> None:

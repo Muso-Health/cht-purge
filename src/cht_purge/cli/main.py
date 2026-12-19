@@ -140,6 +140,16 @@ def _verify_parser(commands: Any, common: argparse.ArgumentParser) -> None:
     sample.add_argument("--sample-size", type=int, help="check a random sample of about N")
     sample.add_argument("--sample-percent", type=float, help="check a random P%% of the scope")
     verify.add_argument(
+        "--repair",
+        action="store_true",
+        help="purge again reappeared documents that still meet the eligibility rules "
+        "(dry run unless --execute)",
+    )
+    verify.add_argument("--execute", action="store_true", help="really purge, with --repair")
+    verify.add_argument(
+        "--confirm-host", help="must equal the configured instance host name with --execute"
+    )
+    verify.add_argument(
         "--new-pass",
         action="store_true",
         help="start a new pass even if one of the same scope is open or complete",
@@ -351,9 +361,12 @@ def _verify(context: _Context) -> int:
     args, config, say = context.args, context.config, context.say
     if not isinstance(config.candidates, PostgresqlCandidatesConfig):
         raise ConfigError("verify needs candidates of type postgresql")
+    if args.execute and not args.repair:
+        raise ConfigError("--execute is only meaningful with --repair")
+    repair = _mode(args, config) if args.repair else None
     scope = _scope(args)
     read_credentials(config.instance, context.environ)
-    say(f"verification (read-only): {render.scope_line(scope)}")
+    say(render.verification_banner(scope, repair))
     with (
         composition.bookkeeping(config, context.environ) as books,
         composition.remote(config, context.environ, context.transport) as ports,
@@ -366,6 +379,8 @@ def _verify(context: _Context) -> int:
             on_batch=context.output.verification_batch,
             when_closed=WhenClosed(args.when_closed),
             on_wait=lambda moment: say(render.waiting_line(moment)),
+            repair=repair,
+            on_repair=context.output.batch,
         )
     if report.resumed and report.verification is not None:
         say(f"resuming pass {report.verification.pass_id}")

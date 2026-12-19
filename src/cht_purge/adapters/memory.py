@@ -147,6 +147,20 @@ class InMemoryCandidateSource:
             if self.status(target.name, c) is OutcomeStatus.PURGED
         )
 
+    def purged_candidates(
+        self, target: Target, ids: Sequence[CandidateId]
+    ) -> tuple[Candidate, ...]:
+        partition_of = {c: key for key, cs in self._partitions.items() for c in cs}
+        return tuple(
+            Candidate(
+                c,
+                partition_of[c],
+                prerequisite=self.status(target.requires, c) if target.requires else None,
+            )
+            for c in ids
+            if self.status(target.name, c) is OutcomeStatus.PURGED
+        )
+
     def next_purged(
         self,
         target: Target,
@@ -226,6 +240,9 @@ class InMemoryDocumentStore:
     def write(self, document: StoredDocument) -> None:
         self._documents[document.id] = document
         self._update_seq += 1
+
+    def document_ids(self) -> tuple[DocumentId, ...]:
+        return tuple(self._documents)
 
     def database_info(self) -> DatabaseInfo:
         if self.info_error is not None:
@@ -454,6 +471,7 @@ class InMemoryVerificationLog:
         self.passes: dict[str, VerificationPass] = {}
         self.runs: list[VerificationRun] = []
         self.findings: list[Finding] = []
+        self._pass_of: dict[CandidateId, str] = {}
         self.repairs: dict[CandidateId, Repair] = {}
         self.fail_finish = False
 
@@ -472,6 +490,23 @@ class InMemoryVerificationLog:
             return
         self.passes[verification.pass_id] = verification
         self.findings.extend(batch.reappeared)
+        self._pass_of.update((f.candidate_id, verification.pass_id) for f in batch.reappeared)
+
+    def open_findings(
+        self, pass_id: str, after: CandidateCursor | None, limit: int
+    ) -> tuple[Finding, ...]:
+        start = (after.partition, after.position) if after else ("", "")
+        found = sorted(
+            (
+                f
+                for f in self.findings
+                if self._pass_of.get(f.candidate_id) == pass_id
+                and f.candidate_id not in self.repairs
+                and (f.partition, f.candidate_id) > start
+            ),
+            key=lambda f: (f.partition, f.candidate_id),
+        )
+        return tuple(found[:limit])
 
     def record_repairs(self, verification: VerificationPass, repairs: Sequence[Repair]) -> None:
         reappeared = {f.candidate_id for f in self.findings if f.status is FindingStatus.REAPPEARED}
