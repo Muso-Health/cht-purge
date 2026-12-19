@@ -26,7 +26,13 @@ from cht_purge.domain.health import (
     NodeHealth,
     ProbeSample,
 )
-from cht_purge.domain.identifiers import CandidateId, DocumentId, DocumentIdTemplate, SequenceNumber
+from cht_purge.domain.identifiers import (
+    CandidateId,
+    DocumentId,
+    DocumentIdTemplate,
+    Revision,
+    SequenceNumber,
+)
 from cht_purge.domain.indexes import DatabaseInfo, WatchedIndex
 from cht_purge.domain.outcomes import Outcome, OutcomeStatus
 from cht_purge.domain.pace import Pace
@@ -34,12 +40,25 @@ from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import Schedule, TimeRange, Weekday, Window
 from cht_purge.domain.stop import Stop, StopReason
 from cht_purge.domain.targets import Target
+from cht_purge.domain.verification import (
+    Finding,
+    FindingStatus,
+    Repair,
+    RepairStatus,
+    SampleSpec,
+    VerificationBatch,
+    VerificationPass,
+    VerificationRun,
+    VerificationScope,
+    resolve_sampling,
+)
 
 from .audit_log import PostgresAuditLog
 from .candidate_source import PostgresCandidateSource
 from .database import Database
 from .importer import import_candidates
 from .migrations import migrate
+from .verification_log import PostgresVerificationLog
 
 LIST = "demo-reports"
 DOCUMENT = Target("document", "medic", DocumentIdTemplate("{candidate_id}"))
@@ -106,7 +125,8 @@ def load_demo(
 ) -> DemoSummary:
     """Write ``days`` of history ending at ``now``: weeknight windows, one index slowly becoming
     the bottleneck, an alarm and an abandoned run in the last week, a dry run, a related target,
-    and an open run if ``now`` is inside a window."""
+    an open run if ``now`` is inside a window, a complete sample verification pass with a few
+    reappeared documents, and an open verification pass of the first partition."""
     database.run(lambda connection: migrate(connection, database.schema))
     sizes = partitions or DEFAULT_PARTITIONS
     start = (now - timedelta(days=days)).replace(hour=12, minute=0, second=0, microsecond=0)
@@ -139,9 +159,119 @@ def load_demo(
         PostgresAuditLog(database, LIST, INFO.name), source, INFO, rng, days, document.settled
     )
     _related(info, now - timedelta(days=1))
+    log = PostgresVerificationLog(database, LIST, DOCUMENT.name)
+    first = sorted(sizes)[0]
+    _verification(
+        log,
+        source,
+        rng,
+        VerificationScope(sample=SampleSpec(percent=5)),
+        now - timedelta(days=3),
+        complete=True,
+    )
+    _verification(
+        log,
+        source,
+        rng,
+        VerificationScope(partitions=(first,)),
+        now - timedelta(hours=20),
+        complete=False,
+    )
     return DemoSummary(
         document.runs + info.runs, document.batches + info.batches, document.purged + info.purged
     )
+
+
+def _verification(
+    log: PostgresVerificationLog,
+    source: PostgresCandidateSource,
+    rng: random.Random,
+    scope: VerificationScope,
+    started: datetime,
+    *,
+    complete: bool,
+) -> None:
+    pass_id = _run_id(started)
+    population = source.purged_population(DOCUMENT, scope.partitions)
+    sampling = resolve_sampling(scope, population, VerificationPass.seed_for(pass_id))
+    verification = VerificationPass(pass_id, DOCUMENT.name, scope, sampling, started)
+    log.start_pass(verification)
+    run = VerificationRun(_run_id(started) + "-v", pass_id, DOCUMENT.name, None, started)
+    log.start_run(run)
+    moment, checks = started, 0
+    while complete or checks < 20:
+        found = source.next_purged(DOCUMENT, scope, sampling, verification.cursor, 500)
+        if found is None:
+            break
+        findings = tuple(
+            Finding(
+                c.id,
+                c.partition,
+                DocumentId(c.id),
+                FindingStatus.REAPPEARED,
+                _revision(rng),
+                False,
+                moment,
+            )
+            if rng.random() < 0.004
+            else Finding(
+                c.id, c.partition, DocumentId(c.id), FindingStatus.ABSENT, None, False, moment
+            )
+            for c in found.candidates
+        )
+        finished = moment + timedelta(seconds=rng.uniform(0.4, 1.2))
+        batch = VerificationBatch(
+            pass_id,
+            run.run_id,
+            found.partition,
+            verification.cursor,
+            found.cursor,
+            findings,
+            moment,
+            finished,
+            (finished - moment).total_seconds(),
+            "bulk",
+            None,
+            None,
+        )
+        verification = verification.advance(findings, found.cursor, "bulk")
+        log.record_batch(verification, batch)
+        moment, checks = finished + timedelta(seconds=2), checks + 1
+    if complete:
+        verification = verification.finish(moment)
+        log.finish_pass(verification)
+        reappeared = log.open_findings(pass_id, None, 1000)
+        repairs = tuple(
+            Repair(f.candidate_id, RepairStatus.REPAIRED, "", moment + timedelta(hours=1))
+            if n % 3
+            else Repair(
+                f.candidate_id,
+                RepairStatus.LEFT_ALONE,
+                "ineligible: field 'type' is 'person'",
+                moment + timedelta(hours=1),
+            )
+            for n, f in enumerate(reappeared)
+        )
+        verification = verification.apply_repairs(repairs)
+        log.record_repairs(verification, repairs)
+    stop = (
+        Stop(StopReason.CANDIDATES_EXHAUSTED, "every purged candidate of the scope checked")
+        if complete
+        else Stop(StopReason.WINDOW_CLOSED, "window weeknights closed")
+    )
+    log.finish_run(
+        replace(
+            run,
+            finished_at=moment,
+            stop=stop,
+            checked=verification.checked,
+            reappeared=verification.reappeared,
+        )
+    )
+
+
+def _revision(rng: random.Random) -> Revision:
+    return Revision(f"{rng.randint(2, 6)}-{rng.getrandbits(64):016x}")
 
 
 def _run_id(moment: datetime) -> str:

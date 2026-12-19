@@ -177,8 +177,12 @@ class TestVerify:
     def test_a_sample_checks_part_of_the_scope(self, cli: Cli) -> None:
         ready(cli)
         assert cli(*PURGE_ALL) == EXIT_OK
-        assert cli("verify", "--sample-size", "1") == EXIT_OK
-        assert "pass complete: 1 checked" in cli.output
+        assert cli("verify", "--sample-size", "1", "--log-format", "json") == EXIT_OK
+        events = [json.loads(line) for line in cli.output.splitlines() if line.startswith("{")]
+        (stopped,) = [e for e in events if e["event"] == "verification_stopped"]
+        assert stopped["complete"]
+        assert stopped["checked"] <= 1
+        assert stopped["scope"].endswith("sample=size:1")
 
     def test_needs_postgresql(self, tmp_path: Path) -> None:
         csv_cli = Cli(tmp_path)

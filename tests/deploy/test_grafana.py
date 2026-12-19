@@ -27,6 +27,7 @@ QUESTIONS = (
     "Which index is the bottleneck",
     "Are users affected",
     "What stopped and why",
+    "Did purged documents come back",
 )
 WRITES = re.compile(
     r"\b(INSERT|UPDATE|DELETE|TRUNCATE|DROP|ALTER|CREATE|GRANT|COPY|CALL|DO)\b", re.IGNORECASE
@@ -152,9 +153,6 @@ class TestDashboard:
             taken |= cells
 
 
-NOT_ON_THE_DASHBOARD_YET = {v for v in REPORTING_VIEWS if "verification" in v or "reappeared" in v}
-
-
 class TestQueries:
     @pytest.mark.parametrize("name", sorted(all_queries()))
     def test_reads_reporting_views_only(self, name: str) -> None:
@@ -166,7 +164,7 @@ class TestQueries:
 
     def test_every_reporting_view_is_used(self) -> None:
         used = {r for q in all_queries().values() for r in relations_of(q)}
-        assert used == set(REPORTING_VIEWS) - NOT_ON_THE_DASHBOARD_YET
+        assert used == set(REPORTING_VIEWS)
 
 
 class TestProvisioning:
@@ -192,6 +190,7 @@ class TestProvisioning:
             "cht-purge-run-alarm",
             "cht-purge-stalled",
             "cht-purge-slow-catch-up",
+            "cht-purge-reappeared",
         ]
         for rule in rules:
             sources = {data["datasourceUid"] for data in rule["data"]}
@@ -216,6 +215,7 @@ class TestProvisioning:
             "cht-purge-run-alarm": 0,
             "cht-purge-stalled": 60,
             "cht-purge-slow-catch-up": 300,
+            "cht-purge-reappeared": 0,
         }
 
 
@@ -252,6 +252,22 @@ class TestAgainstPostgresql:
         ]
         assert rows[0][:2] == ("l", "document")
         assert float(rows[0][2]) > alerts()["x-thresholds"]["stalled_minutes"]
+
+    def test_the_reappeared_alert_fires_while_findings_are_open(self, database: Any) -> None:
+        database.connection.execute(
+            "INSERT INTO candidate_list (name) VALUES ('l');"
+            "INSERT INTO target (list, name, database, document_id_template)"
+            " VALUES ('l', 'document', 'medic', '{candidate_id}');"
+            "INSERT INTO verification_pass (list, target, pass_id, scope_key, started_at,"
+            " checked, reappeared, repaired, left_alone)"
+            " VALUES ('l', 'document', 'p1', 'all', now(), 100, 3, 1, 1)"
+        )
+        (rows,) = [
+            execute(database, query)
+            for name, query in alert_queries().items()
+            if "reappeared" in name
+        ]
+        assert rows == [("l", "document", 1)]
 
 
 class TestPreview:

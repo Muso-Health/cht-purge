@@ -123,3 +123,41 @@ groups:
         labels:
           tool: cht-purge
           severity: warning
+
+      - uid: cht-purge-reappeared
+        title: Purged documents reappeared
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: cht-purge-postgresql
+            model:
+              refId: A
+              editorMode: code
+              format: table
+              rawQuery: true
+              rawSql: SELECT list, target, open_reappeared FROM report_verification_status
+          - refId: C
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [0] }
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        annotations:
+          summary: >-
+            The last verification pass of {{ $labels.target }} found {{ $values.A }} purged
+            document(s) in the database again.
+          description: >-
+            A device that still held a copy probably uploaded it again. See "Reappeared documents"
+            on the CHT purge dashboard and "Verifying purged documents" in the cht-purge
+            operations guide. The alert clears once each document is purged again or left alone
+            (cht-purge verify --repair).
+        labels:
+          tool: cht-purge
+          severity: warning

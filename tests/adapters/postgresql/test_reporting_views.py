@@ -202,6 +202,46 @@ class TestOnGeneratedHistory:
             {"target": "info", "requires": "document"},
         ]
 
+    def test_verification_passes_add_up(self, demo_database: Database) -> None:
+        passes = rows(
+            demo_database,
+            "SELECT * FROM report_verification_passes WHERE list = %s ORDER BY started_at",
+            LIST,
+        )
+        assert [p["complete"] for p in passes] == [True, False]
+        sample, partial = passes
+        assert sample["sample_percent"] == 5
+        assert sample["reappeared"] > 0
+        assert sample["open_reappeared"] == 0
+        assert sample["repaired"] + sample["left_alone"] == sample["reappeared"]
+        assert partial["partitions"] == ["2016"]
+        for verification in passes:
+            (counted,) = rows(
+                demo_database,
+                "SELECT sum(checked) AS checked, sum(reappeared) AS reappeared"
+                " FROM report_verification_partitions WHERE list = %s AND pass_id = %s",
+                LIST,
+                verification["pass_id"],
+            )
+            assert counted == {
+                "checked": verification["checked"],
+                "reappeared": verification["reappeared"],
+            }
+            (found,) = rows(
+                demo_database,
+                "SELECT count(*) AS n FROM report_reappeared WHERE list = %s AND pass_id = %s",
+                LIST,
+                verification["pass_id"],
+            )
+            assert found["n"] == verification["reappeared"]
+        (status,) = rows(
+            demo_database,
+            "SELECT * FROM report_verification_status WHERE list = %s AND target = 'document'",
+            LIST,
+        )
+        assert status["last_pass_id"] == partial["pass_id"]
+        assert status["last_run_end"] == "stopped"
+
 
 DOCUMENT = Target("document", "medic", DocumentIdTemplate("{candidate_id}"))
 
