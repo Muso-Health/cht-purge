@@ -13,8 +13,10 @@ candidate, pauses, and does it again, inside the operating windows you allow.
 It stops at the first sign of trouble.
 
 The candidate list and all run state live in PostgreSQL, queryable with
-ordinary SQL. A CSV file and a JSON Lines log can be used instead, for
-development or without a database.
+ordinary SQL and sized for tens of millions of candidates. A CSV file and a
+JSON Lines log can be used instead, for development or without a database.
+The tool runs from a terminal, from any scheduler, or as a managed Cloud Run
+Job on Google Cloud, deployed with one command.
 
 ## Why `_purge` and not delete
 
@@ -61,7 +63,12 @@ and the reason it has to be done carefully:
   pending candidates, never purges twice and never counts twice; a document
   purged just before a crash is found missing and recorded as absent.
 - **Related documents last.** A related document (such as `<id>-info` in
-  another database) is processed only after its own document is purged or absent.
+  another database) is processed only after its own document is purged or
+  absent. When its own document was skipped, it is skipped too, with the reason.
+- **Records before anything else.** If the database holding the records becomes
+  unreachable, the tool reconnects a bounded number of times and otherwise
+  stops (`records_unavailable`). A run whose end could not be recorded is
+  closed as `abandoned`, with its reason, by the next run of its target.
 - **Operating windows.** No batch starts outside the configured windows; a batch
   that has started always completes, index catch-up included.
 - **One run at a time.** Each target is locked for the duration of a run.
@@ -98,17 +105,36 @@ cht-purge status   --config my-target.yaml    # progress, rate, window, alerts
 Without PostgreSQL, install with `pip install -e .`, set `candidates.type: csv`
 and an `audit.directory`, and skip the first two commands.
 
-Exit codes: `0` normal stop, `1` configuration or usage error, `2` the run
-stopped on an alert or the health check failed, `130` interrupted.
+`--log-format json` prints one JSON event per line (one per batch, one per
+stop), for log collectors.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Clean stop: batch limit, window closed or maximum duration. The next run resumes. |
+| `3` | Finished: nothing left to purge for this target. |
+| `2` | Alarm: the run stopped on an alert, or the health check failed. |
+| `1` | Configuration, usage or record-keeping error. |
+| `130` | Interrupted by the operator. |
+
+## On Google Cloud
+
+The tool ships as a small, non-root container image. `./release.sh <env>`
+builds it, deploys it as a Cloud Run Job started by Cloud Scheduler, with
+PostgreSQL on Cloud SQL, credentials and the target configuration in Secret
+Manager, and then runs a read-only smoke check. Every non-secret setting comes
+from `config/<env>.env` (see `config/example.env`). The job does a dry run
+unless that file explicitly says otherwise, with the confirmed host name. See
+[Deploying on Google Cloud](docs/operations.md#deploying-on-google-cloud).
 
 Read [docs/operations.md](docs/operations.md) before the first real purge.
 
 ## Documentation
 
 - [docs/architecture.md](docs/architecture.md): layers, ports, invariants.
-- [docs/operations.md](docs/operations.md): setting up PostgreSQL, running a
-  pilot, operating windows and scheduling, reading the records, reacting to each
-  stop reason, known limits.
+- [docs/operations.md](docs/operations.md): setting up PostgreSQL, importing
+  candidates, running a pilot, operating windows and scheduling, deploying on
+  Google Cloud, reading progress with SQL, reacting to each stop reason, known
+  limits.
 - [CONTRIBUTING.md](CONTRIBUTING.md): development setup and conventions.
 - [BACKLOG.md](BACKLOG.md): what is deliberately left out or unresolved.
 

@@ -34,7 +34,8 @@ development, small lists, and users without a database.
 2. Put the connection string in the environment variable named by
    `postgresql.dsn_env`, for example
    `postgresql://purger:<password>@db.example.org:5432/purge?sslmode=require`.
-   It is never printed.
+   It is never printed. To keep the password out of the connection string, set
+   `postgresql.password_env` and put the password in that variable instead.
 3. `cht-purge migrate --config document.yaml` applies the schema migrations.
    Run it again after each upgrade of the tool; every other command refuses a
    schema that is not up to date.
@@ -50,7 +51,16 @@ development, small lists, and users without a database.
    Importing the same file again changes nothing. A file that would change the
    form or partition of a known candidate, or that lists an id twice with
    different values, is refused as a whole. Every import is recorded in
-   `candidate_import` with the file hash and counts.
+   `candidate_import` with the file hash and counts. Tens of millions of rows
+   load in one pass (`COPY`); registering a target afterwards costs nothing,
+   since every candidate without an outcome is pending.
+
+If the connection to PostgreSQL drops during a run, the tool reconnects up to
+`postgresql.reconnect_attempts` times, waiting `reconnect_delay_seconds`, then
+twice as long each time. A batch in progress either completes its record or is
+redone by the next run (its purged documents are then found missing and
+recorded as absent). If every attempt fails, the run stops with
+`records_unavailable`.
 
 Partitions are processed in ascending text order (years, `2019-01` style
 months and zero-padded numbers sort as expected).
@@ -70,7 +80,9 @@ target:
 
 with its own eligibility rules and watched indexes for that database. A
 candidate's related document is processed only once its own document is
-recorded as purged or absent. Run the `document` target first (its first run
+recorded as purged or absent. If its own document was skipped, the related
+document is recorded as skipped with the reason
+`document skipped by target 'document'`, without being fetched. Run the `document` target first (its first run
 registers it); the `info` target can then follow, in a later run or in
 parallel. See `config/example-related.yaml`.
 
@@ -135,6 +147,8 @@ Two ways to run:
 - **As a long-lived process**: `--when-closed wait` keeps the run alive; it
   sleeps outside windows, checks health again when the next window opens, and
   resumes by itself. Run it under a supervisor (systemd service, tmux).
+- **On Google Cloud**: Cloud Scheduler starts a Cloud Run Job, with either mode
+  (`WHEN_CLOSED` in `config/<env>.env`). See below.
 
 `cht-purge status` shows whether a window is open, when it closes, or when the
 next one opens.
@@ -149,26 +163,194 @@ document, so a design document is watched once.
 Indexes are kept up to date in the background by CouchDB. The tool only reads
 their state; it never queries a view.
 
-## Reading the records in PostgreSQL
+## Deploying on Google Cloud
+
+The tool runs as a Cloud Run Job started by Cloud Scheduler, with PostgreSQL on
+Cloud SQL and everything secret in Secret Manager. `release.sh` does each
+release; the one-time setup below is yours.
+
+### One-time setup
+
+Replace the example names with yours; they go into `config/<env>.env`.
+
+```sh
+P=my-project R=europe-west1
+gcloud services enable run.googleapis.com cloudscheduler.googleapis.com \
+  cloudbuild.googleapis.com artifactregistry.googleapis.com \
+  secretmanager.googleapis.com sqladmin.googleapis.com --project $P
+
+gcloud artifacts repositories create cht-purge --repository-format docker \
+  --location $R --project $P
+
+# PostgreSQL: an instance, a database and a user (choose the tier you need).
+gcloud sql instances create cht-purge --database-version POSTGRES_16 \
+  --region $R --tier db-g1-small --project $P
+gcloud sql databases create cht_purge --instance cht-purge --project $P
+gcloud sql users create cht_purge --instance cht-purge --project $P --prompt-for-password
+
+# Service accounts: one for the job, one for the scheduler.
+gcloud iam service-accounts create cht-purge-job --project $P
+gcloud iam service-accounts create cht-purge-scheduler --project $P
+gcloud projects add-iam-policy-binding $P --role roles/cloudsql.client \
+  --member serviceAccount:cht-purge-job@$P.iam.gserviceaccount.com
+
+# Secrets: created empty, values added from your terminal (never from a file in the repo).
+for s in couch-username couch-password database-password config; do
+  gcloud secrets create cht-purge-example-$s --project $P
+  gcloud secrets add-iam-policy-binding cht-purge-example-$s --project $P \
+    --role roles/secretmanager.secretAccessor \
+    --member serviceAccount:cht-purge-job@$P.iam.gserviceaccount.com
+done
+read -rsp 'CouchDB user: ' v && printf %s "$v" | gcloud secrets versions add cht-purge-example-couch-username --data-file=- --project $P
+read -rsp 'CouchDB password: ' v && printf %s "$v" | gcloud secrets versions add cht-purge-example-couch-password --data-file=- --project $P
+read -rsp 'Database password: ' v && printf %s "$v" | gcloud secrets versions add cht-purge-example-database-password --data-file=- --project $P
+```
+
+After the first release, allow the scheduler to start the job:
+
+```sh
+gcloud run jobs add-iam-policy-binding cht-purge-example --region $R --project $P \
+  --role roles/run.invoker \
+  --member serviceAccount:cht-purge-scheduler@$P.iam.gserviceaccount.com
+```
+
+The account running `release.sh` needs to submit builds, push to the
+repository, deploy Cloud Run jobs, act as the job's service account, add
+secret versions and manage Cloud Scheduler jobs.
+
+### Target configuration on Cloud Run
+
+Write the target YAML as for a local run, with:
+
+```yaml
+instance:
+  credentials:
+    username_env: CHT_PURGE_USERNAME        # = COUCH_USERNAME_ENV
+    password_env: CHT_PURGE_PASSWORD        # = COUCH_PASSWORD_ENV
+postgresql:
+  dsn_env: CHT_PURGE_DATABASE_URL           # = DATABASE_URL_ENV
+  password_env: CHT_PURGE_DATABASE_PASSWORD # = DATABASE_PASSWORD_ENV
+candidates:
+  type: postgresql
+```
+
+The job has no local disk to keep records on, so it needs the PostgreSQL
+candidate source and audit log. `release.sh` uploads the file named by
+`TARGET_CONFIG_FILE` as a new version of `TARGET_CONFIG_SECRET`, mounts that
+version at `/config/target.yaml` and sets `DATABASE_URL_ENV` to
+`host=/cloudsql/<connection name> dbname=<DATABASE_NAME> user=<DATABASE_USER>`.
+Changing the configuration, windows included, never needs a new image: edit the
+YAML and run `release.sh` again (the image is rebuilt from the same commit, and
+the job is pinned to the new configuration version).
+
+### Constants and release
+
+Copy `config/example.env` to `config/<env>.env` (git-ignored) and fill in every
+key; each is explained in the example. Then:
+
+```sh
+./release.sh test
+```
+
+It refuses to start if a constant is missing, unknown or invalid, if a secret
+does not exist, or if the working tree has uncommitted changes (set `IMAGE_TAG`
+to override). It then:
+
+1. builds the image on Cloud Build and pushes it, tagged with the commit;
+2. uploads the target configuration as a new secret version;
+3. deploys the job: one task, no retries, `TASK_TIMEOUT`, the Cloud SQL
+   connection, secrets as environment variables and the configuration as a
+   file, and the run arguments (`PURGE_MODE`, `MAX_BATCHES`, `WHEN_CLOSED`);
+4. creates or updates the Cloud Scheduler job (`SCHEDULE`, `SCHEDULE_TIME_ZONE`);
+5. applies the schema migrations (`migrate`);
+6. smoke checks with `validate` and `health`, both read-only.
+
+With `PURGE_MODE=dry-run` (the default), scheduled runs never purge. Real
+purging needs `PURGE_MODE=execute` and `CONFIRM_HOST` equal to the instance
+host name; the job then runs with `--execute --confirm-host <host>`.
+
+### Importing candidates into Cloud SQL
+
+Import from your machine through the Cloud SQL Auth Proxy:
+
+```sh
+cloud-sql-proxy my-project:europe-west1:cht-purge --port 5433 &
+export CHT_PURGE_DATABASE_URL='host=127.0.0.1 port=5433 dbname=cht_purge user=cht_purge'
+read -rsp 'Database password: ' CHT_PURGE_DATABASE_PASSWORD && export CHT_PURGE_DATABASE_PASSWORD
+cht-purge migrate --config target.yaml
+cht-purge import-candidates --config target.yaml --file candidates.csv
+```
+
+### Running the job by hand
+
+```sh
+# one dry-run batch
+gcloud run jobs execute cht-purge-example --region $R --project $P --wait \
+  --args=run,--config,/config/target.yaml,--log-format,json
+# one real batch
+gcloud run jobs execute cht-purge-example --region $R --project $P --wait \
+  --args=run,--config,/config/target.yaml,--log-format,json,--execute,--confirm-host,cht.example.org
+```
+
+`--args` replaces the job's arguments for that execution only.
+
+### Logs and exit codes
+
+The job logs one JSON event per line, which Cloud Logging reads as structured
+entries: a `batch` event per batch (with the full batch record) and a
+`run_stopped` event per run (end, stop reason, batches, purged, exit code).
+
+```sh
+gcloud logging read --project $P --freshness 1d \
+  'resource.type="cloud_run_job" AND resource.labels.job_name="cht-purge-example"
+   AND jsonPayload.event="run_stopped"' \
+  --format 'table(timestamp, jsonPayload.end, jsonPayload.stop_reason, jsonPayload.purged)'
+```
+
+An execution succeeds on exit code `0` (a clean stop). An alarm (`2`) or an
+error (`1`) fails the execution, so the platform reports it; set an alert on
+failed executions of the job. Exit code `3` (finished: nothing left) also shows
+as a failed execution: pause the scheduler then
+(`gcloud scheduler jobs pause <name> --location $R`).
+
+If the task timeout kills a run mid-batch, outcomes already recorded stand; the
+next run closes the killed run as `abandoned` and redoes the unrecorded batch
+without purging anything twice. Set `TASK_TIMEOUT` above
+`schedule.max_run_minutes` to avoid it.
+
+## Reading progress in PostgreSQL
 
 Everything is in ordinary tables of the configured schema:
 
 ```sql
 SET search_path TO cht_purge;
 
--- progress per target and partition
+-- progress per target and partition (reads counters: instant at any size)
 SELECT * FROM progress WHERE list = 'old-reports' ORDER BY target, partition;
+
+-- overall, per target
+SELECT target, sum(total) AS total, sum(purged) AS purged, sum(absent) AS absent,
+       sum(skipped) AS skipped, sum(pending) AS pending,
+       round(100.0 * sum(total - pending) / nullif(sum(total), 0), 2) AS percent_done
+FROM progress WHERE list = 'old-reports' GROUP BY target;
 
 -- why candidates were skipped
 SELECT reason, count(*) FROM outcome
 WHERE list = 'old-reports' AND target = 'document' AND status = 'skipped'
 GROUP BY reason ORDER BY count(*) DESC;
 
--- recent runs and how they ended
+-- purge rate per day
+SELECT date_trunc('day', finished_at) AS day, sum(purged) AS purged,
+       round(avg(fetch_seconds)::numeric, 2) AS avg_fetch_s,
+       round(avg(purge_latency_ms)::numeric) AS avg_purge_ms
+FROM batch WHERE list = 'old-reports' AND mode = 'execute'
+GROUP BY 1 ORDER BY 1 DESC;
+
+-- recent runs and how they ended (abandoned: the run could not record its end)
 SELECT run_id, mode, started_at, finished_at, batches, stop_reason, stop_detail
 FROM run WHERE list = 'old-reports' ORDER BY started_at DESC LIMIT 20;
 
--- purge latency and index catch-up per batch
+-- index catch-up per batch
 SELECT b.batch_number, b.purged, b.purge_latency_ms, c.index_label, c.seconds
 FROM batch b JOIN batch_index_catch_up c USING (list, target, run_id, batch_number)
 WHERE b.list = 'old-reports' AND b.mode = 'execute' ORDER BY b.finished_at DESC LIMIT 50;
@@ -178,7 +360,9 @@ SELECT * FROM alert WHERE list = 'old-reports' ORDER BY at DESC;
 ```
 
 `batch.record` holds the complete batch record as JSON, in the format described
-below; `health_snapshot.snapshot` holds the full health snapshot.
+below; `health_snapshot.snapshot` holds the full health snapshot. Use `outcome`
+for questions about individual candidates; a candidate with no row there is
+still pending.
 
 ## Reading the JSON Lines audit log
 
@@ -197,7 +381,8 @@ rewritten.
 | `source_fingerprint` | Fingerprint of the candidate file. |
 | `requested` | Candidate ids taken by the batch. |
 | `purged` | Document ids the purge response confirmed. |
-| `discarded` | Candidates not purged, with `kind` (`missing`, `deleted`, `ineligible`, `duplicate`, `reserved`) and `detail`. |
+| `discarded` | Candidates not purged, with `kind` (`missing`, `deleted`, `ineligible`, `duplicate`, `reserved`, `blocked`, `prerequisite_skipped`) and `detail`. |
+| `fetch_seconds` | Time spent fetching the batch's documents. |
 | `purge` | `status`, `http_status`, `latency_ms`, `detail`. |
 | `database_before`, `database_after` | `doc_count`, `doc_del_count`, `update_seq`, `purge_seq`. |
 | `catch_up` | Per index: caught up or not, seconds to catch up, remaining lag. |
@@ -221,7 +406,7 @@ Progress counts only `execute` records. Dry-run records are kept for reference.
 | Reason | What happened | What to do |
 |---|---|---|
 | `max_batches_reached` | Normal end. | Nothing. Rerun to continue. |
-| `candidates_exhausted` | No pending candidate is left (for a related target: none whose own document is done). | Done, or run the prerequisite target further. See after the purge below. |
+| `candidates_exhausted` | No pending candidate is left (for a related target: none whose own document is done). Exit code `3`. | Done, or run the prerequisite target further. Pause any scheduler. See after the purge below. |
 | `window_closed` | Normal end: no operating window is open. | Nothing. The next scheduled run, or `--when-closed wait`, continues. |
 | `max_duration_reached` | Normal end: the run reached `max_run_minutes`. | Nothing. |
 | `interrupted` | Normal end: the operator pressed `Ctrl+C`. | Rerun to continue. |
@@ -235,6 +420,8 @@ Progress counts only `execute` records. Dry-run records are kept for reference.
 | `node_missing` | A cluster node is absent from membership, unreachable, or fewer nodes than `expected_nodes` are up. | Do not resume until every node is back. With one copy per shard, a missing node means missing data. |
 | `unexpected_response` | A response did not match the expected API: HTTP error, authentication failure, non-JSON body, missing field, or a candidate file that changed during the run. | Read the detail. Check credentials, URL, proxy and versions. |
 | `candidate_source_changed` | The candidate file differs from the one the progress refers to. | Restore the original file, or start a new job `name` for the new list. |
+| `records_unavailable` | The records could not be written: PostgreSQL stayed unreachable after every reconnection attempt, or another session took the run lock while the connection was down. No batch started after that. | Check the database (Cloud SQL status, connections, credentials). Rerun once it is reachable: the run is closed as `abandoned` and an unrecorded batch is redone, its purged documents recorded as absent. |
+| `abandoned` | Found at the start of a run: an earlier run of the target never recorded its end (process killed, task timeout, machine or connection lost). | Find out why from the earlier run's logs. Nothing needs repairing: recorded outcomes stand, and an unrecorded batch is redone without purging twice. If it was the task timeout, raise `TASK_TIMEOUT` or lower `max_run_minutes`. |
 
 A health check that fails before the first batch of a run, or after a wait for
 a window, stops the run with its reason before any batch; the run record keeps
@@ -271,9 +458,6 @@ has just ended; retry.
   the other. At about 0.17 s per request from a distant client, a batch of 100
   takes about 17 s at concurrency 1 and about 2 s at concurrency 8. The fetch
   time of each batch is in the audit record (`fetch_seconds`).
-- **Blocked related documents stay pending.** When a candidate's own document is
-  skipped, its related document stays pending and is looked at again by every
-  run of the related target.
 - **Deleted documents are skipped.** Documents whose every leaf is deleted
   (tombstones) are not purged.
 - **CSV candidate files.** One record per line, UTF-8, no line breaks inside

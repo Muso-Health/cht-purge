@@ -24,6 +24,11 @@ make pg-down
 Any other server works: point `CHT_PURGE_TEST_DATABASE_URL` at a database the
 tests may create and drop schemas in. CI always runs them.
 
+`release.sh` is linted with `shellcheck` and tested in `tests/deploy` against a
+fake `gcloud`; no test reaches Google Cloud. After changing runtime
+dependencies, run `make lock` to regenerate the hash-locked
+`requirements/*.txt` the container image installs, and commit them.
+
 ## Rules of the code base
 
 - **Tests first.** Write a failing test, make it pass, then clean up. Domain and
@@ -44,6 +49,8 @@ tests may create and drop schemas in. CI always runs them.
   (configuration), `tzdata` on Windows only (time zones for operating windows),
   and, as the optional `postgresql` extra, `psycopg` (PostgreSQL driver with
   `COPY` support).
+- **No secret in the repository, the image or the logs.** Secrets come from the
+  environment at run time; `.dockerignore` and `.gcloudignore` are allowlists.
 - **Minimal comments.** Explain why, not what. Names and types should say the rest.
 - **English** everywhere.
 

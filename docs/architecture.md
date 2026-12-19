@@ -16,7 +16,7 @@ cli  ──►  adapters  ──►  application  ──►  domain
   CouchDB 3.x, the CHT API, PostgreSQL, CSV files, JSON Lines files, the system
   clock, and in-memory fakes.
 - **Entry point** (`cht_purge.cli`): configuration loading, the composition root
-  that wires adapters to use cases, and terminal rendering.
+  that wires adapters to use cases, and output as text or JSON events.
 
 `tests/test_architecture.py` enforces the dependency rule, and keeps the
 PostgreSQL driver inside its adapter package.
@@ -29,7 +29,7 @@ PostgreSQL driver inside its adapter package.
 | Sequence number | `identifiers` | A CouchDB sequence, integer or `<number>-<opaque>`; only the number is compared. |
 | Candidate, candidate slice, cursor | `candidates` | A candidate with its partition, form and the outcome of its prerequisite; the candidates of one batch, all from one partition; where the next slice starts. |
 | Target | `targets` | One database and document id template purged for every candidate, with an optional prerequisite target. |
-| Outcome, outcome status | `outcomes` | What happened to a candidate for a target: pending, purged, absent or skipped, with the reason, run, batch and time. |
+| Outcome, outcome status | `outcomes` | What happened to a candidate for a target: purged, absent or skipped, with the reason, run, batch and time. A candidate without an outcome is pending. |
 | Stored document, leaf | `documents` | A document as fetched: every leaf revision, conflicts and deleted leaves included. |
 | Eligibility policy, rule, verdict | `eligibility` | Field equality, membership and date-before rules. A document is eligible when every rule holds for every live leaf. |
 | Batch size, selection, discard | `batch` | Which fetched documents are purged, and why each other candidate was discarded. |
@@ -39,7 +39,8 @@ PostgreSQL driver inside its adapter package.
 | Database info, watched index, index state, index lag | `indexes` | What the database and each index report, and how far each index is behind. |
 | Catch-up policy | `indexes` | When an index counts as caught up, and when its backlog signals a full rebuild. |
 | Health snapshot, thresholds | `health` | Cluster membership, node state, indexer tasks, application probes, and the limits that stop a run. |
-| Stop, stop reason | `stop` | Why a run ended. Normal ends: batch limit, candidates exhausted, window closed, maximum duration, operator interruption. Every other reason is an alert. |
+| Stop, stop reason | `stop` | Why a run ended. Normal ends: batch limit, candidates exhausted, window closed, maximum duration, operator interruption. Every other reason is an alert, including records that became unavailable and a run found abandoned. |
+| Run end | `stop` | What a stop means to whoever started the run: finished (nothing left), stopped (a routine end; the next run resumes) or alarm. |
 | Batch record, run record | `audit` | The record of one batch, and of one run with its stop reason. |
 | Purge run, checkpoint | `run` | The run aggregate: batch numbering, the in-run cursor, the batch limit and the stop. The checkpoint derives the consumed offsets of a source without state from its records. |
 | Partition progress, status summary | `progress` | Purged, absent, skipped and pending per partition; rate, estimated completion and alerts. |
@@ -60,20 +61,26 @@ PostgreSQL driver inside its adapter package.
    response is verified: purged for each confirmed document, absent for a
    missing or deleted one, skipped (with its reason) for an ineligible or
    reserved one. A document whose purge is not confirmed stays pending.
+   Every outcome is final.
 8. An outcome only ever moves a candidate out of pending. A late or repeated
    record changes nothing, so nothing is counted twice. A document purged but
    not recorded (the process died in between) is found missing by the next run
    and recorded as absent, never purged again.
 9. A related document is processed only for candidates whose own document
-   outcome is purged or absent.
+   outcome is purged or absent. When the own document was skipped, the related
+   document is skipped too, with that reason, and never fetched.
 10. No batch starts outside an operating window or after the run's deadline.
     A batch that has started completes, index catch-up included.
 11. A run never resumes against a candidate source whose fingerprint differs from
     the one recorded with the progress.
 12. Any alert stops the run before the next purge, and a stop is never replaced
     by a later one.
-13. Only one run at a time holds a target.
+13. Only one run at a time holds a target. Purge requests are sent one at a
+    time; only fetching runs concurrently.
 14. Ids starting with `_` are never purged.
+15. If records cannot be written, no further batch starts. A run whose end was
+    never recorded is closed as abandoned, with a reason, before the next run
+    of its target begins.
 
 ## Application
 
@@ -86,7 +93,7 @@ PostgreSQL driver inside its adapter package.
 | `IndexMonitor` | Current state of each watched index, read without querying it. | `CouchDB3IndexMonitor`, `InMemoryIndexMonitor` |
 | `ClusterHealthProbe` | Membership, per-node state, running indexer tasks. | `CouchDB3ClusterHealth`, `InMemoryClusterHealth` |
 | `ApplicationHealthProbe` | Response time, error rate, sentinel backlog of the application. | `CHTApplicationHealth`, `InMemoryApplicationHealth` |
-| `AuditLog` | Runs and batches of one target, the queries `status` needs, and an exclusive hold for one run. | `PostgresAuditLog`, `JsonlAuditLog`, `InMemoryAuditLog` |
+| `AuditLog` | Runs and batches of one target, the queries `status` needs, an exclusive hold for one run, and the closing of runs left unfinished. Raises `AuditLogUnavailableError` when records cannot be kept. | `PostgresAuditLog`, `JsonlAuditLog`, `InMemoryAuditLog` |
 | `Clock` | Current time, monotonic time, sleeping. | `SystemClock`, `FakeClock` |
 
 Together, the two health probes cover system health: one for the database
@@ -101,7 +108,7 @@ An adapter reports any response outside its contract by raising
 |---|---|
 | `PlanRun` | Starts a purge run numbered after the last recorded batch, refusing a changed candidate source; previews the next batch. |
 | `ExecuteNextBatch` | Runs one batch on the candidates it is given, at the given pace, records their outcomes and appends the batch record. |
-| `RunUntilStopped` | Holds the target, records the run, asks the schedule gate before each batch, checks health before the first batch and after every wait, runs batches with a pause between them until a stop, and records the stop. |
+| `RunUntilStopped` | Holds the target, closes runs left unfinished as abandoned, records the run, asks the schedule gate before each batch, checks health before the first batch and after every wait, runs batches with a pause between them until a stop, and records the stop. Unavailable records stop the run with `records_unavailable`. |
 | `CheckHealth` | Read-only snapshot of cluster, application and index state against the thresholds. |
 | `ReportStatus` | Progress per partition, rate, estimated completion, current window, last alerts and last stop. |
 
@@ -110,8 +117,9 @@ An adapter reports any response outside its contract by raising
 1. The schedule gate allows the batch and sets its pace, or the run waits or stops.
 2. Take the next pending candidates of the current partition (at most the batch size).
 3. Wait until every watched index has caught up (invariant 6), or stop.
-4. Fetch the documents with every leaf revision; candidates blocked by their
-   prerequisite are not fetched.
+4. Fetch the documents with every leaf revision, at the window's fetch
+   concurrency, and time the fetch. Candidates blocked by their prerequisite,
+   or whose prerequisite was skipped, are not fetched.
 5. Select the eligible documents; record each discarded candidate with its reason.
 6. Purge, unless this is a dry run or nothing is eligible; verify the response.
 7. Record the outcomes (invariant 7).
@@ -121,7 +129,10 @@ An adapter reports any response outside its contract by raising
 11. Pause, unless the run has stopped.
 
 Reading database info goes through `POST /_dbs_info`, which works behind
-proxies that do not expose `GET /{db}`.
+proxies that do not expose `GET /{db}`. Each document is read with
+`GET /{db}/{id}?open_revs=all` and `Accept: application/json`, which returns
+every leaf revision through the CHT proxy; requests share one pool of
+connections sized for the highest fetch concurrency.
 
 ### Operating windows
 
@@ -161,23 +172,39 @@ that the schema is at the version the tool expects.
 | Table or view | Holds |
 |---|---|
 | `candidate_list`, `candidate`, `candidate_import` | Lists of candidates (id, form, partition) and every import, with file hash and counts. |
-| `target` | The targets registered for a list, with database, template and prerequisite. |
-| `outcome` | One row per candidate and target: status, reason, run, batch, time. Pending rows are indexed separately for fast hand-out. |
-| `run`, `batch`, `batch_index_catch_up`, `health_snapshot` | Runs and their stop; batches with their counts, purge latency, sequences, stop and full record; catch-up per index; health per batch. |
-| `alert`, `progress` | Views over alert stops, and over outcome counts per list, target and partition. |
+| `target` | The targets registered for a list, with database, template, prerequisite and frontier. |
+| `outcome` | One row per candidate and target that has a final outcome: status, reason, run, batch, time. |
+| `partition_size`, `outcome_count` | Candidates per partition, and outcomes per target, partition and status. |
+| `run`, `batch`, `batch_index_catch_up`, `health_snapshot` | Runs and their stop; batches with their counts, fetch time, purge latency, sequences, stop and full record; catch-up per index; health per batch. |
+| `alert`, `progress` | Views over alert stops, and over the counters per list, target and partition. |
 
-- A target is registered by its first run: it gets a pending outcome for every
-  candidate, and each later import adds pending outcomes for it. A target whose
-  database, template or prerequisite changed is refused.
-- Candidates are handed out in ascending (partition, candidate id) order with a
-  keyset cursor over pending outcomes. The prerequisite rule is applied in the
-  query and again by the domain.
-- Outcomes are written with a conditional update that only touches pending rows.
-- One run per target is a session-level advisory lock, released by the database
-  when the session ends, however the process ends.
+- **Pending is implicit.** A candidate without an outcome row for a target is
+  pending for it. Registering a target, at its first run, writes a single row,
+  whatever the size of the list. A target whose database, template or
+  prerequisite changed is refused; a related target needs its prerequisite
+  registered first.
+- **Counters.** `partition_size` and `outcome_count` are updated in the same
+  statement that imports candidates or records outcomes, so `status` reads a
+  few rows and never scans candidates or outcomes.
+- **Hand-out.** Candidates are read in ascending (partition, candidate id)
+  order in bounded windows, each checked for an outcome with one index probe,
+  so the plan does not depend on table statistics. A related target walks the
+  outcomes of its prerequisite instead. Each target keeps a frontier before
+  which every candidate has an outcome; a run starts there, and moves it.
+- **Recording.** Outcomes are inserted once (`ON CONFLICT DO NOTHING`), and only
+  the rows actually inserted are counted, so a late or repeated record changes
+  nothing. Run and batch records are inserted the same way.
+- **Session.** All work goes through one session that reconnects after a lost
+  connection, with a bounded number of attempts and exponential backoff. Each
+  unit of work is one statement or one transaction, safe to repeat. After
+  reconnecting, the session takes its run lock back; if another session took it
+  meanwhile, the lock is reported lost and the run stops.
+- **One run per target** is a session-level advisory lock, released by the
+  database when the session ends, however the process ends.
 - `import-candidates` streams the file with `COPY` into a staging table, refuses
   empty ids, contradictory duplicates and any change to a known candidate, then
-  inserts only new candidates, all in one transaction.
+  inserts only new candidates and updates the counters, all in one transaction.
+  A new candidate that sorts before a target's frontier moves the frontier back.
 - The source fingerprint is the list name: adding candidates to a list is
   expected and does not invalidate progress.
 
@@ -193,9 +220,36 @@ The JSON Lines audit log writes one run or batch record per line, with `fsync`,
 in a file readable by its owner only. A lock file next to it ensures one run at
 a time.
 
+## Entry point
+
+The CLI is the composition root: it reads the configuration, builds the
+adapters and runs one use case per command. Its output is either text for a
+terminal, or one JSON event per line with `severity`, `message` and `event`
+(one `batch` event per batch, one `run_stopped` event per run, `error` events on
+standard error), for log collectors. The exit code follows the run end:
+`0` stopped, `3` finished, `2` alarm; `1` is a configuration or usage error.
+
 ## Configuration
 
 One YAML file per target, validated at startup with every problem reported at
-once. Credentials and the database connection string come from environment
-variables named in the file. Nothing specific to an organisation, a deployment,
-a form or a date appears in code.
+once. Credentials, the database connection string and its password come from
+environment variables named in the file. Nothing specific to an organisation, a
+deployment, a form or a date appears in code.
+
+## Deployment
+
+The container image holds the package and its hash-locked dependencies only,
+and runs as an unprivileged user. Everything that varies is supplied at run
+time:
+
+| Supplied at run time | How, on Cloud Run |
+|---|---|
+| Target configuration (windows included) | A Secret Manager secret mounted as a file, `/config/target.yaml`; each release pins the job to the version it uploaded. |
+| CouchDB credentials, database password | Secret Manager secrets injected as the environment variables the configuration names. |
+| Database connection string | A plain environment variable pointing at the Cloud SQL Unix socket under `/cloudsql/`. |
+| Command and mode | The job's arguments: a dry run unless `--execute` and `--confirm-host` are both given. |
+
+A Cloud Run Job runs one task, without retries, with an explicit task timeout.
+Cloud Scheduler starts it; the tool itself decides, from its operating windows,
+whether a batch may start. The build context and the upload to Cloud Build are
+allowlists, so files holding credentials are never sent.

@@ -16,18 +16,30 @@ Deliberately left out, or unresolved.
 
 ## PostgreSQL
 
-- **Blocked related candidates.** When a candidate's own document is skipped,
-  its related document stays pending and is scanned again by every run of the
-  related target. Very large numbers of such candidates would slow the start of
-  each run; a dedicated status or index could avoid it.
-- **Progress on very large lists.** `status` counts outcomes with a full scan
-  of the target's rows. For tens of millions of candidates, counters maintained
-  on write would make it instant.
-- **Connection loss during a run.** The run cannot record its end; `status`
-  then shows it as unfinished. Reconnecting and retrying record writes would
-  let a run finish cleanly.
-- **Deployment packaging.** A container image and examples for scheduled jobs
-  on cloud platforms, with a managed PostgreSQL.
+- **Cloud SQL IAM authentication.** The job authenticates to Cloud SQL with a
+  password from Secret Manager. IAM database authentication would remove that
+  secret.
+- **Several lists or schemas per database.** Supported, but `status` reports
+  one target at a time; a summary over every target of a list is a SQL query
+  only.
+
+## Deployment
+
+- **Image built in CI.** The Dockerfile and the hash-locked requirements are
+  checked by tests that replay the install, not by building the image in CI.
+- **Base image digest.** The example builds from a tag; pin `BASE_IMAGE` by
+  digest for reproducible builds, and refresh it for security updates.
+- **One-time setup as code.** Project services, Artifact Registry, Cloud SQL,
+  service accounts, IAM bindings and secrets are created by hand (documented in
+  `docs/operations.md`); Terraform or a setup script would make them repeatable.
+- **Pausing when finished.** A job that finds nothing left exits with `3`, which
+  the platform shows as a failure; the scheduler is paused by hand.
+- **Old configuration versions.** Each release adds a secret version and leaves
+  the previous ones; disable or destroy them as you see fit.
+- **Other platforms.** Only Google Cloud is scripted. The image runs anywhere
+  a container can be scheduled, given the same environment variables and file.
+- **Alerting.** Failed executions are visible on the platform; alert policies
+  and notification channels are left to the operator.
 
 ## Database
 
@@ -54,7 +66,9 @@ Deliberately left out, or unresolved.
   do not stop a run.
 - **Health snapshots of failed pre-flight checks.** The stop reason is recorded
   on the run, but the snapshot itself is only printed.
-- **Machine-readable output.** `--json` for `health` and `status`.
+- **Machine-readable status.** `--log-format json` gives structured `batch`,
+  `run_stopped` and `health` events; `status` and `plan` are still text lines
+  inside JSON events.
 - **Notifications.** Webhook or e-mail on alert stops.
 - **Resurrected documents.** Detect purged ids that reappear (for example
   uploaded again by a device).
