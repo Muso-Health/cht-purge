@@ -5,6 +5,9 @@
 !config/example.env
 analyse/ML/
 
+# Release records written by release.sh
+releases/
+
 # Virtual environments and IDE
 .venv/
 venv/

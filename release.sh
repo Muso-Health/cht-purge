@@ -2,8 +2,14 @@
 # Release the Cloud Run Job of one environment, then run a read-only smoke check.
 #
 #   ./release.sh <env>                  full release: build, deploy, schedule, migrate, smoke check
+#   ./release.sh <env> --image <digest> full release of an image already built (promotion):
+#                                       <repository>/<name>@sha256:<hex>, or sha256:<hex> for
+#                                       this environment's repository; nothing is built
 #   ./release.sh <env> --config-only    publish the target configuration only: validate it,
 #                                       upload it, point the existing job at it, smoke check
+#
+# An environment with PRODUCTION=true only accepts --image (or --config-only): it never builds.
+# Every release deploys by digest, prints it and appends it to releases/<env>.log.
 #
 # Every constant comes from config/<env>.env (see config/example.env). The target configuration
 # is checked locally with `cht-purge check-config` before anything is sent (CHT_PURGE overrides
@@ -15,8 +21,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG_MOUNT=/config/target.yaml
 MAX_TASK_TIMEOUT_SECONDS=$((168 * 3600))
 
+DIGEST='sha256:[0-9a-f]{64}'
+
 REQUIRED=(
-  PROJECT_ID REGION
+  PRODUCTION PROJECT_ID REGION
   ARTIFACT_REPOSITORY IMAGE_NAME BASE_IMAGE
   JOB_NAME JOB_SERVICE_ACCOUNT TASK_TIMEOUT JOB_CPU JOB_MEMORY
   PURGE_MODE MAX_BATCHES WHEN_CLOSED
@@ -59,6 +67,8 @@ check_constants() {
   done
   ((${#missing[@]} == 0)) || fail "missing constant(s) in $CONSTANTS: ${missing[*]}"
 
+  [[ "$PRODUCTION" == true || "$PRODUCTION" == false ]] ||
+    fail "PRODUCTION must be true or false, not '$PRODUCTION'"
   case "$PURGE_MODE" in
     dry-run) ;;
     execute) [[ -n "${CONFIRM_HOST:-}" ]] || fail "PURGE_MODE=execute requires CONFIRM_HOST" ;;
@@ -119,7 +129,49 @@ execute_job() {
 }
 
 usage() {
-  fail "usage: release.sh <env> [--config-only]   (reads config/<env>.env)"
+  fail "usage: release.sh <env> [--image <digest> | --config-only]   (reads config/<env>.env)"
+}
+
+check_image_option() {
+  if [[ -z "$IMAGE" ]]; then
+    [[ "$PRODUCTION" == false ]] ||
+      fail "production environment: refusing to build from source; deploy a tested image with --image <digest>"
+    BUILD_TAG="$(image_tag)"
+    return
+  fi
+  if [[ "$IMAGE" =~ ^$DIGEST$ ]]; then
+    IMAGE="$ARTIFACT_REPOSITORY/$IMAGE_NAME@$IMAGE"
+  fi
+  [[ "$IMAGE" =~ ^[^@[:space:]]+@$DIGEST$ ]] ||
+    fail "--image must be identified by digest: <repository>/<name>@sha256:<64 hex> or sha256:<64 hex>"
+}
+
+registry_digest() {
+  gcloud artifacts docker images describe "$1" --format="value(image_summary.digest)"
+}
+
+verify_image() {
+  local digest
+  digest="$(registry_digest "$IMAGE")" || fail "image $IMAGE not found"
+  [[ "$digest" == "${IMAGE##*@}" ]] ||
+    fail "image $IMAGE not found with that digest (the registry reports '$digest')"
+}
+
+json_string() {
+  local value="${1//\\/\\\\}"
+  printf '"%s"' "${value//\"/\\\"}"
+}
+
+record_release() {
+  local action="$1" image="$2" directory="${RELEASE_LOG_DIR:-$ROOT/releases}" commit
+  commit="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || true)"
+  mkdir -p "$directory"
+  printf '{"time":%s,"environment":%s,"action":%s,"job":%s,"image":%s,"config_version":%s,"purge_mode":%s,"commit":%s}\n' \
+    "$(json_string "$(date -u +%Y-%m-%dT%H:%M:%SZ)")" "$(json_string "$ENVIRONMENT")" \
+    "$(json_string "$action")" "$(json_string "$JOB_NAME")" "$(json_string "$image")" \
+    "$(json_string "$CONFIG_VERSION")" "$(json_string "$PURGE_MODE")" \
+    "$(json_string "$commit")" >>"$directory/$ENVIRONMENT.log"
+  step "deployed image $image (configuration version $CONFIG_VERSION), recorded in $directory/$ENVIRONMENT.log"
 }
 
 cht_purge() {
@@ -161,8 +213,9 @@ upload_config() {
 
 config_only() {
   require_secrets "$TARGET_CONFIG_SECRET"
-  gcloud run jobs describe "$JOB_NAME" --project "$PROJECT_ID" --region "$REGION" \
-    --format="value(spec.template.spec.template.spec.containers[0].image)" >/dev/null ||
+  local running
+  running="$(gcloud run jobs describe "$JOB_NAME" --project "$PROJECT_ID" --region "$REGION" \
+    --format="value(spec.template.spec.template.spec.containers[0].image)")" ||
     fail "job $JOB_NAME does not exist in $PROJECT_ID/$REGION: run a full release first"
   upload_config
   step "pointing job $JOB_NAME at configuration version $CONFIG_VERSION"
@@ -171,20 +224,33 @@ config_only() {
   execute_job validate
   execute_job health
   step "published configuration version $CONFIG_VERSION to job $JOB_NAME"
+  record_release config "$running"
+}
+
+build_image() {
+  local tagged digest
+  tagged="$ARTIFACT_REPOSITORY/$IMAGE_NAME:$BUILD_TAG"
+  step "building $tagged"
+  gcloud builds submit "$ROOT" --project "$PROJECT_ID" --region "$REGION" \
+    --config "$ROOT/deploy/cloudbuild.yaml" \
+    --substitutions "_IMAGE=$tagged,_BASE_IMAGE=$BASE_IMAGE"
+  digest="$(registry_digest "$tagged")" || fail "built image $tagged not found in the registry"
+  [[ "$digest" =~ ^$DIGEST$ ]] || fail "unexpected digest '$digest' for $tagged"
+  IMAGE="$ARTIFACT_REPOSITORY/$IMAGE_NAME@$digest"
 }
 
 full_release() {
-  local tag image
-  tag="$(image_tag)"
-  image="$ARTIFACT_REPOSITORY/$IMAGE_NAME:$tag"
-
+  local action=promote image
   require_secrets "$TARGET_CONFIG_SECRET" "$COUCH_USERNAME_SECRET" "$COUCH_PASSWORD_SECRET" \
     "$DATABASE_PASSWORD_SECRET"
-
-  step "building $image"
-  gcloud builds submit "$ROOT" --project "$PROJECT_ID" --region "$REGION" \
-    --config "$ROOT/deploy/cloudbuild.yaml" \
-    --substitutions "_IMAGE=$image,_BASE_IMAGE=$BASE_IMAGE"
+  if [[ -n "$IMAGE" ]]; then
+    step "promoting $IMAGE (no build)"
+    verify_image
+  else
+    action=release
+    build_image
+  fi
+  image="$IMAGE"
 
   upload_config
 
@@ -218,24 +284,34 @@ full_release() {
 
   execute_job validate
   execute_job health
-  step "released $image as job $JOB_NAME ($PURGE_MODE)"
+  step "released job $JOB_NAME ($PURGE_MODE)"
+  record_release "$action" "$image"
 }
 
 main() {
   (($# >= 1)) || usage
-  local environment="$1" mode=full
+  ENVIRONMENT="$1"
+  IMAGE=""
+  local mode=full
   shift
   while (($#)); do
     case "$1" in
       --config-only) mode=config ;;
+      --image)
+        (($# >= 2)) || usage
+        IMAGE="$2"
+        shift
+        ;;
       *) usage ;;
     esac
     shift
   done
-  [[ "$environment" =~ ^[A-Za-z0-9_-]+$ ]] || fail "environment name must be letters, digits, - or _"
-  CONSTANTS="${RELEASE_CONFIG_DIR:-$ROOT/config}/$environment.env"
+  [[ "$mode" == full || -z "$IMAGE" ]] || usage
+  [[ "$ENVIRONMENT" =~ ^[A-Za-z0-9_-]+$ ]] || fail "environment name must be letters, digits, - or _"
+  CONSTANTS="${RELEASE_CONFIG_DIR:-$ROOT/config}/$ENVIRONMENT.env"
   load_constants "$CONSTANTS"
   check_constants
+  [[ "$mode" == config ]] || check_image_option
   check_target_config
   command -v gcloud >/dev/null || fail "gcloud is not installed"
 

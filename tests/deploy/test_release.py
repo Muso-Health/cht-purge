@@ -1,5 +1,6 @@
 """release.sh against a fake gcloud that records its calls; nothing reaches Google Cloud."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -10,6 +11,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SEPARATOR = "\x1f"
+BUILT = "sha256:" + "b" * 64
+REPOSITORY = "europe-west1-docker.pkg.dev/my-project/cht-purge/cht-purge"
 
 FAKE_GCLOUD = f"""#!/usr/bin/env bash
 printf '%s{SEPARATOR}' "$@" >> "$GCLOUD_LOG"
@@ -18,6 +21,8 @@ case "$1 $2 $3" in
   "secrets versions add") echo "projects/p/secrets/s/versions/7" ;;
   "scheduler jobs describe") [[ -n "${{SCHEDULER_EXISTS:-}}" ]] || exit 1 ;;
   "secrets describe "*) [[ "$3" != "${{MISSING_SECRET:-}}" ]] || exit 1 ;;
+  "artifacts docker images") [[ -z "${{IMAGE_MISSING:-}}" ]] || exit 1
+    echo "sha256:{"b" * 64}" ;;
   "run jobs describe") [[ -z "${{JOB_MISSING:-}}" ]] || exit 1
     echo "europe-west1-docker.pkg.dev/my-project/cht-purge/cht-purge@sha256:{"a" * 64}" ;;
 esac
@@ -63,6 +68,7 @@ class Release:
             "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
             "GCLOUD_LOG": str(self.log),
             "RELEASE_CONFIG_DIR": str(self.config_dir),
+            "RELEASE_LOG_DIR": str(self.tmp_path / "releases"),
             "IMAGE_TAG": "abc123",
             **self.extra_env,
         }
@@ -173,6 +179,7 @@ class TestRelease:
             "secrets describe cht-purge-example-couch-password",
             "secrets describe cht-purge-example-database-password",
             f"builds submit {ROOT}",
+            "artifacts docker images",
             "secrets versions add",
             "run jobs deploy",
             "scheduler jobs describe",
@@ -192,7 +199,7 @@ class TestRelease:
         assert flag(build, "--substitutions") == (
             f"_IMAGE={image},_BASE_IMAGE=python:3.12-slim-bookworm@sha256:0123"
         )
-        assert flag(release.call("run", "jobs", "deploy"), "--image") == image
+        assert flag(release.call("run", "jobs", "deploy"), "--image") == f"{REPOSITORY}@{BUILT}"
 
     def test_job_definition(self, release: Release) -> None:
         release.write(constants(TASK_TIMEOUT="8h"))
@@ -355,3 +362,99 @@ class TestConfigOnly:
         result = release("test", "--fast")
         assert result.returncode != 0
         assert "usage" in result.stderr
+
+
+class TestImagePromotion:
+    def test_a_built_image_is_deployed_by_digest_printed_and_recorded(
+        self, release: Release
+    ) -> None:
+        release.write(constants())
+        result = release("test")
+        assert result.returncode == 0, result.stderr
+        describe = release.call("artifacts", "docker", "images", "describe")
+        assert describe[4] == f"{REPOSITORY}:abc123"
+        assert f"deployed image {REPOSITORY}@{BUILT}" in result.stderr
+        (line,) = (release.tmp_path / "releases" / "test.log").read_text().splitlines()
+        record = json.loads(line)
+        assert record["environment"] == "test"
+        assert record["action"] == "release"
+        assert record["image"] == f"{REPOSITORY}@{BUILT}"
+        assert record["config_version"] == "7"
+        assert record["job"] == "cht-purge-example"
+
+    def test_an_existing_image_is_deployed_without_building(self, release: Release) -> None:
+        release.write(constants())
+        image = f"europe-west1-docker.pkg.dev/other-project/cht-purge/cht-purge@{BUILT}"
+        result = release("test", "--image", image)
+        assert result.returncode == 0, result.stderr
+        assert not any(c[:2] == ["builds", "submit"] for c in release.calls())
+        assert release.call("artifacts", "docker", "images", "describe")[4] == image
+        assert flag(release.call("run", "jobs", "deploy"), "--image") == image
+        record = json.loads((release.tmp_path / "releases" / "test.log").read_text())
+        assert record["action"] == "promote"
+        assert record["image"] == image
+
+    def test_a_bare_digest_means_the_own_repository(self, release: Release) -> None:
+        release.write(constants())
+        assert release("test", "--image", BUILT).returncode == 0
+        assert flag(release.call("run", "jobs", "deploy"), "--image") == f"{REPOSITORY}@{BUILT}"
+
+    @pytest.mark.parametrize(
+        "image", [f"{REPOSITORY}:abc123", "sha256:1234", f"{REPOSITORY}@sha256:" + "Z" * 64]
+    )
+    def test_only_digests_can_be_promoted(self, release: Release, image: str) -> None:
+        release.write(constants())
+        result = release("test", "--image", image)
+        assert result.returncode != 0
+        assert "digest" in result.stderr
+        assert release.calls() == []
+
+    def test_an_unknown_image_stops_before_anything_changes(self, release: Release) -> None:
+        release.write(constants())
+        release.extra_env["IMAGE_MISSING"] = "1"
+        result = release("test", "--image", BUILT)
+        assert result.returncode != 0
+        assert "not found" in result.stderr
+        assert not any(c[:3] == ["secrets", "versions", "add"] for c in release.calls())
+
+    def test_the_image_must_have_the_requested_digest(self, release: Release) -> None:
+        release.write(constants())
+        result = release("test", "--image", "sha256:" + "c" * 64)
+        assert result.returncode != 0
+        assert "not found" in result.stderr
+        assert not any(c[:3] == ["run", "jobs", "deploy"] for c in release.calls())
+
+    def test_production_refuses_to_build_from_source(self, release: Release) -> None:
+        release.write(constants(PRODUCTION="true"))
+        result = release("test")
+        assert result.returncode != 0
+        assert "production" in result.stderr
+        assert "--image" in result.stderr
+        assert release.calls() == []
+
+    def test_production_deploys_an_explicit_digest(self, release: Release) -> None:
+        release.write(constants(PRODUCTION="true"))
+        assert release("test", "--image", BUILT).returncode == 0
+        assert not any(c[:2] == ["builds", "submit"] for c in release.calls())
+
+    def test_production_flag_must_be_true_or_false(self, release: Release) -> None:
+        release.write(constants(PRODUCTION="yes"))
+        result = release("test")
+        assert "PRODUCTION must be true or false" in result.stderr
+        assert release.calls() == []
+
+    def test_image_and_config_only_do_not_mix(self, release: Release) -> None:
+        release.write(constants())
+        result = release("test", "--config-only", "--image", BUILT)
+        assert result.returncode != 0
+        assert "usage" in result.stderr
+
+    def test_a_configuration_update_is_recorded_with_the_running_image(
+        self, release: Release
+    ) -> None:
+        release.write(constants())
+        assert release("test", "--config-only").returncode == 0
+        record = json.loads((release.tmp_path / "releases" / "test.log").read_text())
+        assert record["action"] == "config"
+        assert record["image"] == f"{REPOSITORY}@sha256:" + "a" * 64
+        assert record["config_version"] == "7"
