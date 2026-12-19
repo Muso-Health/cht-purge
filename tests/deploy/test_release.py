@@ -1,0 +1,300 @@
+"""release.sh against a fake gcloud that records its calls; nothing reaches Google Cloud."""
+
+import os
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+SEPARATOR = "\x1f"
+
+FAKE_GCLOUD = f"""#!/usr/bin/env bash
+printf '%s{SEPARATOR}' "$@" >> "$GCLOUD_LOG"
+printf '\\n' >> "$GCLOUD_LOG"
+case "$1 $2 $3" in
+  "secrets versions add") echo "projects/p/secrets/s/versions/7" ;;
+  "scheduler jobs describe") [[ -n "${{SCHEDULER_EXISTS:-}}" ]] || exit 1 ;;
+  "secrets describe "*) [[ "$3" != "${{MISSING_SECRET:-}}" ]] || exit 1 ;;
+esac
+"""
+
+
+def constants(**overrides: str) -> str:
+    text = (ROOT / "config" / "example.env").read_text(encoding="utf-8")
+    lines = []
+    for line in text.splitlines():
+        key = line.split("=", 1)[0]
+        lines.append(f"{key}={overrides.pop(key)}" if key in overrides else line)
+    lines.extend(f"{k}={v}" for k, v in overrides.items())
+    return "\n".join(lines) + "\n"
+
+
+@dataclass
+class Release:
+    tmp_path: Path
+
+    def __post_init__(self) -> None:
+        self.bin = self.tmp_path / "bin"
+        self.bin.mkdir()
+        gcloud = self.bin / "gcloud"
+        gcloud.write_text(FAKE_GCLOUD, encoding="utf-8")
+        gcloud.chmod(0o755)
+        self.config_dir = self.tmp_path / "config"
+        self.config_dir.mkdir()
+        self.log = self.tmp_path / "gcloud.log"
+        self.log.touch()
+        self.extra_env: dict[str, str] = {}
+
+    def write(self, text: str, name: str = "test") -> None:
+        (self.config_dir / f"{name}.env").write_text(text, encoding="utf-8")
+
+    def __call__(self, *args: str) -> subprocess.CompletedProcess[str]:
+        env = {
+            "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+            "GCLOUD_LOG": str(self.log),
+            "RELEASE_CONFIG_DIR": str(self.config_dir),
+            "IMAGE_TAG": "abc123",
+            **self.extra_env,
+        }
+        return subprocess.run(
+            ["bash", str(ROOT / "release.sh"), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def calls(self) -> list[list[str]]:
+        lines = self.log.read_text(encoding="utf-8").splitlines()
+        return [line.split(SEPARATOR)[:-1] for line in lines]
+
+    def call(self, *prefix: str) -> list[str]:
+        (found,) = [c for c in self.calls() if tuple(c[: len(prefix)]) == prefix]
+        return found
+
+
+def flag(call: list[str], name: str) -> str:
+    for i, arg in enumerate(call):
+        if arg == name:
+            return call[i + 1]
+        if arg.startswith(f"{name}="):
+            return arg.split("=", 1)[1]
+    raise AssertionError(f"{name} not in {call}")
+
+
+@pytest.fixture
+def release(tmp_path: Path) -> Release:
+    if shutil.which("bash") is None:
+        pytest.skip("bash is not available")
+    return Release(tmp_path)
+
+
+class TestEarlyFailures:
+    def test_needs_exactly_one_environment(self, release: Release) -> None:
+        result = release()
+        assert result.returncode != 0
+        assert "usage" in result.stderr
+
+    def test_missing_constants_file(self, release: Release) -> None:
+        result = release("prod")
+        assert result.returncode != 0
+        assert "prod.env" in result.stderr
+        assert release.calls() == []
+
+    def test_names_every_missing_constant_before_calling_gcloud(self, release: Release) -> None:
+        release.write(constants(JOB_NAME="", SCHEDULE=""))
+        result = release("test")
+        assert result.returncode != 0
+        assert "missing constant(s)" in result.stderr
+        assert "JOB_NAME" in result.stderr
+        assert "SCHEDULE" in result.stderr
+        assert release.calls() == []
+
+    def test_unknown_constants_are_refused(self, release: Release) -> None:
+        release.write(constants(PATH="/tmp"))
+        result = release("test")
+        assert "unknown constant PATH" in result.stderr
+        assert release.calls() == []
+
+    def test_execute_requires_the_host(self, release: Release) -> None:
+        release.write(constants(PURGE_MODE="execute"))
+        result = release("test")
+        assert "requires CONFIRM_HOST" in result.stderr
+        assert release.calls() == []
+
+    @pytest.mark.parametrize(
+        ("key", "value", "message"),
+        [
+            ("TASK_TIMEOUT", "169h", "exceeds the 168h maximum"),
+            ("TASK_TIMEOUT", "1d", "number with s, m or h"),
+            ("PURGE_MODE", "yes", "dry-run or execute"),
+            ("WHEN_CLOSED", "never", "stop or wait"),
+            ("MAX_BATCHES", "0", "positive number"),
+            ("COUCH_PASSWORD_ENV", "not-a-name", "environment variable name"),
+            ("CLOUD_SQL_CONNECTION_NAME", "instance", "PROJECT:REGION:INSTANCE"),
+            ("TARGET_CONFIG_FILE", "config/absent.yaml", "does not exist"),
+        ],
+    )
+    def test_invalid_constants(self, release: Release, key: str, value: str, message: str) -> None:
+        release.write(constants(**{key: value}))
+        result = release("test")
+        assert result.returncode != 0
+        assert message in result.stderr
+        assert release.calls() == []
+
+    def test_a_missing_secret_stops_before_building(self, release: Release) -> None:
+        release.write(constants())
+        release.extra_env["MISSING_SECRET"] = "cht-purge-example-couch-password"
+        result = release("test")
+        assert result.returncode != 0
+        assert "cht-purge-example-couch-password does not exist" in result.stderr
+        assert not any(c[:2] == ["builds", "submit"] for c in release.calls())
+
+
+class TestRelease:
+    def test_builds_deploys_schedules_and_smoke_checks_in_order(self, release: Release) -> None:
+        release.write(constants())
+        result = release("test")
+        assert result.returncode == 0, result.stderr
+        steps = [" ".join(c[:3]) for c in release.calls()]
+        assert steps == [
+            "secrets describe cht-purge-example-config",
+            "secrets describe cht-purge-example-couch-username",
+            "secrets describe cht-purge-example-couch-password",
+            "secrets describe cht-purge-example-database-password",
+            f"builds submit {ROOT}",
+            "secrets versions add",
+            "run jobs deploy",
+            "scheduler jobs describe",
+            "scheduler jobs create",
+            "run jobs execute",
+            "run jobs execute",
+            "run jobs execute",
+        ]
+        executions = [flag(c, "--args").split(",")[0] for c in release.calls() if c[2] == "execute"]
+        assert executions == ["migrate", "validate", "health"]
+
+    def test_the_image_is_built_from_the_pinned_base(self, release: Release) -> None:
+        release.write(constants(BASE_IMAGE="python:3.12-slim-bookworm@sha256:0123"))
+        assert release("test").returncode == 0
+        build = release.call("builds", "submit")
+        image = "europe-west1-docker.pkg.dev/my-project/cht-purge/cht-purge:abc123"
+        assert flag(build, "--substitutions") == (
+            f"_IMAGE={image},_BASE_IMAGE=python:3.12-slim-bookworm@sha256:0123"
+        )
+        assert flag(release.call("run", "jobs", "deploy"), "--image") == image
+
+    def test_job_definition(self, release: Release) -> None:
+        release.write(constants(TASK_TIMEOUT="8h"))
+        assert release("test").returncode == 0
+        deploy = release.call("run", "jobs", "deploy")
+        assert deploy[3] == "cht-purge-example"
+        assert flag(deploy, "--task-timeout") == "28800s"
+        assert flag(deploy, "--max-retries") == "0"
+        assert flag(deploy, "--tasks") == "1"
+        assert flag(deploy, "--set-cloudsql-instances") == "my-project:europe-west1:cht-purge"
+        assert flag(deploy, "--set-env-vars") == (
+            "CHT_PURGE_DATABASE_URL=host=/cloudsql/my-project:europe-west1:cht-purge"
+            " dbname=cht_purge user=cht_purge"
+        )
+        assert flag(deploy, "--set-secrets").split(",") == [
+            "CHT_PURGE_USERNAME=cht-purge-example-couch-username:latest",
+            "CHT_PURGE_PASSWORD=cht-purge-example-couch-password:latest",
+            "CHT_PURGE_DATABASE_PASSWORD=cht-purge-example-database-password:latest",
+            "/config/target.yaml=cht-purge-example-config:7",
+        ]
+
+    def test_dry_run_is_the_default_job(self, release: Release) -> None:
+        release.write(constants())
+        assert release("test").returncode == 0
+        args = flag(release.call("run", "jobs", "deploy"), "--args").split(",")
+        assert args[:3] == ["run", "--config", "/config/target.yaml"]
+        assert "--execute" not in args
+        assert "--confirm-host" not in args
+        assert args[args.index("--log-format") + 1] == "json"
+
+    def test_execute_job_carries_the_confirmed_host(self, release: Release) -> None:
+        release.write(constants(PURGE_MODE="execute", CONFIRM_HOST="cht.example.org"))
+        assert release("test").returncode == 0
+        args = flag(release.call("run", "jobs", "deploy"), "--args").split(",")
+        assert args[-3:] == ["--execute", "--confirm-host", "cht.example.org"]
+        smoke = [flag(c, "--args") for c in release.calls() if c[2] == "execute"]
+        assert not any("--execute" in a for a in smoke)
+
+    def test_the_schedule_starts_the_job(self, release: Release) -> None:
+        release.write(constants())
+        assert release("test").returncode == 0
+        create = release.call("scheduler", "jobs", "create")
+        assert create[3] == "http"
+        assert flag(create, "--schedule") == "0 20 * * 1-5"
+        assert flag(create, "--time-zone") == "Africa/Bamako"
+        assert flag(create, "--uri") == (
+            "https://run.googleapis.com/v2/projects/my-project/locations/europe-west1/"
+            "jobs/cht-purge-example:run"
+        )
+        assert flag(create, "--oauth-service-account-email").startswith("cht-purge-scheduler@")
+
+    def test_an_existing_schedule_is_updated(self, release: Release) -> None:
+        release.write(constants())
+        release.extra_env["SCHEDULER_EXISTS"] = "1"
+        assert release("test").returncode == 0
+        assert release.call("scheduler", "jobs", "update")[3] == "http"
+
+    def test_a_failed_step_stops_the_release(self, release: Release) -> None:
+        release.write(constants())
+        gcloud = release.bin / "gcloud"
+        gcloud.write_text(
+            gcloud.read_text().replace(
+                'case "$1', '[[ "$1 $2" == "builds submit" ]] && exit 9\ncase "$1'
+            ),
+        )
+        result = release("test")
+        assert result.returncode != 0
+        assert not any(c[:2] == ["run", "jobs"] for c in release.calls())
+
+    def test_untagged_release_needs_a_clean_checkout(self, release: Release) -> None:
+        release.write(constants())
+        release.extra_env["IMAGE_TAG"] = ""
+        result = release("test")
+        dirty = subprocess.run(
+            ["git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
+        if dirty:
+            assert "uncommitted changes" in result.stderr
+            assert release.calls() == []
+        else:
+            assert result.returncode == 0
+
+
+class TestBuildContext:
+    @pytest.mark.parametrize("name", [".dockerignore", ".gcloudignore"])
+    def test_ignore_files_are_allowlists(self, name: str) -> None:
+        lines = [
+            line.strip()
+            for line in (ROOT / name).read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.startswith("#")
+        ]
+        assert lines[0] in {"*", "/*"}
+        allowed = " ".join(line for line in lines if line.startswith("!"))
+        for never in ("config", "analyse", ".env", "audit", "data"):
+            assert never not in allowed
+
+
+class TestLockedRequirements:
+    def test_every_runtime_dependency_is_locked_with_hashes(self) -> None:
+        locked = (ROOT / "requirements" / "runtime.txt").read_text(encoding="utf-8")
+        names = {
+            line.split("==")[0].strip().lower()
+            for line in locked.splitlines()
+            if "==" in line and not line.startswith(" ")
+        }
+        for needed in ("httpx", "pyyaml", "psycopg", "psycopg-binary"):
+            assert needed in names
+        pins = [line for line in locked.splitlines() if "==" in line and not line.startswith(" ")]
+        assert all(line.rstrip().endswith("\\") for line in pins), "every pin needs hashes"

@@ -1,0 +1,13 @@
+# Allowlist: only what the image build needs is uploaded to Cloud Build.
+# Credentials, config/<env>.env files and target configurations are never uploaded.
+/*
+!/Dockerfile
+!/.dockerignore
+!/pyproject.toml
+!/README.md
+!/LICENSE
+!/NOTICE
+!/requirements/
+!/src/
+!/deploy/
+__pycache__/

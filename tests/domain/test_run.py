@@ -10,7 +10,7 @@ from cht_purge.domain.run import (
     PurgeRun,
     RunMode,
 )
-from cht_purge.domain.stop import Stop, StopReason
+from cht_purge.domain.stop import RunEnd, Stop, StopReason, run_end
 
 from .builders import record
 
@@ -160,3 +160,28 @@ class TestPace:
             Pace(BatchSize(1), 1.0, 0)
         with pytest.raises(ValueError, match="fetch_concurrency"):
             Pace(BatchSize(1), 1.0, 33)
+
+
+class TestRunEnd:
+    def test_candidates_exhausted_means_finished(self) -> None:
+        assert run_end(Stop(StopReason.CANDIDATES_EXHAUSTED, "")) is RunEnd.FINISHED
+
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            StopReason.MAX_BATCHES_REACHED,
+            StopReason.WINDOW_CLOSED,
+            StopReason.MAX_DURATION_REACHED,
+            StopReason.INTERRUPTED,
+        ],
+    )
+    def test_other_normal_reasons_are_clean_stops(self, reason: StopReason) -> None:
+        assert run_end(Stop(reason, "")) is RunEnd.STOPPED
+
+    def test_every_alert_is_an_alarm(self) -> None:
+        for reason in StopReason:
+            if reason.is_alert:
+                assert run_end(Stop(reason, "")) is RunEnd.ALARM
+
+    def test_a_run_without_a_stop_is_a_clean_stop(self) -> None:
+        assert run_end(None) is RunEnd.STOPPED

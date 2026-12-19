@@ -67,8 +67,17 @@ postgresql:
   # Environment variable holding the connection string, for example
   # postgresql://purger:<password>@db.example.org:5432/purge?sslmode=require
   dsn_env: CHT_PURGE_DATABASE_URL
+  # Optional: environment variable holding the password, kept out of the
+  # connection string (on Cloud Run, injected from Secret Manager; the
+  # connection string is then host=/cloudsql/PROJECT:REGION:INSTANCE dbname=... user=...).
+  # password_env: CHT_PURGE_DATABASE_PASSWORD
   # Schema created and upgraded by "cht-purge migrate".
   schema: cht_purge
+  # If the connection drops, reconnect up to this many times, waiting
+  # reconnect_delay_seconds, then twice as long each time. If every attempt
+  # fails, the run stops with records_unavailable.
+  reconnect_attempts: 5
+  reconnect_delay_seconds: 2
 
 candidates:
   # postgresql: a candidate list loaded with "cht-purge import-candidates".

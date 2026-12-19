@@ -1,0 +1,10 @@
+# Allowlist: only what the image needs is sent to the build. Credentials can never be included.
+*
+!Dockerfile
+!pyproject.toml
+!README.md
+!LICENSE
+!NOTICE
+!requirements/*.txt
+!src/
+**/__pycache__

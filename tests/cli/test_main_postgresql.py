@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from cht_purge.cli.main import EXIT_ERROR, EXIT_OK
+from cht_purge.cli.main import EXIT_ERROR, EXIT_FINISHED, EXIT_OK
 from tests.cli.test_main import ENV, Cli
 
 DSN_ENV = "PURGE_DATABASE_URL"
@@ -58,7 +58,7 @@ def test_validate_plan_run_and_status(cli: Cli) -> None:
     assert cli("plan") == EXIT_OK
     assert "next batch 1: partition 2019, 2 candidate(s)" in cli.output
     args = ("run", "--execute", "--confirm-host", "cht.example.org", "--max-batches", "unlimited")
-    assert cli(*args) == EXIT_OK
+    assert cli(*args) == EXIT_FINISHED
     assert "candidates_exhausted" in cli.output
     assert set(cli.couch.documents) == {"c"}
     assert cli("status") == EXIT_OK
@@ -87,9 +87,9 @@ def test_related_documents_in_a_second_configuration(cli: Cli) -> None:
     assert cli(*args) == EXIT_ERROR
     assert "requires target 'document'" in cli.output
     cli.data = document_config
-    assert cli(*args) == EXIT_OK
+    assert cli(*args) == EXIT_FINISHED
     cli.data = info_config
-    assert cli(*args) == EXIT_OK
+    assert cli(*args) == EXIT_FINISHED
     assert "a-info" not in cli.couch.documents
 
 

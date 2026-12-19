@@ -52,3 +52,21 @@ _NORMAL = frozenset(
         StopReason.INTERRUPTED,
     }
 )
+
+
+class RunEnd(StrEnum):
+    """How a run ended, for whoever started it: nothing left, a routine stop, or an alarm."""
+
+    FINISHED = "finished"
+    STOPPED = "stopped"
+    ALARM = "alarm"
+
+
+def run_end(stop: Stop | None) -> RunEnd:
+    if stop is None:
+        return RunEnd.STOPPED
+    if stop.reason.is_alert:
+        return RunEnd.ALARM
+    if stop.reason is StopReason.CANDIDATES_EXHAUSTED:
+        return RunEnd.FINISHED
+    return RunEnd.STOPPED

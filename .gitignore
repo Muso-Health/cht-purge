@@ -2,6 +2,7 @@
 *.env
 .env*
 !.env.example
+!config/example.env
 analyse/ML/
 
 # Virtual environments and IDE

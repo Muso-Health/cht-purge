@@ -1,0 +1,16 @@
+# Builds and pushes the image. Started by release.sh with: gcloud builds submit --config deploy/cloudbuild.yaml
+substitutions:
+  _IMAGE: ""
+  _BASE_IMAGE: python:3.12-slim-bookworm
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - --pull
+      - --build-arg=BASE_IMAGE=${_BASE_IMAGE}
+      - --tag=${_IMAGE}
+      - .
+images:
+  - ${_IMAGE}
+options:
+  logging: CLOUD_LOGGING_ONLY

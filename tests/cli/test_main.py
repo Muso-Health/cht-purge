@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from cht_purge.adapters.memory import FakeClock
-from cht_purge.cli.main import EXIT_ALERT, EXIT_ERROR, EXIT_OK, run_cli
+from cht_purge.cli.main import EXIT_ALERT, EXIT_ERROR, EXIT_FINISHED, EXIT_OK, run_cli
 from tests.adapters.fake_couch import PASSWORD, USER, FakeCouch, FakeLeaf
 from tests.cli.sample_config import config_data, write_config
 
@@ -132,7 +132,7 @@ class TestRun:
     def test_execute_until_exhausted_and_resume(self, cli: Cli) -> None:
         host = ("--execute", "--confirm-host", "CHT.example.org")
         assert cli("run", *host) == EXIT_OK
-        assert cli("run", *host, "--max-batches", "10") == EXIT_OK
+        assert cli("run", *host, "--max-batches", "10") == EXIT_FINISHED
         assert set(cli.couch.documents) == {"c"}
         records = cli.audit()
         assert [r["batch_number"] for r in records] == [1, 2, 3]
@@ -161,7 +161,7 @@ class TestRun:
 
     def test_unlimited_batches(self, cli: Cli) -> None:
         args = ("run", "--execute", "--confirm-host", "cht.example.org")
-        assert cli(*args, "--max-batches", "unlimited") == EXIT_OK
+        assert cli(*args, "--max-batches", "unlimited") == EXIT_FINISHED
         assert "no batch limit" in cli.output
         assert cli.runs()[-1]["stop"]["reason"] == "candidates_exhausted"
 
