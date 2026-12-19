@@ -1,0 +1,26 @@
+# Grafana data source for the cht-purge reporting views.
+# Connection details come from environment variables of the Grafana server, never from this
+# file. The connection must be encrypted: sslmode is "require" here; use "verify-full" (with
+# the server's CA certificate in tlsCACert) when the PostgreSQL server certificate can be
+# verified. The uid is fixed because the alert rules refer to it; the dashboard does not.
+apiVersion: 1
+
+datasources:
+  - name: CHT purge
+    uid: cht-purge-postgresql
+    type: postgres
+    access: proxy
+    url: ${CHT_PURGE_GRAFANA_DB_HOST}
+    user: ${CHT_PURGE_GRAFANA_DB_USER}
+    database: ${CHT_PURGE_GRAFANA_DB_NAME}
+    editable: false
+    jsonData:
+      database: ${CHT_PURGE_GRAFANA_DB_NAME}
+      sslmode: require
+      postgresVersion: 1400
+      timescaledb: false
+      maxOpenConns: 5
+      maxIdleConns: 2
+      connMaxLifetime: 14400
+    secureJsonData:
+      password: ${CHT_PURGE_GRAFANA_DB_PASSWORD}

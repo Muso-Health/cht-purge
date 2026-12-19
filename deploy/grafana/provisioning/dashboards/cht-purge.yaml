@@ -1,0 +1,13 @@
+# Loads the CHT purge dashboard from the directory where cht-purge.json is copied.
+apiVersion: 1
+
+providers:
+  - name: cht-purge
+    orgId: 1
+    folder: CHT purge
+    type: file
+    disableDeletion: false
+    allowUiUpdates: false
+    updateIntervalSeconds: 60
+    options:
+      path: /etc/grafana/dashboards/cht-purge

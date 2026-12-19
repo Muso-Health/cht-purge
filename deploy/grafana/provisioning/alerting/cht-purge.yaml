@@ -1,0 +1,125 @@
+# Alert rules for a CHT purge, evaluated every minute on the reporting views.
+# Change the thresholds here; every rule below refers to these values.
+# The notification channel is not set here: route these alerts (label tool=cht-purge) with the
+# notification policies of your Grafana.
+x-thresholds:
+  # Minutes without a purged batch while an executing run is open or its operating window is open.
+  stalled_minutes: &stalled_minutes 60
+  # Seconds an index took to catch up after the latest batch of the open run.
+  catch_up_seconds: &catch_up_seconds 300
+
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: cht-purge
+    folder: CHT purge
+    interval: 1m
+    rules:
+      - uid: cht-purge-run-alarm
+        title: Purge run ended in alarm
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: cht-purge-postgresql
+            model:
+              refId: A
+              editorMode: code
+              format: table
+              rawQuery: true
+              rawSql: SELECT list, target, last_run_alarm FROM report_target_status
+          - refId: C
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [0] }
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        annotations:
+          summary: The last purge run of {{ $labels.target }} stopped on an alarm.
+          description: >-
+            The purge stopped to protect the application. Read the stop reason on the CHT purge
+            dashboard and follow "Reacting to stop reasons" in the cht-purge operations guide.
+            The alert clears when the next run starts.
+        labels:
+          tool: cht-purge
+          severity: critical
+
+      - uid: cht-purge-stalled
+        title: Purge making no progress
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: cht-purge-postgresql
+            model:
+              refId: A
+              editorMode: code
+              format: table
+              rawQuery: true
+              rawSql: SELECT list, target, minutes_without_progress FROM report_target_status
+          - refId: C
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [*stalled_minutes] }
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        annotations:
+          summary: No batch of {{ $labels.target }} purged for {{ $values.A }} minutes.
+          description: >-
+            A run is open, or an operating window is open, but no batch has completed. Check
+            that the scheduled job started and is not stuck waiting for an index.
+        labels:
+          tool: cht-purge
+          severity: warning
+
+      - uid: cht-purge-slow-catch-up
+        title: Index catch-up slow
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: cht-purge-postgresql
+            model:
+              refId: A
+              editorMode: code
+              format: table
+              rawQuery: true
+              rawSql: >-
+                SELECT c.list, c.target, c.index_label, c.seconds
+                FROM report_target_status s
+                JOIN report_index_catch_up c
+                  ON c.list = s.list AND c.target = s.target AND c.time = s.last_progress_at
+                WHERE s.run_open AND c.mode = 'execute'
+          - refId: C
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [*catch_up_seconds] }
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        annotations:
+          summary: Index {{ $labels.index_label }} took {{ $values.A }} s to catch up.
+          description: >-
+            The latest batch of {{ $labels.target }} waited long for this index. CouchDB may be
+            under load or rebuilding the index; consider a smaller batch size or a longer pause.
+        labels:
+          tool: cht-purge
+          severity: warning
