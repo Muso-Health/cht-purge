@@ -85,7 +85,7 @@ Deliberately left out, or unresolved.
   `run_stopped` and `health` events; `status` and `plan` are still text lines
   inside JSON events.
 - **Notifications without Grafana.** The Grafana alert rules notify on alarm
-  stops, stalls and slow index catch-up; without Grafana, the tool itself sends
+  stops, stalls, slow index catch-up and reappeared documents; without Grafana, the tool itself sends
   nothing (no webhook or e-mail).
 - **Grafana panels with Watchdog metrics.** Panels combining purge progress with
   the CHT metrics CHT Watchdog already collects (API response times, CouchDB
@@ -110,8 +110,31 @@ Deliberately left out, or unresolved.
   the last run; after changing the windows it is right again from the next run.
 - **Dashboards for the JSON Lines audit log.** The reporting views exist only on
   the PostgreSQL system of record.
-- **Resurrected documents.** Detect purged ids that reappear (for example
-  uploaded again by a device).
+
+## Verification
+
+- **Bulk existence check not tried on a real instance.** `POST /{db}/_all_docs`
+  with `keys` follows the CouchDB documentation and is covered by contract
+  tests only. The first pass against a real CHT shows whether the proxy passes
+  it through (`check_method` says `bulk` or `per_document`).
+- **Verification without PostgreSQL.** The CSV and JSON Lines setup keeps no
+  verification records; `verify` needs PostgreSQL.
+- **Exact sample sizes.** A sized sample checks about the requested number
+  (fewer with a purge-time range or a small scope). An exact uniform sample
+  would need a second pass or a sorted sample key.
+- **Purge-time scopes.** Read in index order of (partition, candidate id) with
+  the period as a filter. An index on the purge time would make narrow periods
+  cheaper, at the cost of a larger outcome table.
+- **Which device sent a document back.** The revision found is recorded, not
+  the device or user that uploaded it. Looking it up (from the document's
+  history or CHT's audit) would help purge at the source.
+- **Repair of a related document.** A reappeared document of a related target
+  (`<id>-info`) is repaired on its own; whether its own document also came
+  back is checked by a pass on that target.
+- **Verification check size per window.** `check_size` and `pause_seconds` are
+  global; windows set only the concurrency of per-document checks.
+- **Explicit seed.** The sample seed is derived from the pass id; an option to
+  choose it would make a sample repeatable across passes.
 
 ## Operation
 

@@ -44,6 +44,11 @@ PostgreSQL driver inside its adapter package.
 | Batch record, run record | `audit` | The record of one batch, and of one run with its stop reason. |
 | Purge run, checkpoint | `run` | The run aggregate: batch numbering, the in-run cursor, the batch limit and the stop. The checkpoint derives the consumed offsets of a source without state from its records. |
 | Partition progress, status summary | `progress` | Purged, absent, skipped and pending per partition; rate, estimated completion and alerts. |
+| Verification scope, sample, sampling | `verification` | Which purged candidates a verification pass checks: partitions, purge time (from inclusive, before exclusive), and a sample by percentage or approximate size. The scope key identifies the pass a rerun resumes. A sample keeps a candidate when a hash of its id and the pass seed falls below a fraction, so it is spread over the whole scope and stable for its pass. |
+| Check slice, presence, finding | `verification` | Purged candidates of one partition to check (at most 1000); whether each document exists, and its current revision; the result per candidate: still absent, or reappeared with the revision and the time. A tombstone counts as reappeared. |
+| Verification pass | `verification` | The aggregate of one pass over a scope, possibly spread over several runs: cursor, counts checked and reappeared, repaired and left alone, completion. |
+| Repair | `verification` | What a repair batch did to a reappeared candidate: purged again, or left alone with the reason the batch discarded it. |
+| Verification batch, verification run | `verification` | The record of one check, and of one run of the verify command with its stop. |
 
 ### Invariants
 
@@ -81,6 +86,15 @@ PostgreSQL driver inside its adapter package.
 15. If records cannot be written, no further batch starts. A run whose end was
     never recorded is closed as abandoned, with a reason, before the next run
     of its target begins.
+16. A verification pass only checks candidates recorded as purged, in
+    (partition, candidate id) order, and never checks a candidate twice: its
+    cursor advances in the same write that records the check, and a write
+    whose starting cursor is no longer the stored one is ignored.
+17. Verification never purges unless repair is asked for with `--execute` and
+    the confirmed host. Repair goes through the batch path, so invariants 3 to
+    6 and 12 hold for it; a reappeared document that no longer meets the rules
+    is left alone. Findings are recorded before any repair, and a finding is
+    closed at most once.
 
 ## Application
 
@@ -93,6 +107,9 @@ PostgreSQL driver inside its adapter package.
 | `IndexMonitor` | Current state of each watched index, read without querying it. | `CouchDB3IndexMonitor`, `InMemoryIndexMonitor` |
 | `ClusterHealthProbe` | Membership, per-node state, running indexer tasks. | `CouchDB3ClusterHealth`, `InMemoryClusterHealth` |
 | `ApplicationHealthProbe` | Response time, error rate, sentinel backlog of the application. | `CHTApplicationHealth`, `InMemoryApplicationHealth` |
+| `VerificationSource` | Purged candidates of a target in a verification scope, after a cursor, one partition at a time; how many are purged per partition; given ids, those recorded as purged. | `PostgresCandidateSource`, `InMemoryCandidateSource` |
+| `DocumentPresence` | Whether documents exist, with their current revision, many per request where the database allows it, and how they were checked. | `CouchDB3DocumentStore`, `InMemoryDocumentStore` |
+| `VerificationLog` | Verification passes, runs, checks and findings of one target; the open findings of a pass; closing findings with their repair. | `PostgresVerificationLog`, `InMemoryVerificationLog` |
 | `AuditLog` | Runs and batches of one target, the queries `status` needs, an exclusive hold for one run, and the closing of runs left unfinished. Raises `AuditLogUnavailableError` when records cannot be kept. | `PostgresAuditLog`, `JsonlAuditLog`, `InMemoryAuditLog` |
 | `Clock` | Current time, monotonic time, sleeping. | `SystemClock`, `FakeClock` |
 
@@ -110,7 +127,28 @@ An adapter reports any response outside its contract by raising
 | `ExecuteNextBatch` | Runs one batch on the candidates it is given, at the given pace, records their outcomes and appends the batch record. |
 | `RunUntilStopped` | Holds the target, closes runs left unfinished as abandoned, records the run, asks the schedule gate before each batch, checks health before the first batch and after every wait, runs batches with a pause between them until a stop, and records the stop. Unavailable records stop the run with `records_unavailable`. |
 | `CheckHealth` | Read-only snapshot of cluster, application and index state against the thresholds. |
-| `ReportStatus` | Progress per partition, rate, estimated completion, current window, last alerts and last stop. |
+| `ReportStatus` | Progress per partition, rate, estimated completion, current window, last alerts, last stop and, where verification records are kept, the last verification pass. |
+| `VerifyPurged` | Holds the target, closes verification runs left unfinished, resumes the open pass of the same scope (a complete one only for repair, or a new pass on request), and checks slices of purged candidates under the same gate, health checks and stop conditions as a purge run, pausing at the verification pace. With a repair mode it first sends the findings earlier runs left open, then those of each new check, through `ExecuteNextBatch` under a purge run with the verification run's id. |
+
+### One verification check
+
+1. The schedule gate allows the check, or the run waits or stops.
+2. Take the next purged candidates of the scope after the pass cursor, from
+   one partition, at most the check size (less near the end of a sized sample).
+3. Check health before the first check and after every wait.
+4. Ask which of their documents exist, at the window's fetch concurrency, and
+   time it.
+5. Turn the answer into findings; take a health snapshot and assess it.
+6. Record the check: cursor, counts and reappeared findings, in one write.
+7. With repair: purge again, in batches of the window's batch size, the
+   reappeared documents that still meet the rules; close each finding.
+8. Pause at the verification pace, unless the run has stopped.
+
+Existence is asked in bulk with `POST /{db}/_all_docs` and `{"keys": [...]}`:
+one row per key, a revision for a document that exists (deleted or not),
+`not_found` for one that does not. If the very first bulk request of a run is
+refused, the adapter checks one document per request with `open_revs=all`
+from then on.
 
 ### One batch
 
@@ -177,6 +215,7 @@ that the schema is at the version the tool expects.
 | `partition_size`, `outcome_count` | Candidates per partition, and outcomes per target, partition and status. |
 | `run`, `batch`, `batch_index_catch_up`, `health_snapshot` | Runs and their stop; batches with their counts, fetch time, purge latency, sequences, stop and full record; catch-up per index; health per batch. |
 | `alert`, `progress` | Views over alert stops, and over the counters per list, target and partition. |
+| `verification_pass`, `verification_run`, `verification_batch`, `verification_count`, `verification_finding` | Passes with scope, sampling, cursor and counts; verify runs and their stop; one row per check; checks and reappearances per pass and partition; one row per reappeared document, with its repair. |
 | `report_*` | The reporting views: the read-only public contract for dashboards. |
 
 - **Pending is implicit.** A candidate without an outcome row for a target is
@@ -208,12 +247,21 @@ that the schema is at the version the tool expects.
   A new candidate that sorts before a target's frontier moves the frontier back.
 - The source fingerprint is the list name: adding candidates to a list is
   expected and does not invalidate progress.
+- **Verification.** Purged candidates are read from the outcome index one
+  partition at a time; partitions, purge time and the sample are filters on
+  that index scan, the sample being `hashtextextended(candidate_id, seed)`
+  below a threshold. A check is one transaction that locks the pass row,
+  compares its cursor with the check's starting cursor, then moves the cursor,
+  adds the counts, inserts the check and the reappeared findings. Absent
+  candidates leave no row: behind the cursor, in the scope and without a
+  finding means absent. Sized samples take their population from the counters.
 
 #### Reporting views
 
 The `report_*` views are a read model published for dashboards, one per question: progress,
 forecast, purge timeline, batch timing, index catch-up, application health, database counts,
-runs, stops and the current state of each target. They are a contract: columns are added, never
+runs, stops, the current state of each target, and verification passes, checks, runs and
+reappeared documents. They are a contract: columns are added, never
 renamed or removed; every other table and view may change. Two rules keep them cheap at any
 scale:
 
@@ -250,8 +298,10 @@ a time.
 The CLI is the composition root: it reads the configuration, builds the
 adapters and runs one use case per command. Its output is either text for a
 terminal, or one JSON event per line with `severity`, `message` and `event`
-(one `batch` event per batch, one `run_stopped` event per run, `error` events on
-standard error), for log collectors. The exit code follows the run end:
+(one `batch` event per batch, one `run_stopped` event per run; for `verify`, one
+`verification_batch` event per check, a `batch` event per repair batch and one
+`verification_stopped` event; `error` events on standard error), for log
+collectors. The exit code follows the run end:
 `0` for finished and stopped alike, `2` for an alarm; `1` is a configuration or
 usage error. The run end itself is in the `run_stopped` event and in the run
 record.

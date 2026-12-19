@@ -2,7 +2,7 @@
 
 **What this is.** A tool called cht-purge is removing old documents from a CHT instance, a few
 hundred at a time, inside agreed time windows. It records every step in a PostgreSQL database.
-This page asks you to add one dashboard and three alert rules to your Grafana (the CHT Watchdog
+This page asks you to add one dashboard and four alert rules to your Grafana (the CHT Watchdog
 installation), reading that database. Nothing here changes CHT, CouchDB or the existing Watchdog
 dashboards.
 
@@ -82,7 +82,7 @@ the contact point the cht-purge operators want. The two thresholds are at the to
 2. **Dashboards → CHT purge → CHT purge progress** shows a candidate list and a target in the
    selectors at the top, and numbers in "Where are we". Empty panels with "No data" in the
    time-based rows simply mean no batch ran in the selected time range.
-3. **Alerting → Alert rules** lists the three rules in folder CHT purge, in state Normal.
+3. **Alerting → Alert rules** lists the four rules in folder CHT purge, in state Normal (Purged documents reappeared may be Firing if the operators have open findings; that is expected until they repair them).
 
 If the data source test fails with a permission error, the role was not granted its views: ask
 the cht-purge operators to run `cht-purge grant-reporting` (it must be run again after each

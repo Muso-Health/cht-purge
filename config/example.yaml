@@ -179,6 +179,19 @@ health:
     - /api/info
   probes_per_path: 3
 
+# Optional. Pace of verification passes (cht-purge verify), which check that
+# purged documents are still absent. A check sends no purge, so it has its own
+# pace; operating windows, health thresholds and fetch_concurrency still apply.
+verification:
+  # Purged candidates checked per request, 1 to 1000.
+  check_size: 500
+  # Pause between two checks.
+  pause_seconds: 2
+  # auto: one bulk request per check (POST /{db}/_all_docs), falling back to one
+  # request per document if the first bulk request is refused; bulk: never fall
+  # back; per_document: never try bulk.
+  presence_check: auto
+
 audit:
   # Where runs and batches are recorded: postgresql with postgresql candidates
   # (the default), jsonl with csv candidates. Keep the records private: they

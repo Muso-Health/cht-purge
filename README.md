@@ -10,7 +10,9 @@ checks every candidate against the policy, purges the eligible ones through the
 CouchDB `_purge` API, waits for every watched index to catch up, checks the
 health of the cluster and of the application, records the outcome of every
 candidate, pauses, and does it again, inside the operating windows you allow.
-It stops at the first sign of trouble.
+It stops at the first sign of trouble. Later, verification passes check that
+purged documents have not been uploaded again by devices, and can purge them
+again.
 
 The candidate list and all run state live in PostgreSQL, queryable with
 ordinary SQL and sized for tens of millions of candidates, with read-only
@@ -101,6 +103,7 @@ cht-purge health   --config my-target.yaml    # read-only health snapshot
 cht-purge run      --config my-target.yaml    # dry run of one batch
 cht-purge run      --config my-target.yaml --execute --confirm-host cht.example.org
 cht-purge status   --config my-target.yaml    # progress, rate, window, alerts
+cht-purge verify   --config my-target.yaml --sample-size 1000   # purged documents still absent?
 ```
 
 Without PostgreSQL, install with `pip install -e .`, set `candidates.type: csv`
@@ -135,7 +138,7 @@ See [Deploying on Google Cloud](docs/operations.md#deploying-on-google-cloud).
 
 ## Monitoring in Grafana
 
-`deploy/grafana/` holds a dashboard, its PostgreSQL data source and three alert
+`deploy/grafana/` holds a dashboard, its PostgreSQL data source and four alert
 rules, as Grafana provisioning files (Grafana 10.0 or later, no plugins). They
 read the [reporting views](docs/reporting.md) through a role that can read
 nothing else (`cht-purge grant-reporting`). `make grafana-preview` shows the
@@ -150,7 +153,7 @@ Read [docs/operations.md](docs/operations.md) before the first real purge.
 - [docs/operations.md](docs/operations.md): setting up PostgreSQL, importing
   candidates, running a pilot, operating windows and scheduling, deploying on
   Google Cloud, reading progress with SQL, the Grafana dashboard, reacting to
-  each stop reason, known limits.
+  each stop reason, verifying purged documents and repairing them, known limits.
 - [docs/reporting.md](docs/reporting.md): the reporting views, the public
   read-only contract for dashboards.
 - [docs/grafana-handover.md](docs/grafana-handover.md): installing the

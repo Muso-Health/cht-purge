@@ -24,6 +24,12 @@ Filter time series on `time` and on `list` and `target`, as a dashboard does.
 | `report_runs` | Which runs happened, how did each end and why? | run |
 | `report_stops` | What stopped, when, and was it an alarm? | finished run |
 | `report_target_status` | What is the state of each target right now? | target |
+| `report_verification_passes` | Which verification passes ran, over what scope, with what result? | verification pass |
+| `report_verification_partitions` | Per partition, how many purged candidates were checked and how many came back? | pass and partition |
+| `report_verification_checks` | How fast do verification checks go, and what did each find? | verification check |
+| `report_verification_runs` | Which verify runs happened, how did each end and why? | verify run |
+| `report_reappeared` | Which purged documents came back, when, and what became of them? | reappeared document |
+| `report_verification_status` | What did the last verification pass of each target find? | target |
 
 ## Columns
 
@@ -71,6 +77,32 @@ or else the next one), `run_open`, `window_open_now`, `expecting_progress` (an e
 open, or the last run executed and its window is open now), `minutes_without_progress` (since
 the latest of the last batch, the window opening and the run start; 0 when no progress is
 expected).
+
+**report_verification_passes**: `pass_id`, `scope_key`, `partitions` (empty for all),
+`purged_after`, `purged_before`, `sample_percent`, `sample_size`, `sampling_fraction`,
+`sampling_limit`, `started_at`, `finished_at`, `complete`, `duration_seconds`, `batches`,
+`checked`, `absent`, `reappeared`, `repaired` (purged again), `left_alone`, `open_reappeared`
+(neither), `check_method` (`bulk` or `per_document`), `cursor_partition`, `cursor_position`.
+
+**report_verification_partitions**: `pass_id`, `partition`, `checked`, `absent`, `reappeared`,
+`percent_reappeared`.
+
+**report_verification_checks**: `time`, `pass_id`, `run_id`, `batch_number`, `partition`,
+`checked`, `reappeared`, `check_seconds`, `check_method`, `median_latency_ms`,
+`sentinel_backlog`, `stop_reason`, `alert`.
+
+**report_verification_runs**: `run_id`, `pass_id`, `repair` (null, `dry_run` or `execute`),
+`started_at`, `finished_at`, `duration_seconds`, `run_end`, `stop_reason`, `stop_detail`,
+`alert`, `checked`, `reappeared`, `repaired`.
+
+**report_reappeared**: `time` (when the document was found), `pass_id`, `run_id`, `partition`,
+`candidate_id`, `document_id`, `revision`, `deleted`, `repair` (`open`, `repaired` or
+`left_alone`), `repair_detail` (the reason a document was left alone), `repaired_at`.
+
+**report_verification_status**: `last_pass_id`, `last_scope_key`, `last_pass_started_at`,
+`last_pass_finished_at`, `last_pass_complete`, `checked`, `reappeared`, `repaired`,
+`left_alone`, `open_reappeared`, `last_run_finished_at`, `last_run_end`, `last_stop_reason`.
+A target without a pass has zero counts and null pass columns.
 
 The window columns come from the configuration as it was at the last run. After changing the
 windows, they are right again from the next run on.

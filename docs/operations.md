@@ -459,10 +459,12 @@ with no row in `outcome` is still pending.
 ## Grafana dashboard
 
 `deploy/grafana/` holds a Grafana dashboard (Grafana 10.0 or later, no plugins), its data
-source and three alert rules, all reading the reporting views through a read-only role. The
+source and four alert rules, all reading the reporting views through a read-only role. The
 rows answer, in order: where are we, when does it finish, is it getting slower, which index is
-the bottleneck, are users affected, what stopped and why. Alarm stops appear as annotations on
-every time series.
+the bottleneck, are users affected, what stopped and why, and did purged documents come back.
+Alarm stops appear as annotations on every time series. The `Purged documents reappeared` rule
+fires while the last verification pass of a target has reappeared documents neither purged
+again nor left alone; it clears after a repair.
 
 - **Handing it over.** Give the team running Grafana the files and
   [the handover note](grafana-handover.md), plus, through a secure channel, the network path to
@@ -584,6 +586,155 @@ it, and `status` lists it among the alerts.
 another terminal or machine. If none is, the lock was held by a process that
 has just ended; retry.
 
+## Verifying purged documents
+
+A purged document can come back: a device that still holds a copy uploads it
+again when the copy changes on the device or its replication restarts. A
+verification pass goes back over candidates recorded as purged and checks
+that their documents are still absent. It is read-only unless repair is asked
+for, and it needs the PostgreSQL system of record.
+
+### When to run one
+
+- A few days after the first real batches of a pilot, on a sample, to learn
+  whether devices send documents back at all.
+- After each partition is finished, a full pass of that partition.
+- Before declaring the purge done, and before compaction, a sample of
+  everything; a full pass if the samples found anything.
+- Whenever the `Purged documents reappeared` alert fires, a repair (below).
+
+A pass follows the operating windows and stops on the same health conditions
+as a purge run, and it holds the target: it never runs beside a purge run of
+the same target. Its pace is its own, in an optional `verification` section of
+the target configuration:
+
+```yaml
+verification:
+  check_size: 500        # candidates checked per request, 1 to 1000
+  pause_seconds: 2       # pause between checks
+  presence_check: auto   # auto, bulk or per_document (see below)
+```
+
+The purge pace does not apply to checks, since a check sends no purge and
+triggers no index work; with a purge pause of several minutes, a full pass of
+millions of candidates would never end. The window's `fetch_concurrency`
+applies to per-document checks.
+
+### Commands
+
+```sh
+# a random sample of about 2000 purged candidates, all partitions
+cht-purge verify --config target.yaml --sample-size 2000
+# or 1 % of them
+cht-purge verify --config target.yaml --sample-percent 1
+# every purged candidate of one partition
+cht-purge verify --config target.yaml --partition 2019
+# candidates purged in a period (ISO 8601 with a time zone; from inclusive, before exclusive)
+cht-purge verify --config target.yaml --purged-after 2026-03-01T00:00Z --purged-before 2026-04-01T00:00Z
+```
+
+`--partition` can be repeated. Without any scope option, a pass checks every
+purged candidate of the target. `--max-batches N` stops after N checks (the
+default is no limit), and `--when-closed wait` sleeps outside windows instead
+of stopping.
+
+On Cloud Run, run the job by hand with other arguments:
+
+```sh
+gcloud run jobs execute cht-purge-example --region $R --project $P --wait \
+  --args=verify,--config,/config/target.yaml,--log-format,json,--sample-size,2000
+```
+
+**A pass resumes.** Each scope is one pass, identified by its scope options.
+Rerunning the same command continues the open pass after the last recorded
+check, so a full pass over tens of millions of candidates can be spread over
+many runs and windows; nothing already checked is checked again. Once a pass
+is complete, the same command only reports its result; `--new-pass` starts a
+new pass of that scope, with a new sample if it is one.
+
+**Samples.** A sample is drawn by hashing each candidate id with a seed of
+the pass, so it is spread over the whole scope and stays the same when the
+pass resumes. A sized sample checks about the requested number: the fraction
+is the size over the purged candidates of the scope's partitions, capped at
+the size. With a purge-time range, or with few candidates, it checks fewer.
+
+### Reading the result
+
+Each run prints one line per check and a summary:
+
+```
+check 2019: 500 checked, 1 reappeared in 0.6s (bulk) | app 180 ms, 0% errors, nodes 3/3
+reappeared: 2019-0012215 (revision 4-ffbc65a5062666f6)
+pass complete: 10000 checked, 9999 still absent, 1 reappeared
+open: 1, purged again: 0, left alone: 0
+```
+
+`status` shows the last pass of the target. With `--log-format json`, each
+check is a `verification_batch` event (reappeared documents listed) and the
+run ends with a `verification_stopped` event (pass, scope, counts, run end,
+exit code). Exit codes and run ends are those of a purge run: finding
+reappeared documents is a result, not an alarm, so it does not change the
+exit code. The alert rule and the dashboard row "Did purged documents come
+back" report it.
+
+In SQL:
+
+```sql
+SET search_path TO cht_purge;
+SELECT pass_id, scope_key, complete, checked, reappeared, open_reappeared
+FROM report_verification_passes WHERE list = 'old-reports' ORDER BY started_at DESC;
+SELECT time, partition, candidate_id, revision, deleted, repair, repair_detail
+FROM report_reappeared WHERE list = 'old-reports' AND target = 'document' ORDER BY time DESC;
+```
+
+A reappeared document is listed with the revision found. `deleted` means the
+document came back as a tombstone, which the purge path never purges: repair
+leaves it alone.
+
+### Repairing
+
+```sh
+# what a repair would do, purging nothing
+cht-purge verify --config target.yaml --partition 2019 --repair
+# purge again
+cht-purge verify --config target.yaml --partition 2019 --repair --execute --confirm-host cht.example.org
+```
+
+Give the scope of the pass to repair. A repair run first takes the reappeared
+documents the pass left open, even if the pass is complete, then continues
+the pass if it is not, repairing what each new check finds. Reappeared
+documents go through the normal batch path, in batches of the window's batch
+size: they are fetched again, checked against the eligibility rules, purged
+with every leaf revision, and every watched index must catch up before and
+after, as for any batch. Each finding is then closed:
+
+- **purged again** when the purge was confirmed;
+- **left alone**, with the reason, when the document no longer meets the
+  rules, is deleted, or has gone again in the meantime.
+
+A dry repair closes nothing, so a real repair afterwards finds the same
+documents. Repair batches appear among the purge batches and runs, under the
+verification run's id. If a repair batch stops on an alarm, its findings stay
+open and the next repair run retries them. Purging a document again does not
+change the candidate's outcome, which is already purged; the documents purged
+again count in the run's and the timeline's purged totals.
+
+Repair removes the copy in the database, not the copy on the device that sent
+it: if it keeps coming back, find that device and purge on it first.
+
+### Bulk existence check
+
+Existence is asked for many documents per request with
+`POST /{db}/_all_docs` and `{"keys": [...]}`. **This call has not been tried
+through the CHT proxy on a real instance.** With `presence_check: auto`, if
+the very first bulk request of a run is refused (an HTTP error or a body that
+is not CouchDB JSON), the run falls back to one `GET /{db}/{id}?open_revs=all`
+per document, the request purging already relies on. The method used is in
+each check line, in the `check_method` column and in the JSON events. On the
+first pass against a new instance, look at it: `per_document` means the proxy
+refused the bulk call; set `presence_check: per_document` to skip the attempt,
+or `bulk` to make a refusal stop the run instead.
+
 ## After the purge
 
 - Disk space is returned only after **compaction** of the database and of its
@@ -597,7 +748,12 @@ has just ended; retry.
 - **Devices may send purged documents back.** A device that still holds a
   purged document can upload it again if the document changes on the device or
   the device's replication restarts from scratch. Purge data that devices no
-  longer hold, or purge it on devices first.
+  longer hold, or purge it on devices first. Verification passes detect
+  documents that came back, and repair purges them again (see above).
+- **Verification needs PostgreSQL.** The CSV and JSON Lines setup keeps no
+  verification records, so `verify` refuses it.
+- **Purge-time scopes read the outcome index in order.** A narrow period still
+  passes over the purged candidates of the scope's partitions, at index speed.
 - **Disk space is not monitored.** It is not available through the API. Watch
   it with your own tooling, especially before compaction.
 - **One copy per shard assumed.** Sequence numbers are compared as reported by
