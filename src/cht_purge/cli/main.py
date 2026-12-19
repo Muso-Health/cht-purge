@@ -15,13 +15,20 @@ import httpx
 from cht_purge import __version__
 from cht_purge.adapters.csv_source import CandidateFileError
 from cht_purge.adapters.jsonl_audit import AuditLogError
+from cht_purge.adapters.record_keeping import RecordKeepingError
 from cht_purge.adapters.system_clock import SystemClock
 from cht_purge.application.ports import AuditLogBusyError, Clock
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WhenClosed
 
 from . import composition, render
-from .config import Config, ConfigError, load_config, read_credentials
+from .config import (
+    Config,
+    ConfigError,
+    PostgresqlCandidatesConfig,
+    load_config,
+    read_credentials,
+)
 
 Say = Callable[[str], None]
 
@@ -54,11 +61,24 @@ def _parser() -> argparse.ArgumentParser:
     common.add_argument("--config", required=True, type=Path, help="target configuration (YAML)")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser(
-        "validate", parents=[common], help="check configuration, credentials and candidate file"
+        "validate", parents=[common], help="check configuration, credentials and candidates"
     )
-    commands.add_parser("plan", parents=[common], help="show progress and the next batch (offline)")
+    commands.add_parser(
+        "migrate", parents=[common], help="apply pending PostgreSQL schema migrations"
+    )
+    importer = commands.add_parser(
+        "import-candidates",
+        parents=[common],
+        help="load a CSV with columns id, partition and optionally form into the candidate list",
+    )
+    importer.add_argument("--file", required=True, type=Path, help="CSV file to import")
+    commands.add_parser(
+        "plan", parents=[common], help="show progress and the next batch (no CHT access)"
+    )
     commands.add_parser("health", parents=[common], help="read-only health snapshot")
-    commands.add_parser("status", parents=[common], help="progress, rate and last alerts (offline)")
+    commands.add_parser(
+        "status", parents=[common], help="progress, rate, window and last alerts (no CHT access)"
+    )
     run = commands.add_parser("run", parents=[common], help="run batches (dry run by default)")
     run.add_argument("--execute", action="store_true", help="really purge documents")
     run.add_argument(
@@ -109,7 +129,13 @@ def run_cli(
         context = _Context(args, config, environ, transport, clock or SystemClock(), say)
         say(render.header(config))
         return _COMMANDS[args.command](context)
-    except (ConfigError, CandidateFileError, AuditLogError, AuditLogBusyError) as error:
+    except (
+        ConfigError,
+        CandidateFileError,
+        AuditLogError,
+        AuditLogBusyError,
+        RecordKeepingError,
+    ) as error:
         print(f"error: {error}", file=err, flush=True)
         return EXIT_ERROR
     except KeyboardInterrupt:
@@ -127,24 +153,55 @@ def _validate(context: _Context) -> int:
         if not context.environ.get(variable):
             raise ConfigError(f"environment variable {variable} is not set")
         say(f"credentials: {variable} is set")
-    source = composition.candidate_source(config)
-    say(f"candidates: {config.candidates.path} ({source.fingerprint()})")
-    for key, size in source.sizes().items():
-        say(f"  {key}: {size} candidates")
-    say(f"audit log: {config.audit_path}")
+    with composition.bookkeeping(config, context.environ) as books:
+        say(f"candidates: {books.description}")
+        for partition in books.source.progress(config.settings.target):
+            say(f"  {partition.key}: {partition.total} candidates, {partition.pending} pending")
+    return EXIT_OK
+
+
+def _migrate(context: _Context) -> int:
+    adapters = composition.postgresql_adapters()
+    schema = context.config.postgresql.schema if context.config.postgresql else ""
+    with composition.postgresql_connection(
+        context.config, context.environ, check=False
+    ) as connection:
+        applied = adapters.migrate(connection, schema)
+    for migration in applied:
+        context.say(f"applied migration {migration.version:04d} {migration.name}")
+    context.say(f"schema {schema} is up to date")
+    return EXIT_OK
+
+
+def _import_candidates(context: _Context) -> int:
+    config = context.config
+    if not isinstance(config.candidates, PostgresqlCandidatesConfig):
+        raise ConfigError("import-candidates needs candidates of type postgresql")
+    adapters = composition.postgresql_adapters()
+    with composition.postgresql_connection(config, context.environ) as connection:
+        report = adapters.import_candidates(
+            connection, config.candidates.list, context.args.file, context.clock
+        )
+    for line in render.import_report(report, config.candidates.list):
+        context.say(line)
     return EXIT_OK
 
 
 def _plan(context: _Context) -> int:
-    preview = composition.plan_run(context.config, context.clock).preview()
-    status = composition.report_status(context.config, context.clock).execute()
+    config, clock = context.config, context.clock
+    with composition.bookkeeping(config, context.environ) as books:
+        preview = composition.plan_run(config, books, clock).preview()
+        status = composition.report_status(config, books, clock).execute()
     for line in render.preview(preview, status):
         context.say(line)
     return EXIT_OK
 
 
 def _status(context: _Context) -> int:
-    for line in render.status(composition.report_status(context.config, context.clock).execute()):
+    config = context.config
+    with composition.bookkeeping(config, context.environ) as books:
+        report = composition.report_status(config, books, context.clock).execute()
+    for line in render.status(report):
         context.say(line)
     return EXIT_OK
 
@@ -178,8 +235,11 @@ def _run(context: _Context) -> int:
     mode = _mode(args, config)
     read_credentials(config.instance, context.environ)
     say(render.mode_banner(mode, args.max_batches))
-    with composition.remote(config, context.environ, context.transport) as ports:
-        runner = composition.run_until_stopped(config, ports, context.clock)
+    with (
+        composition.bookkeeping(config, context.environ, register=True) as books,
+        composition.remote(config, context.environ, context.transport) as ports,
+    ):
+        runner = composition.run_until_stopped(config, books, ports, context.clock)
         report = runner.execute(
             mode,
             args.max_batches,
@@ -195,6 +255,8 @@ def _run(context: _Context) -> int:
 
 _COMMANDS: dict[str, Callable[[_Context], int]] = {
     "validate": _validate,
+    "migrate": _migrate,
+    "import-candidates": _import_candidates,
     "plan": _plan,
     "status": _status,
     "health": _health,

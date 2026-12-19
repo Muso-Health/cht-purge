@@ -42,6 +42,7 @@ from cht_purge.domain.targets import Target
 
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+SQL_NAME = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 
 
 class ConfigError(Exception):
@@ -69,6 +70,29 @@ class InstanceConfig:
 
 
 @dataclass(frozen=True)
+class PostgresqlConfig:
+    dsn_env: str
+    schema: str
+
+
+@dataclass(frozen=True)
+class PostgresqlCandidatesConfig:
+    kind: ClassVar[str] = "postgresql"
+    list: str
+
+
+@dataclass(frozen=True)
+class JsonlAuditConfig:
+    kind: ClassVar[str] = "jsonl"
+    directory: Path
+
+
+@dataclass(frozen=True)
+class PostgresqlAuditConfig:
+    kind: ClassVar[str] = "postgresql"
+
+
+@dataclass(frozen=True)
 class CsvCandidatesConfig:
     kind: ClassVar[str] = "csv"
     path: Path
@@ -88,13 +112,16 @@ class Config:
     name: str
     instance: InstanceConfig
     settings: PurgeSettings
-    candidates: CsvCandidatesConfig
+    candidates: CsvCandidatesConfig | PostgresqlCandidatesConfig
     probes: ProbeConfig
-    audit_directory: Path
+    audit: JsonlAuditConfig | PostgresqlAuditConfig
+    postgresql: PostgresqlConfig | None = None
 
     @property
-    def audit_path(self) -> Path:
-        return self.audit_directory / f"{self.instance.name}--{self.name}.jsonl"
+    def audit_path(self) -> Path | None:
+        if not isinstance(self.audit, JsonlAuditConfig):
+            return None
+        return self.audit.directory / f"{self.instance.name}--{self.name}.jsonl"
 
 
 def read_credentials(instance: InstanceConfig, environ: Mapping[str, str]) -> tuple[str, str]:
@@ -105,6 +132,16 @@ def read_credentials(instance: InstanceConfig, environ: Mapping[str, str]) -> tu
             raise ConfigError(f"environment variable {variable} is not set")
         values.append(value)
     return values[0], values[1]
+
+
+def read_dsn(config: Config, environ: Mapping[str, str]) -> str:
+    if config.postgresql is None:
+        raise ConfigError("no postgresql section in the configuration")
+    variable = config.postgresql.dsn_env
+    value = environ.get(variable)
+    if not value:
+        raise ConfigError(f"environment variable {variable} is not set")
+    return value
 
 
 def load_config(path: Path) -> Config:
@@ -494,10 +531,27 @@ def _schedule(root: _Section, base: Pace | None) -> _ScheduleOptions:
     )
 
 
-def _candidates(root: _Section, base_dir: Path) -> CsvCandidatesConfig:
+def _postgresql(root: _Section) -> PostgresqlConfig | None:
+    if root.raw("postgresql", None) is None:
+        return None
+    section = root.section("postgresql")
+    config = PostgresqlConfig(
+        dsn_env=section.text("dsn_env", pattern=ENV_NAME),
+        schema=section.text("schema", "cht_purge", pattern=SQL_NAME),
+    )
+    section.finish()
+    return config
+
+
+def _candidates(root: _Section, base_dir: Path) -> CsvCandidatesConfig | PostgresqlCandidatesConfig:
     section = root.section("candidates")
-    if section.text("type", "csv") != "csv":
-        section.error("type", "only 'csv' is available")
+    kind = section.text("type", "csv")
+    if kind == "postgresql":
+        list_name = section.text("list", pattern=SAFE_NAME)
+        section.finish()
+        return PostgresqlCandidatesConfig(list_name)
+    if kind != "csv":
+        section.error("type", "must be csv or postgresql")
     path = section.text("path")
     config = CsvCandidatesConfig(
         path=base_dir / path if path else base_dir,
@@ -507,6 +561,24 @@ def _candidates(root: _Section, base_dir: Path) -> CsvCandidatesConfig:
     )
     section.finish()
     return config
+
+
+def _audit(
+    root: _Section, base_dir: Path, candidates: str
+) -> JsonlAuditConfig | PostgresqlAuditConfig:
+    section = root.section("audit", required=candidates == "csv")
+    kind = section.text("type", "jsonl" if candidates == "csv" else "postgresql")
+    expected = "jsonl" if candidates == "csv" else "postgresql"
+    if kind != expected:
+        section.error("type", f"must be {expected} with {candidates} candidates")
+    if expected == "postgresql":
+        if section.raw("directory", None) is not None:
+            section.error("directory", "only used by the jsonl audit log")
+        section.finish()
+        return PostgresqlAuditConfig()
+    directory = section.text("directory")
+    section.finish()
+    return JsonlAuditConfig(base_dir / directory)
 
 
 @dataclass(frozen=True)
@@ -574,9 +646,10 @@ def parse_config(data: object, base_dir: Path) -> Config:
     index_options = _index_options(root)
     thresholds = _thresholds(root)
     probes = _probes(root)
-    audit = root.section("audit")
-    audit_dir = audit.text("directory")
-    audit.finish()
+    audit = _audit(root, base_dir, candidates.kind)
+    postgresql = _postgresql(root)
+    if postgresql is None and candidates.kind == "postgresql":
+        errors.append("postgresql: required with postgresql candidates")
     root.finish()
     catch_up = _guard(
         errors,
@@ -622,5 +695,6 @@ def parse_config(data: object, base_dir: Path) -> Config:
         settings=settings,
         candidates=candidates,
         probes=probes,
-        audit_directory=base_dir / audit_dir,
+        audit=audit,
+        postgresql=postgresql,
     )

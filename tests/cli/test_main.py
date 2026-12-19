@@ -40,13 +40,14 @@ class Cli:
         self.clock = FakeClock(datetime(2026, 3, 1, 9, 0, tzinfo=UTC))
         self.out = io.StringIO()
         self.err = io.StringIO()
+        self.environ: dict[str, str] = dict(ENV)
 
     def __call__(self, *args: str, environ: dict[str, str] | None = None) -> int:
         config = write_config(self.tmp_path, self.data)
         command, *rest = args
         return run_cli(
             [command, "--config", str(config), *rest],
-            environ=ENV if environ is None else environ,
+            environ=self.environ if environ is None else environ,
             out=self.out,
             err=self.err,
             transport=self.couch.transport(),

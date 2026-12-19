@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from cht_purge.application.use_cases import HealthReport, Preview, RunReport, StatusReport
 from cht_purge.domain.audit import BatchRecord
@@ -13,6 +14,9 @@ from cht_purge.domain.schedule import WindowState
 from cht_purge.domain.stop import Stop
 
 from .config import Config
+
+if TYPE_CHECKING:
+    from cht_purge.adapters.postgresql import ImportReport
 
 
 def header(config: Config) -> str:
@@ -74,6 +78,14 @@ def batch_line(record: BatchRecord) -> str:
         f"requested {len(record.requested)}, purged {len(record.purged)}, {discarded} | "
         f"{purge} | catch-up {catch_up or 'n/a'} | {_health_brief(record.health)}"
     )
+
+
+def import_report(report: ImportReport, list_name: str) -> list[str]:
+    return [
+        f"imported into list {list_name} (import {report.import_id}, sha256 {report.file_sha256})",
+        f"rows read {report.rows_read}, new candidates {report.rows_inserted}, "
+        f"already known {report.rows_unchanged}",
+    ]
 
 
 def waiting_line(moment: datetime) -> str:

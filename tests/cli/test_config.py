@@ -5,7 +5,16 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from cht_purge.cli.config import ConfigError, load_config, read_credentials
+from cht_purge.cli.config import (
+    ConfigError,
+    JsonlAuditConfig,
+    PostgresqlAuditConfig,
+    PostgresqlCandidatesConfig,
+    PostgresqlConfig,
+    load_config,
+    read_credentials,
+    read_dsn,
+)
 from cht_purge.domain.batch import BatchSize
 from cht_purge.domain.eligibility import DateBefore, DateFormat, FieldEquals, FieldIn
 from cht_purge.domain.identifiers import DocumentIdTemplate
@@ -292,3 +301,68 @@ class TestSchedule:
         assert "schedule.exclusions[0]" in message
         assert "schedule.exclusions[1].date" in message
         assert "schedule.exclusions[2]" in message
+
+
+def postgresql_data(**sections: Any) -> dict[str, Any]:
+    data = config_data(
+        postgresql={"dsn_env": "PURGE_DATABASE_URL"},
+        candidates={"type": "postgresql", "list": "old-reports"},
+        audit={"type": "postgresql"},
+    )
+    data.update(sections)
+    return data
+
+
+class TestPostgresql:
+    def test_candidates_and_audit_in_postgresql(self, tmp_path: Path) -> None:
+        config = load(tmp_path, postgresql_data())
+        assert config.postgresql == PostgresqlConfig("PURGE_DATABASE_URL", "cht_purge")
+        assert config.candidates == PostgresqlCandidatesConfig("old-reports")
+        assert config.audit == PostgresqlAuditConfig()
+
+    def test_audit_follows_the_candidates_by_default(self, tmp_path: Path) -> None:
+        data = postgresql_data()
+        del data["audit"]
+        assert load(tmp_path, data).audit == PostgresqlAuditConfig()
+
+    def test_related_target_with_postgresql(self, tmp_path: Path) -> None:
+        data = postgresql_data(
+            target={"name": "info", "database": "medic-sentinel", "requires": "document"}
+        )
+        assert load(tmp_path, data).settings.target.requires == "document"
+
+    def test_csv_keeps_its_jsonl_audit(self, tmp_path: Path) -> None:
+        config = load(tmp_path, config_data())
+        assert config.audit == JsonlAuditConfig(tmp_path / "audit")
+        assert config.postgresql is None
+
+    @pytest.mark.parametrize(
+        ("change", "where"),
+        [
+            ({"postgresql": None}, "postgresql: required"),
+            ({"postgresql": {"dsn_env": "not a name"}}, "postgresql.dsn_env"),
+            ({"postgresql": {"dsn_env": "X", "schema": "Bad-Schema"}}, "postgresql.schema"),
+            ({"candidates": {"type": "postgresql"}}, "candidates.list"),
+            ({"candidates": {"type": "bigquery"}}, "candidates.type"),
+            ({"audit": {"type": "jsonl", "directory": "a"}}, "audit.type"),
+            ({"audit": {"type": "postgresql", "directory": "a"}}, "audit.directory"),
+        ],
+    )
+    def test_invalid(self, tmp_path: Path, change: dict[str, Any], where: str) -> None:
+        data = postgresql_data()
+        for key, value in change.items():
+            if value is None:
+                del data[key]
+            else:
+                data[key] = value
+        assert where in errors_of(tmp_path, data)
+
+    def test_csv_candidates_cannot_use_a_postgresql_audit(self, tmp_path: Path) -> None:
+        data = config_data(postgresql={"dsn_env": "X"}, audit={"type": "postgresql"})
+        assert "audit.type" in errors_of(tmp_path, data)
+
+    def test_reads_the_connection_string_from_the_environment(self, tmp_path: Path) -> None:
+        config = load(tmp_path, postgresql_data())
+        assert read_dsn(config, {"PURGE_DATABASE_URL": "postgresql://x"}) == "postgresql://x"
+        with pytest.raises(ConfigError, match="PURGE_DATABASE_URL is not set"):
+            read_dsn(config, {})

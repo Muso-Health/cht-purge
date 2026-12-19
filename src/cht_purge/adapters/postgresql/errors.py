@@ -5,11 +5,10 @@ from functools import wraps
 
 import psycopg
 
+from cht_purge.adapters.record_keeping import RecordKeepingError
 from cht_purge.application.ports import UnexpectedResponseError
 
-
-class RecordKeepingError(Exception):
-    """The PostgreSQL system of record cannot be used as configured."""
+__all__ = ["RecordKeepingError", "describe", "record_keeping", "unexpected"]
 
 
 def describe(error: psycopg.Error) -> str:

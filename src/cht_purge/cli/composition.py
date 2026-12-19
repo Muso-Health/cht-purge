@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from types import ModuleType
+from typing import TYPE_CHECKING
 
 import httpx
 
@@ -17,7 +19,7 @@ from cht_purge.adapters.couchdb3 import (
 from cht_purge.adapters.csv_source import CsvCandidateSource
 from cht_purge.adapters.http import JsonHttp, make_client
 from cht_purge.adapters.jsonl_audit import JsonlAuditLog
-from cht_purge.application.ports import Clock
+from cht_purge.application.ports import AuditLog, CandidateSource, Clock
 from cht_purge.application.use_cases import (
     CheckHealth,
     ExecuteNextBatch,
@@ -26,31 +28,95 @@ from cht_purge.application.use_cases import (
     RunUntilStopped,
 )
 
-from .config import Config, read_credentials
+from .config import (
+    Config,
+    ConfigError,
+    CsvCandidatesConfig,
+    PostgresqlCandidatesConfig,
+    read_credentials,
+    read_dsn,
+)
+
+if TYPE_CHECKING:
+    from cht_purge.adapters.postgresql import Connection
 
 
-def candidate_source(config: Config) -> CsvCandidateSource:
-    options = config.candidates
-    audit = audit_log(config)
-    return CsvCandidateSource(
+def postgresql_adapters() -> ModuleType:
+    """Imported on demand so that users without PostgreSQL need not install its driver."""
+    try:
+        from cht_purge.adapters import postgresql  # noqa: PLC0415
+    except ImportError as error:
+        raise ConfigError(
+            "PostgreSQL support is not installed: pip install 'cht-purge[postgresql]'"
+        ) from error
+    return postgresql
+
+
+@contextmanager
+def postgresql_connection(
+    config: Config, environ: Mapping[str, str], *, check: bool = True
+) -> Iterator[Connection]:
+    if config.postgresql is None:
+        raise ConfigError("this command needs a postgresql section in the configuration")
+    adapters = postgresql_adapters()
+    schema = config.postgresql.schema
+    with adapters.connect(read_dsn(config, environ), schema) as connection:
+        if check:
+            adapters.check_schema(connection, schema)
+        yield connection
+
+
+@dataclass(frozen=True)
+class Bookkeeping:
+    """Where candidates come from and where runs are recorded."""
+
+    source: CandidateSource
+    audit: AuditLog
+    description: str
+
+
+def _csv(config: Config, options: CsvCandidatesConfig) -> Bookkeeping:
+    path = config.audit_path
+    if path is None:
+        raise ConfigError("csv candidates need a jsonl audit log")
+    audit = JsonlAuditLog(path)
+    source = CsvCandidateSource(
         options.path,
         id_column=options.id_column,
         partition_column=options.partition_column,
         delimiter=options.delimiter,
         records=audit.records,
     )
+    return Bookkeeping(source, audit, f"csv {options.path} ({source.fingerprint()}), audit {path}")
 
 
-def audit_log(config: Config) -> JsonlAuditLog:
-    return JsonlAuditLog(config.audit_path)
+@contextmanager
+def bookkeeping(
+    config: Config, environ: Mapping[str, str], *, register: bool = False
+) -> Iterator[Bookkeeping]:
+    """``register`` records the target in a database-backed list before its first run."""
+    options = config.candidates
+    if isinstance(options, CsvCandidatesConfig):
+        yield _csv(config, options)
+        return
+    assert isinstance(options, PostgresqlCandidatesConfig)
+    adapters = postgresql_adapters()
+    target = config.settings.target
+    with postgresql_connection(config, environ) as connection:
+        source = adapters.PostgresCandidateSource(connection, options.list)
+        if register:
+            source.register(target)
+        audit = adapters.PostgresAuditLog(connection, options.list, target.name)
+        schema = config.postgresql.schema if config.postgresql else ""
+        yield Bookkeeping(source, audit, f"postgresql schema {schema}, list {options.list}")
 
 
-def plan_run(config: Config, clock: Clock) -> PlanRun:
-    return PlanRun(candidate_source(config), audit_log(config), clock, config.settings)
+def plan_run(config: Config, books: Bookkeeping, clock: Clock) -> PlanRun:
+    return PlanRun(books.source, books.audit, clock, config.settings)
 
 
-def report_status(config: Config, clock: Clock) -> ReportStatus:
-    return ReportStatus(candidate_source(config), audit_log(config), clock, config.settings)
+def report_status(config: Config, books: Bookkeeping, clock: Clock) -> ReportStatus:
+    return ReportStatus(books.source, books.audit, clock, config.settings)
 
 
 @dataclass(frozen=True)
@@ -94,25 +160,25 @@ def check_health(config: Config, ports: Remote, clock: Clock) -> CheckHealth:
     )
 
 
-def run_until_stopped(config: Config, ports: Remote, clock: Clock) -> RunUntilStopped:
-    source = candidate_source(config)
-    audit = audit_log(config)
+def run_until_stopped(
+    config: Config, books: Bookkeeping, ports: Remote, clock: Clock
+) -> RunUntilStopped:
     settings = config.settings
     return RunUntilStopped(
-        PlanRun(source, audit, clock, settings),
+        PlanRun(books.source, books.audit, clock, settings),
         ExecuteNextBatch(
-            source,
+            books.source,
             ports.store,
             ports.monitor,
             ports.cluster,
             ports.application,
-            audit,
+            books.audit,
             clock,
             settings,
         ),
         check_health(config, ports, clock),
-        source,
-        audit,
+        books.source,
+        books.audit,
         clock,
         settings,
     )

@@ -6,6 +6,8 @@ from psycopg.conninfo import conninfo_to_dict
 
 from .errors import RecordKeepingError, describe
 
+type Connection = psycopg.Connection
+
 
 def _scrubbed(message: str, dsn: str) -> str:
     try:
@@ -16,7 +18,7 @@ def _scrubbed(message: str, dsn: str) -> str:
     return first_line.replace(str(password), "***") if password else first_line
 
 
-def connect(dsn: str, schema: str) -> psycopg.Connection:
+def connect(dsn: str, schema: str) -> Connection:
     """An autocommit connection whose unqualified names resolve in ``schema``."""
     try:
         connection = psycopg.connect(dsn, autocommit=True, application_name="cht-purge")
