@@ -1,0 +1,154 @@
+import json
+import stat
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from cht_purge.adapters.jsonl_audit import AuditLogError, JsonlAuditLog
+from cht_purge.application.ports import AuditLogBusyError
+from cht_purge.domain.audit import BatchRecord, IndexCatchUp, PurgeOutcome
+from cht_purge.domain.batch import Discarded, DiscardKind, PurgeStatus
+from cht_purge.domain.health import (
+    ApplicationHealth,
+    ClusterHealth,
+    HealthSnapshot,
+    IndexerTask,
+    NodeHealth,
+    ProbeSample,
+)
+from cht_purge.domain.identifiers import CandidateId, DocumentId, SequenceNumber
+from cht_purge.domain.indexes import DatabaseInfo, WatchedIndex
+from cht_purge.domain.run import RunMode
+from cht_purge.domain.stop import Stop, StopReason
+
+T0 = datetime(2026, 3, 1, 9, 0, tzinfo=UTC)
+
+
+def full_record(number: int = 1) -> BatchRecord:
+    db_before = DatabaseInfo(10, 1, SequenceNumber.parse("100-abc"), SequenceNumber.parse("5-def"))
+    db_after = DatabaseInfo(8, 1, SequenceNumber.parse("101-abc"), SequenceNumber.parse("6-def"))
+    return BatchRecord(
+        run_id="20260301T090000000000Z",
+        mode=RunMode.EXECUTE,
+        partition="2019",
+        batch_number=number,
+        offset=0,
+        consumed=3,
+        started_at=T0,
+        finished_at=T0.replace(minute=1),
+        source_fingerprint="sha256:abc",
+        requested=(CandidateId("a"), CandidateId("b"), CandidateId("c")),
+        purged=(DocumentId("a"), DocumentId("b")),
+        discarded=(Discarded(CandidateId("c"), DocumentId("c"), DiscardKind.MISSING),),
+        purge=PurgeOutcome(PurgeStatus.COMPLETED, 201, 35.5, ""),
+        database_before=db_before,
+        database_after=db_after,
+        catch_up=(
+            IndexCatchUp(WatchedIndex.view("medic"), True, 10.0, 0, 0),
+            IndexCatchUp(WatchedIndex.nouveau("medic", "contacts"), False, None, 4, 1),
+        ),
+        health=HealthSnapshot(
+            taken_at=T0.replace(minute=1),
+            cluster=ClusterHealth(
+                cluster_nodes=("n1",),
+                all_nodes=("n1",),
+                nodes=(NodeHealth("n1", True, 2, 900, 123),),
+                indexer_tasks=(IndexerTask("shards/x/medic.1", "_design/medic", 50, 5, 10),),
+            ),
+            application=ApplicationHealth(
+                samples=(ProbeSample("/api/info", 42.0, True, "HTTP 200"),),
+                sentinel_backlog=3,
+                version="5.3.3",
+            ),
+        ),
+        stop=Stop(StopReason.MAX_BATCHES_REACHED, "1 batch(es) done"),
+    )
+
+
+def test_absent_file_has_no_records(tmp_path: Path) -> None:
+    assert JsonlAuditLog(tmp_path / "audit" / "run.jsonl").records() == ()
+
+
+def test_round_trips_a_complete_record(tmp_path: Path) -> None:
+    path = tmp_path / "audit" / "run.jsonl"
+    record = full_record()
+    JsonlAuditLog(path).append(record)
+    assert JsonlAuditLog(path).records() == (record,)
+
+
+def test_round_trips_a_minimal_record(tmp_path: Path) -> None:
+    path = tmp_path / "run.jsonl"
+    record = BatchRecord(
+        run_id="r",
+        mode=RunMode.DRY_RUN,
+        partition="p",
+        batch_number=1,
+        offset=0,
+        consumed=0,
+        started_at=T0,
+        finished_at=T0,
+        source_fingerprint="f",
+        requested=(),
+        purged=(),
+        discarded=(),
+        purge=PurgeOutcome(PurgeStatus.NOT_ATTEMPTED, None, None, ""),
+        database_before=None,
+        database_after=None,
+        catch_up=(),
+        health=None,
+        stop=None,
+    )
+    JsonlAuditLog(path).append(record)
+    assert JsonlAuditLog(path).records() == (record,)
+
+
+def test_one_readable_json_object_per_line(tmp_path: Path) -> None:
+    path = tmp_path / "run.jsonl"
+    log = JsonlAuditLog(path)
+    log.append(full_record(1))
+    log.append(full_record(2))
+    lines = path.read_text().splitlines()
+    assert len(lines) == 2
+    first = json.loads(lines[0])
+    assert first["schema_version"] == 1
+    assert first["stop"] == {
+        "reason": "max_batches_reached",
+        "detail": "1 batch(es) done",
+        "alert": False,
+    }
+    assert first["purge"]["latency_ms"] == 35.5
+    assert first["database_before"]["purge_seq"] == "5-def"
+    assert first["catch_up"][0]["index"] == "view:medic"
+    assert first["health"]["application"]["median_latency_ms"] == 42.0
+
+
+def test_file_is_private_to_its_owner(tmp_path: Path) -> None:
+    path = tmp_path / "run.jsonl"
+    JsonlAuditLog(path).append(full_record())
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_corrupt_line_is_reported_with_its_number(tmp_path: Path) -> None:
+    path = tmp_path / "run.jsonl"
+    JsonlAuditLog(path).append(full_record())
+    with path.open("a") as handle:
+        handle.write('{"schema_version": 1, "run_id"')
+    with pytest.raises(AuditLogError, match="line 2"):
+        JsonlAuditLog(path).records()
+
+
+def test_unknown_schema_version_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "run.jsonl"
+    path.write_text('{"schema_version": 99}\n')
+    with pytest.raises(AuditLogError, match="schema_version"):
+        JsonlAuditLog(path).records()
+
+
+def test_exclusive_lock_refuses_a_second_holder(tmp_path: Path) -> None:
+    path = tmp_path / "run.jsonl"
+    first, second = JsonlAuditLog(path), JsonlAuditLog(path)
+    with first.exclusive(), pytest.raises(AuditLogBusyError), second.exclusive():
+        pass
+    with second.exclusive():
+        pass
