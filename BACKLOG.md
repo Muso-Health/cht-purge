@@ -4,13 +4,30 @@ Deliberately left out, or unresolved.
 
 ## Candidate sources
 
-- **BigQuery candidate source.** Implement `CandidateSource` over a query
-  result, materialised to a stable snapshot (a table, or an export) so that
-  partitions and fingerprint do not change during a purge.
-- **PostgreSQL candidate source.** Same requirements, for example over a
-  materialised table with an explicit partition and ordering column.
+- **BigQuery candidate source.** Either a `CandidateSource` over a stable
+  snapshot (a table, or an export) that also keeps outcomes, or, simpler, an
+  import path from a BigQuery export into the PostgreSQL candidate list.
 - Other sources as needed. Each one is a new adapter, selected by
   `candidates.type`.
+- **Explicit partition order.** Partitions are processed in ascending text
+  order in PostgreSQL. An explicit order column would allow any naming.
+- **Import formats.** `import-candidates` reads CSV only.
+- **Removing candidates from a list.** Not offered; a list only grows.
+
+## PostgreSQL
+
+- **Blocked related candidates.** When a candidate's own document is skipped,
+  its related document stays pending and is scanned again by every run of the
+  related target. Very large numbers of such candidates would slow the start of
+  each run; a dedicated status or index could avoid it.
+- **Progress on very large lists.** `status` counts outcomes with a full scan
+  of the target's rows. For tens of millions of candidates, counters maintained
+  on write would make it instant.
+- **Connection loss during a run.** The run cannot record its end; `status`
+  then shows it as unfinished. Reconnecting and retrying record writes would
+  let a run finish cleanly.
+- **Deployment packaging.** A container image and examples for scheduled jobs
+  on cloud platforms, with a managed PostgreSQL.
 
 ## Database
 
@@ -35,8 +52,8 @@ Deliberately left out, or unresolved.
   Would need another source (host metrics, a monitoring system).
 - **Node thresholds.** `run_queue`, memory and process counts are recorded but
   do not stop a run.
-- **Pre-flight failures in the audit log.** A health check that fails before
-  the first batch is printed but not recorded, so `status` does not list it.
+- **Health snapshots of failed pre-flight checks.** The stop reason is recorded
+  on the run, but the snapshot itself is only printed.
 - **Machine-readable output.** `--json` for `health` and `status`.
 - **Notifications.** Webhook or e-mail on alert stops.
 - **Resurrected documents.** Detect purged ids that reappear (for example
@@ -44,9 +61,11 @@ Deliberately left out, or unresolved.
 
 ## Operation
 
-- **Time windows.** Run only within configured hours.
-- **Audit log rotation** for very long purges.
-- **Windows support.** The audit lock uses POSIX `flock`.
+- **Windows across several time zones.** A schedule has a single time zone.
+- **Daylight-saving gaps.** A window boundary inside a skipped or repeated
+  local hour follows Python's `zoneinfo` resolution; avoid such boundaries.
+- **JSON Lines audit log rotation** for very long purges.
+- **Windows support.** The JSON Lines audit lock uses POSIX `flock`.
 - **CSV records spanning several lines** are not supported.
 - **Live integration tests** against a disposable CouchDB 3 and CHT in CI.
 

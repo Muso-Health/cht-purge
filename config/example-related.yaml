@@ -1,0 +1,61 @@
+# Example configuration for related documents: a second target on the same
+# candidate list as config/example.yaml. Every key is documented there; only
+# what differs is commented here.
+
+name: old-reports-info
+
+instance:
+  name: example
+  environment: test
+  base_url: https://cht.example.org
+  credentials:
+    username_env: CHT_PURGE_USERNAME
+    password_env: CHT_PURGE_PASSWORD
+
+target:
+  # Outcomes of this target are recorded under this name.
+  name: info
+  # The database holding the related documents.
+  database: medic-sentinel
+  document_id_template: "{candidate_id}-info"
+  # A candidate's related document is processed only once the "document"
+  # target recorded the candidate's own document as purged or absent. Run the
+  # "document" target first: its first run registers it.
+  requires: document
+
+eligibility:
+  # Rules are checked against the related document itself.
+  rules:
+    - field: type
+      equals: info
+
+postgresql:
+  dsn_env: CHT_PURGE_DATABASE_URL
+  schema: cht_purge
+
+candidates:
+  type: postgresql
+  # Same list as the "document" target.
+  list: old-reports
+
+batch:
+  size: 100
+  pause_seconds: 10
+  fetch_concurrency: 4
+
+schedule:
+  time_zone: UTC
+  windows:
+    - name: night
+      days: [mon, tue, wed, thu, fri]
+      hours: "20:00-06:00"
+
+indexes:
+  # The indexes of the related documents' database.
+  views:
+    - example-sentinel-ddoc
+
+thresholds:
+  rebuild_pending_changes: 20000
+  max_response_time_ms: 3000
+  max_error_rate: 0.0

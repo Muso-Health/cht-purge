@@ -5,9 +5,8 @@
 # Copy it, adapt every value, and keep the copy out of version control if it
 # names your organisation's deployment.
 
-# Identifies this purge job. Used in the audit file name, so progress for
-# different jobs (for example "<id>" in one database and "<id>-info" in another)
-# is tracked separately. Letters, digits, ".", "_" and "-" only.
+# Identifies this purge job (used in messages, and in the file name of a JSON
+# Lines audit log). Letters, digits, ".", "_" and "-" only.
 name: old-reports
 
 instance:
@@ -62,17 +61,30 @@ eligibility:
       before: "2020-01-01T00:00:00Z"
       format: epoch_millis
 
+# PostgreSQL holds the candidate list, the outcome of every candidate and all
+# run records. Needed when candidates.type is postgresql.
+postgresql:
+  # Environment variable holding the connection string, for example
+  # postgresql://purger:<password>@db.example.org:5432/purge?sslmode=require
+  dsn_env: CHT_PURGE_DATABASE_URL
+  # Schema created and upgraded by "cht-purge migrate".
+  schema: cht_purge
+
 candidates:
-  # Only "csv" is available.
-  type: csv
-  path: data/candidates.csv
-  # Column holding the candidate id.
-  id_column: uuid
-  # Optional column grouping candidates into partitions processed in file
-  # order. Rows of one partition must be contiguous. Without it, the whole file
-  # is a single partition named "all".
-  partition_column: partition
-  delimiter: ","
+  # postgresql: a candidate list loaded with "cht-purge import-candidates".
+  type: postgresql
+  # Name of the list. Several targets (for example documents, then related
+  # documents) share one list.
+  list: old-reports
+  #
+  # Alternative without a database, for development or small lists:
+  #   type: csv
+  #   path: data/candidates.csv      # one record per line, UTF-8
+  #   id_column: uuid                # column holding the candidate id
+  #   partition_column: partition    # optional; rows of a partition contiguous
+  #   delimiter: ","
+  # A CSV file must not change once a real purge has started, and cannot serve
+  # a target with "requires".
 
 batch:
   # Default pace, used when no schedule is configured and by windows that do
@@ -159,6 +171,9 @@ health:
   probes_per_path: 3
 
 audit:
-  # Directory of the JSON Lines audit log. Keep it private: it lists document
-  # ids and the field values that made documents ineligible.
-  directory: audit
+  # Where runs and batches are recorded: postgresql with postgresql candidates
+  # (the default), jsonl with csv candidates. Keep the records private: they
+  # list document ids and the field values that made documents ineligible.
+  type: postgresql
+  # With type jsonl, the directory of the JSON Lines audit log:
+  # directory: audit

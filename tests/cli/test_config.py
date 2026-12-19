@@ -112,6 +112,13 @@ class TestValidConfig:
     def test_shipped_example_is_valid(self) -> None:
         config = load_config(EXAMPLE)
         assert config.settings.pace.batch_size.value <= 100
+        assert config.settings.schedule is not None
+        assert isinstance(config.candidates, PostgresqlCandidatesConfig)
+
+    def test_shipped_related_example_is_valid(self) -> None:
+        config = load_config(EXAMPLE.with_name("example-related.yaml"))
+        assert config.settings.target.requires == load_config(EXAMPLE).settings.target.name
+        assert config.candidates == load_config(EXAMPLE).candidates
 
 
 class TestInvalidConfig:

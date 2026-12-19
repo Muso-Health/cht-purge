@@ -8,8 +8,13 @@ unaffected.
 You give it a list of candidate document ids and an eligibility policy. It
 checks every candidate against the policy, purges the eligible ones through the
 CouchDB `_purge` API, waits for every watched index to catch up, checks the
-health of the cluster and of the application, writes an audit record, pauses,
-and does it again. It stops at the first sign of trouble.
+health of the cluster and of the application, records the outcome of every
+candidate, pauses, and does it again, inside the operating windows you allow.
+It stops at the first sign of trouble.
+
+The candidate list and all run state live in PostgreSQL, queryable with
+ordinary SQL. A CSV file and a JSON Lines log can be used instead, for
+development or without a database.
 
 ## Why `_purge` and not delete
 
@@ -51,10 +56,15 @@ and the reason it has to be done carefully:
   index does not catch up in time or shows the backlog of a full rebuild, when the
   application is slow or failing, when a cluster node is missing, or on any
   unexpected response.
-- **Resumable.** Progress is recorded after every batch. A rerun continues after
-  the last recorded batch, never purges twice, never counts twice, and refuses to
-  start if the candidate file has changed.
-- **One run at a time.** The audit log is locked for the duration of a run.
+- **Resumable.** The outcome of each candidate (purged, absent, skipped) is
+  recorded only once the purge response is verified. A rerun continues with the
+  pending candidates, never purges twice and never counts twice; a document
+  purged just before a crash is found missing and recorded as absent.
+- **Related documents last.** A related document (such as `<id>-info` in
+  another database) is processed only after its own document is purged or absent.
+- **Operating windows.** No batch starts outside the configured windows; a batch
+  that has started always completes, index catch-up included.
+- **One run at a time.** Each target is locked for the duration of a run.
 
 ## Quick start
 
@@ -62,26 +72,31 @@ Requires Python 3.12 and a CouchDB admin account on the instance.
 
 ```sh
 python3.12 -m venv .venv
-.venv/bin/pip install -e .
+.venv/bin/pip install -e '.[postgresql]'
 ```
 
-1. Export the candidate ids to a CSV file with a header row, for example
-   `uuid,partition`. Rows of a partition must be next to each other.
-2. Copy `config/example.yaml`, then set the instance, database, candidate file,
-   eligibility rules and watched indexes. Every key is documented in the
-   example.
-3. Put the credentials in the environment variables the configuration names
-   (see `.env.example`).
-4. Check, look, then try:
+1. Export the candidates to a CSV file with the header `id,form,partition`.
+2. Copy `config/example.yaml`, then set the instance, database, candidate list,
+   eligibility rules, watched indexes and operating windows. Every key is
+   documented in the example; `config/example-related.yaml` shows a second
+   target for related documents.
+3. Put the CouchDB credentials and the PostgreSQL connection string in the
+   environment variables the configuration names (see `.env.example`).
+4. Prepare, check, look, then try:
 
 ```sh
-cht-purge validate --config my-target.yaml    # configuration, credentials, candidate file
-cht-purge plan     --config my-target.yaml    # progress and the next batch (offline)
+cht-purge migrate  --config my-target.yaml    # create or upgrade the PostgreSQL schema
+cht-purge import-candidates --config my-target.yaml --file candidates.csv
+cht-purge validate --config my-target.yaml    # configuration, credentials, candidates
+cht-purge plan     --config my-target.yaml    # progress and the next batch (no CHT access)
 cht-purge health   --config my-target.yaml    # read-only health snapshot
 cht-purge run      --config my-target.yaml    # dry run of one batch
 cht-purge run      --config my-target.yaml --execute --confirm-host cht.example.org
-cht-purge status   --config my-target.yaml    # progress, rate, estimated completion, alerts
+cht-purge status   --config my-target.yaml    # progress, rate, window, alerts
 ```
+
+Without PostgreSQL, install with `pip install -e .`, set `candidates.type: csv`
+and an `audit.directory`, and skip the first two commands.
 
 Exit codes: `0` normal stop, `1` configuration or usage error, `2` the run
 stopped on an alert or the health check failed, `130` interrupted.
@@ -91,8 +106,9 @@ Read [docs/operations.md](docs/operations.md) before the first real purge.
 ## Documentation
 
 - [docs/architecture.md](docs/architecture.md): layers, ports, invariants.
-- [docs/operations.md](docs/operations.md): running a pilot, reading the audit
-  log, reacting to each stop reason, known limits.
+- [docs/operations.md](docs/operations.md): setting up PostgreSQL, running a
+  pilot, operating windows and scheduling, reading the records, reacting to each
+  stop reason, known limits.
 - [CONTRIBUTING.md](CONTRIBUTING.md): development setup and conventions.
 - [BACKLOG.md](BACKLOG.md): what is deliberately left out or unresolved.
 

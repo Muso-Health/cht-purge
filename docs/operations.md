@@ -5,12 +5,74 @@
 - Take a backup of the database, or make sure a recent one exists and can be
   restored. A purge cannot be undone.
 - Use a CouchDB admin account. `_purge` and the node endpoints require it.
-- Keep the configuration, the candidate file and the audit directory on a
-  machine you control, readable by you only. The audit log lists document ids
+- Keep the configuration, the candidate files and the audit records on a
+  machine or database you control, readable by you only. They list document ids
   and the field values that made documents ineligible.
-- Do not edit or replace the candidate file once a real purge has started. A
-  changed file is refused (`candidate_source_changed`). To purge a different
-  list, use a new job `name`, which starts a new audit log.
+- With a CSV candidate file, do not edit or replace the file once a real purge
+  has started. A changed file is refused (`candidate_source_changed`). To purge
+  a different list, use a new job `name`, which starts a new audit log. With
+  PostgreSQL, add candidates with `import-candidates` instead.
+
+## Choosing where state lives
+
+| | PostgreSQL | CSV + JSON Lines |
+|---|---|---|
+| Candidate list | Table, loaded with `import-candidates`, can grow. | A file that must not change. |
+| Outcome per candidate | Purged, absent, skipped or pending, per target, queryable. | Derived from the audit log. |
+| Related documents (`requires`) | Supported. | Not supported. |
+| Run lock | In the database. | Lock file next to the audit log. |
+| Audit | Tables and views, queryable with SQL. | One JSON object per line. |
+
+PostgreSQL is the system of record for real purges. CSV and JSON Lines suit
+development, small lists, and users without a database.
+
+## Setting up PostgreSQL
+
+1. Create a database and a role that owns it (or a schema in it). The tool
+   creates and upgrades its own schema (`cht_purge` by default, set with
+   `postgresql.schema`).
+2. Put the connection string in the environment variable named by
+   `postgresql.dsn_env`, for example
+   `postgresql://purger:<password>@db.example.org:5432/purge?sslmode=require`.
+   It is never printed.
+3. `cht-purge migrate --config document.yaml` applies the schema migrations.
+   Run it again after each upgrade of the tool; every other command refuses a
+   schema that is not up to date.
+4. `cht-purge import-candidates --config document.yaml --file candidates.csv`
+   loads the list named by `candidates.list`. The file is UTF-8 CSV with a
+   header naming `id`, `partition` and optionally `form`, in any order:
+
+   ```csv
+   id,form,partition
+   0a1b...,example_form_a,2019
+   ```
+
+   Importing the same file again changes nothing. A file that would change the
+   form or partition of a known candidate, or that lists an id twice with
+   different values, is refused as a whole. Every import is recorded in
+   `candidate_import` with the file hash and counts.
+
+Partitions are processed in ascending text order (years, `2019-01` style
+months and zero-padded numbers sort as expected).
+
+## Related documents
+
+Some documents have companions in another database, such as `<id>-info` in
+`medic-sentinel`. Purge them with a second configuration on the same list:
+
+```yaml
+target:
+  name: info
+  database: medic-sentinel
+  document_id_template: "{candidate_id}-info"
+  requires: document
+```
+
+with its own eligibility rules and watched indexes for that database. A
+candidate's related document is processed only once its own document is
+recorded as purged or absent. Run the `document` target first (its first run
+registers it); the `info` target can then follow, in a later run or in
+parallel. See `config/example-related.yaml`.
 
 ## Running a pilot
 
@@ -18,10 +80,10 @@ Run the whole sequence on a test instance first, then on production with a
 handful of batches, and only then at larger scale.
 
 1. **Validate.** `cht-purge validate --config target.yaml` checks the
-   configuration, that the credential variables are set, and the candidate file
-   (partition sizes and fingerprint). No request is sent.
+   configuration, that the credential variables are set, and the candidates
+   (partition sizes, pending counts). No request is sent to CHT.
 2. **Look.** `cht-purge plan --config target.yaml` shows progress and the ids of
-   the next batch. No request is sent.
+   the next batch. No request is sent to CHT.
 3. **Health.** `cht-purge health --config target.yaml` shows every node, the
    application response time and error rate, the sentinel backlog, the database
    sequences and the lag of each watched index. Run it a few times at the hour
@@ -39,12 +101,43 @@ handful of batches, and only then at larger scale.
    catch-up times and application response time. Tune `batch.size` and
    `batch.pause_seconds` so that catch-up stays short and the application does
    not notice.
-7. **Steady state.** Run in a terminal multiplexer (tmux, screen) and follow
-   with `cht-purge status`. Prefer quiet hours.
+7. **Steady state.** Configure operating windows (below), then run with
+   `--max-batches unlimited` and follow with `cht-purge status`.
 
-`Ctrl+C` is safe at any time. A batch interrupted before its record was written
-is redone by the next run; documents it had already purged are then reported as
-missing.
+`Ctrl+C` is safe at any time: the run is recorded as `interrupted`. A batch
+interrupted before its outcomes were recorded is redone by the next run;
+documents it had already purged are then found missing and recorded as absent,
+never purged again.
+
+## Operating windows
+
+Set `schedule` in the configuration to limit purging to quiet hours, with a
+pace per window (see `config/example.yaml`). No batch starts outside a window. A
+batch running when its window closes finishes, index catch-up included, and the
+run stops with `window_closed`, which is a normal end, not an alert.
+`schedule.max_run_minutes` bounds a run, waiting time included
+(`max_duration_reached`).
+
+Two ways to run:
+
+- **With an external scheduler** (cron, a systemd timer): start a run at the
+  opening of each window with the default `--when-closed stop`. It ends by
+  itself when the window closes. A run started outside any window ends at
+  once, so a scheduler that fires a little early or late is harmless. Example
+  crontab line for a window opening at 20:00 on weekdays:
+
+  ```cron
+  0 20 * * 1-5  cd /srv/purge && set -a && . ./.env && set +a && cht-purge run --config document.yaml --execute --confirm-host cht.example.org --max-batches unlimited >> purge.log 2>&1
+  ```
+
+  The run lock makes overlapping starts safe: a second run of the same target
+  is refused.
+- **As a long-lived process**: `--when-closed wait` keeps the run alive; it
+  sleeps outside windows, checks health again when the next window opens, and
+  resumes by itself. Run it under a supervisor (systemd service, tmux).
+
+`cht-purge status` shows whether a window is open, when it closes, or when the
+next one opens.
 
 ## Choosing watched indexes
 
@@ -56,15 +149,49 @@ document, so a design document is watched once.
 Indexes are kept up to date in the background by CouchDB. The tool only reads
 their state; it never queries a view.
 
-## Reading the audit log
+## Reading the records in PostgreSQL
+
+Everything is in ordinary tables of the configured schema:
+
+```sql
+SET search_path TO cht_purge;
+
+-- progress per target and partition
+SELECT * FROM progress WHERE list = 'old-reports' ORDER BY target, partition;
+
+-- why candidates were skipped
+SELECT reason, count(*) FROM outcome
+WHERE list = 'old-reports' AND target = 'document' AND status = 'skipped'
+GROUP BY reason ORDER BY count(*) DESC;
+
+-- recent runs and how they ended
+SELECT run_id, mode, started_at, finished_at, batches, stop_reason, stop_detail
+FROM run WHERE list = 'old-reports' ORDER BY started_at DESC LIMIT 20;
+
+-- purge latency and index catch-up per batch
+SELECT b.batch_number, b.purged, b.purge_latency_ms, c.index_label, c.seconds
+FROM batch b JOIN batch_index_catch_up c USING (list, target, run_id, batch_number)
+WHERE b.list = 'old-reports' AND b.mode = 'execute' ORDER BY b.finished_at DESC LIMIT 50;
+
+-- every alert
+SELECT * FROM alert WHERE list = 'old-reports' ORDER BY at DESC;
+```
+
+`batch.record` holds the complete batch record as JSON, in the format described
+below; `health_snapshot.snapshot` holds the full health snapshot.
+
+## Reading the JSON Lines audit log
 
 The audit log is `<audit.directory>/<instance.name>--<name>.jsonl`: one JSON
-object per batch, appended after the batch, never rewritten.
+object per run (`"record_type": "run"`, written at its start and again at its
+end) or per batch (`"record_type": "batch"`, appended after the batch), never
+rewritten.
 
 | Field | Meaning |
 |---|---|
 | `run_id`, `mode` | The run the batch belongs to; `dry_run` or `execute`. |
-| `partition`, `batch_number`, `offset` | Where the batch sits in the candidate file. |
+| `partition`, `batch_number`, `offset` | Where the batch sits in the candidate list (`offset` only for a CSV file). |
+| `window` | The operating window the batch ran in, if a schedule is configured. |
 | `consumed` | Candidates this batch finished with. `0` means they will be retried. |
 | `started_at`, `finished_at` | UTC timestamps. |
 | `source_fingerprint` | Fingerprint of the candidate file. |
@@ -75,15 +202,16 @@ object per batch, appended after the batch, never rewritten.
 | `database_before`, `database_after` | `doc_count`, `doc_del_count`, `update_seq`, `purge_seq`. |
 | `catch_up` | Per index: caught up or not, seconds to catch up, remaining lag. |
 | `health` | Nodes, indexer tasks, probe samples, median latency, error rate, sentinel backlog. |
-| `stop` | `reason`, `detail`, `alert`; present on the last batch of a run. |
+| `stop` | `reason`, `detail`, `alert`, when the batch itself ended the run. A run's final stop is on its run record. |
 
 Useful one-liners with `jq`:
 
 ```sh
-jq -c '{batch: .batch_number, purged: (.purged|length), latency: .purge.latency_ms}' audit/*.jsonl
-jq -c 'select(.stop.alert) | {at: .finished_at, stop}' audit/*.jsonl
-jq -r '.discarded[] | select(.kind=="ineligible") | .detail' audit/*.jsonl | sort | uniq -c
-jq -c '{batch: .batch_number, catch_up: [.catch_up[] | {index, seconds}]}' audit/*.jsonl
+B='select(.record_type=="batch")'
+jq -c "$B"' | {batch: .batch_number, purged: (.purged|length), latency: .purge.latency_ms}' audit/*.jsonl
+jq -c 'select(.record_type=="run" and .stop.alert) | {at: .finished_at, stop}' audit/*.jsonl
+jq -r "$B"' | .discarded[] | select(.kind=="ineligible") | .detail' audit/*.jsonl | sort | uniq -c
+jq -c "$B"' | {batch: .batch_number, catch_up: [.catch_up[] | {index, seconds}]}' audit/*.jsonl
 ```
 
 Progress counts only `execute` records. Dry-run records are kept for reference.
@@ -93,7 +221,10 @@ Progress counts only `execute` records. Dry-run records are kept for reference.
 | Reason | What happened | What to do |
 |---|---|---|
 | `max_batches_reached` | Normal end. | Nothing. Rerun to continue. |
-| `candidates_exhausted` | Every candidate has been handled. | Done. See after the purge below. |
+| `candidates_exhausted` | No pending candidate is left (for a related target: none whose own document is done). | Done, or run the prerequisite target further. See after the purge below. |
+| `window_closed` | Normal end: no operating window is open. | Nothing. The next scheduled run, or `--when-closed wait`, continues. |
+| `max_duration_reached` | Normal end: the run reached `max_run_minutes`. | Nothing. |
+| `interrupted` | Normal end: the operator pressed `Ctrl+C`. | Rerun to continue. |
 | `purge_failed` | `_purge` returned an error or no usable response. Nothing in the batch is counted as done. | Read `purge.detail`. Check CouchDB logs and health. Rerun once understood: purged documents will show as missing, the rest are retried. |
 | `partial_purge` | Some requested revisions were not confirmed. | Usually a document changed between fetch and purge, so the revision sent was no longer a leaf. Rerun: the document is fetched again and rechecked. If it repeats for the same ids, inspect them. |
 | `index_catch_up_timeout` | A watched index did not catch up in time, before or after a purge. | Check `_active_tasks` and the index with `health`. Wait until it catches up. Raise `catch_up_timeout_seconds` only if catching up is slow but steady; lower `batch.size` or raise `pause_seconds` otherwise. If normal traffic keeps a few changes pending, set `caught_up_tolerance` slightly above that. |
@@ -105,8 +236,13 @@ Progress counts only `execute` records. Dry-run records are kept for reference.
 | `unexpected_response` | A response did not match the expected API: HTTP error, authentication failure, non-JSON body, missing field, or a candidate file that changed during the run. | Read the detail. Check credentials, URL, proxy and versions. |
 | `candidate_source_changed` | The candidate file differs from the one the progress refers to. | Restore the original file, or start a new job `name` for the new list. |
 
-A health check that fails before the first batch of a run is printed with its
-stop reason. No batch is attempted and nothing is recorded.
+A health check that fails before the first batch of a run, or after a wait for
+a window, stops the run with its reason before any batch; the run record keeps
+it, and `status` lists it among the alerts.
+
+`another run holds target ...` means a run of the same target is in progress on
+another terminal or machine. If none is, the lock was held by a process that
+has just ended; retry.
 
 ## After the purge
 
@@ -128,10 +264,14 @@ stop reason. No batch is attempted and nothing is recorded.
   CouchDB. On clusters keeping several copies of each shard, verify that the
   index catch-up check behaves as expected on a test instance first; set
   `compare_purge_seq: false` if index `purge_seq` values never match.
-- **Sequential fetches.** Each document is fetched with its own request, to get
-  every leaf revision. A batch of 100 means 100 small reads.
+- **One request per document fetch.** Each document is fetched with its own
+  request, to get every leaf revision. `batch.fetch_concurrency` runs several at
+  once; keep it low on a busy instance.
+- **Blocked related documents stay pending.** When a candidate's own document is
+  skipped, its related document stays pending and is looked at again by every
+  run of the related target.
 - **Deleted documents are skipped.** Documents whose every leaf is deleted
   (tombstones) are not purged.
-- **CSV format.** One record per line, UTF-8, no line breaks inside fields,
-  partitions contiguous.
-- **POSIX only.** The audit log lock uses `flock`.
+- **CSV candidate files.** One record per line, UTF-8, no line breaks inside
+  fields, partitions contiguous.
+- **POSIX only for JSON Lines.** The audit log lock file uses `flock`.
