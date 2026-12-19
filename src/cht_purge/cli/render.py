@@ -63,6 +63,7 @@ def batch_line(record: BatchRecord) -> str:
     discarded = f"discarded {len(record.discarded)}"
     if kinds:
         discarded += " (" + ", ".join(f"{k} {n}" for k, n in sorted(kinds.items())) + ")"
+    fetch = f", fetch {record.fetch_seconds:.1f}s" if record.fetch_seconds is not None else ""
     purge = f"purge {record.purge.status}"
     if record.purge.latency_ms is not None:
         purge += f" {record.purge.latency_ms:.0f} ms"
@@ -75,7 +76,7 @@ def batch_line(record: BatchRecord) -> str:
     window = f" [window {record.window}]" if record.window else ""
     return (
         f"batch {record.batch_number} [{_span(record)}]{window} "
-        f"requested {len(record.requested)}, purged {len(record.purged)}, {discarded} | "
+        f"requested {len(record.requested)}, purged {len(record.purged)}, {discarded}{fetch} | "
         f"{purge} | catch-up {catch_up or 'n/a'} | {_health_brief(record.health)}"
     )
 

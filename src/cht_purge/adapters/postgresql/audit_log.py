@@ -97,13 +97,14 @@ class PostgresAuditLog:
             inserted = connection.execute(
                 "INSERT INTO batch (list, target, run_id, batch_number, mode, partition,"
                 " window_name, started_at, finished_at, requested, purged, discarded, consumed,"
-                " purge_status, purge_http_status, purge_latency_ms, doc_count_before,"
-                " doc_count_after, update_seq_before, update_seq_after, purge_seq_before,"
-                " purge_seq_after, stop_reason, stop_detail, alert, record) VALUES ("
+                " purge_status, purge_http_status, purge_latency_ms, fetch_seconds,"
+                " doc_count_before, doc_count_after, update_seq_before, update_seq_after,"
+                " purge_seq_before, purge_seq_after, stop_reason, stop_detail, alert, record)"
+                " VALUES ("
                 " %(list)s, %(target)s, %(run_id)s, %(batch_number)s, %(mode)s, %(partition)s,"
                 " %(window)s, %(started_at)s, %(finished_at)s, %(requested)s, %(purged)s,"
                 " %(discarded)s, %(consumed)s, %(purge_status)s, %(http_status)s,"
-                " %(latency)s, %(doc_before)s, %(doc_after)s, %(update_before)s,"
+                " %(latency)s, %(fetch_seconds)s, %(doc_before)s, %(doc_after)s, %(update_before)s,"
                 " %(update_after)s, %(purge_before)s, %(purge_after)s, %(reason)s,"
                 " %(detail)s, %(alert)s, %(record)s) ON CONFLICT DO NOTHING RETURNING 1",
                 {
@@ -120,6 +121,7 @@ class PostgresAuditLog:
                     "purge_status": record.purge.status.value,
                     "http_status": record.purge.http_status,
                     "latency": record.purge.latency_ms,
+                    "fetch_seconds": record.fetch_seconds,
                     "doc_before": before.doc_count if before else None,
                     "doc_after": after.doc_count if after else None,
                     "update_before": before.update_seq.raw if before else None,

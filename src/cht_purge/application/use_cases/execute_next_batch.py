@@ -43,6 +43,7 @@ class _Progress:
     health: HealthSnapshot | None = None
     stop: Stop | None = None
     consumed: int = 0
+    fetch_seconds: float | None = None
 
 
 class ExecuteNextBatch:
@@ -106,6 +107,7 @@ class ExecuteNextBatch:
                 health=progress.health,
                 stop=progress.stop,
                 window=window,
+                fetch_seconds=progress.fetch_seconds,
             )
         )
         self._audit.append(record)
@@ -134,7 +136,9 @@ class ExecuteNextBatch:
         settled = prerequisite_skipped(target, candidates.candidates)
         rendered = (template.render(c) for c in ids if c not in blocked | settled)
         document_ids = list(dict.fromkeys(d for d in rendered if not is_reserved(d)))
+        fetch_started = self._clock.monotonic()
         fetched = self._store.fetch(document_ids, pace.fetch_concurrency)
+        progress.fetch_seconds = self._clock.monotonic() - fetch_started
         selection = select_for_purge(
             ids,
             template,

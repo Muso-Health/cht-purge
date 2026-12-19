@@ -64,6 +64,8 @@ def full_record(number: int = 1) -> BatchRecord:
             ),
         ),
         stop=Stop(StopReason.MAX_BATCHES_REACHED, "1 batch(es) done"),
+        window="weekday nights",
+        fetch_seconds=1.25,
     )
 
 

@@ -1,3 +1,6 @@
+import threading
+import time
+
 import httpx
 import pytest
 
@@ -6,10 +9,11 @@ from cht_purge.adapters.couchdb3 import (
     CouchDB3DocumentStore,
     CouchDB3IndexMonitor,
 )
-from cht_purge.adapters.http import JsonHttp
+from cht_purge.adapters.http import POOL_LIMITS, JsonHttp, make_client
 from cht_purge.application.ports import UnexpectedResponseError
 from cht_purge.domain.identifiers import DocumentId, Revision
 from cht_purge.domain.indexes import WatchedIndex
+from cht_purge.domain.pace import MAX_FETCH_CONCURRENCY
 
 from .fake_couch import FakeCouch, FakeLeaf
 
@@ -237,3 +241,43 @@ class TestJsonHttp:
         )
         with pytest.raises(UnexpectedResponseError, match="401"):
             JsonHttp(client).get("/_membership")
+
+
+class TestConcurrentFetch:
+    def test_runs_up_to_the_concurrency_at_once_and_never_more(self) -> None:
+        lock = threading.Lock()
+        in_flight = peak = 0
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, peak
+            with lock:
+                in_flight += 1
+                peak = max(peak, in_flight)
+            time.sleep(0.05)
+            with lock:
+                in_flight -= 1
+            doc_id = request.url.path.rsplit("/", 1)[-1]
+            return httpx.Response(200, json=[{"ok": {"_id": doc_id, "_rev": "1-x"}}])
+
+        client = make_client("http://couch", "u", "p", 5.0, httpx.MockTransport(handle))
+        store = CouchDB3DocumentStore(JsonHttp(client), "medic")
+        ids = [DocumentId(f"d{i}") for i in range(12)]
+        started = time.perf_counter()
+        fetched = store.fetch(ids, concurrency=4)
+        elapsed = time.perf_counter() - started
+        assert peak == 4
+        assert elapsed < 12 * 0.05
+        assert list(fetched) == ids
+        assert all(doc is not None for doc in fetched.values())
+
+    def test_the_connection_pool_fits_the_highest_concurrency(self) -> None:
+        assert POOL_LIMITS.max_connections is not None
+        assert POOL_LIMITS.max_keepalive_connections is not None
+        assert POOL_LIMITS.max_connections > MAX_FETCH_CONCURRENCY
+        assert POOL_LIMITS.max_keepalive_connections > MAX_FETCH_CONCURRENCY
+
+    def test_a_failed_fetch_fails_the_whole_fetch(self, couch: FakeCouch) -> None:
+        couch.overrides[("GET", "/medic/b")] = httpx.Response(500, text="boom")
+        store = CouchDB3DocumentStore(http(couch), "medic")
+        with pytest.raises(UnexpectedResponseError, match="HTTP 500"):
+            store.fetch([DocumentId("a"), DocumentId("b")], concurrency=2)

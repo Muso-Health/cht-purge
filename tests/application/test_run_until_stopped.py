@@ -327,6 +327,26 @@ class TestOutcomes:
         world.runner().execute(RunMode.DRY_RUN, max_batches=1)
         assert world.store.fetch_concurrency == [8]
 
+    def test_fetch_time_is_recorded_per_batch(self) -> None:
+        world = World()
+        world.store.before_fetch = lambda ids: world.clock.sleep(0.25 * len(ids))
+        report = world.runner().execute(RunMode.DRY_RUN, max_batches=2)
+        assert [r.fetch_seconds for r in report.records] == [0.5, 0.25]
+
+    def test_no_fetch_time_when_nothing_was_fetched(self) -> None:
+        world = World()
+        world.store.fetch_error = UnexpectedResponseError("GET /medic/a: HTTP 500")
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.records[0].fetch_seconds is None
+
+    def test_purges_run_one_at_a_time_after_the_fetch(self) -> None:
+        world = World()
+        events: list[str] = []
+        world.store.before_fetch = lambda ids: events.append("fetch")
+        world.store.before_purge = lambda request: events.append("purge")
+        world.runner().execute(RunMode.EXECUTE, max_batches=2)
+        assert events == ["fetch", "purge", "fetch", "purge"]
+
 
 class TestRunRecords:
     def test_each_run_is_recorded_with_its_stop(self) -> None:

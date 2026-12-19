@@ -10,6 +10,7 @@ import httpx
 
 from cht_purge import __version__
 from cht_purge.application.ports import UnexpectedResponseError
+from cht_purge.domain.pace import MAX_FETCH_CONCURRENCY
 
 USER_AGENT = f"cht-purge/{__version__}"
 
@@ -19,6 +20,13 @@ class JsonResponse:
     status: int
     body: object
     latency_ms: float
+
+
+POOL_LIMITS = httpx.Limits(
+    max_connections=MAX_FETCH_CONCURRENCY + 4,
+    max_keepalive_connections=MAX_FETCH_CONCURRENCY + 4,
+    keepalive_expiry=30.0,
+)
 
 
 def make_client(
@@ -34,6 +42,7 @@ def make_client(
         auth=httpx.BasicAuth(username, password),
         timeout=timeout_seconds,
         follow_redirects=False,
+        limits=POOL_LIMITS,
         headers={"Accept": "application/json", "User-Agent": USER_AGENT},
     )
 

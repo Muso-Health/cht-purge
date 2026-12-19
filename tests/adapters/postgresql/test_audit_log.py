@@ -78,10 +78,22 @@ def test_batch_details_are_queryable(audit: PostgresAuditLog, database: Database
     audit.start_run(started())
     audit.append(full_record(1))
     batch = database.connection.execute(
-        "SELECT requested, purged, discarded, purge_status, purge_latency_ms,"
-        " update_seq_before, purge_seq_after, stop_reason, alert FROM batch"
+        "SELECT requested, purged, discarded, purge_status, purge_latency_ms, fetch_seconds,"
+        " update_seq_before, purge_seq_after, stop_reason, alert, window_name FROM batch"
     ).fetchone()
-    assert batch == (3, 2, 1, "completed", 35.5, "100-abc", "6-def", "max_batches_reached", False)
+    assert batch == (
+        3,
+        2,
+        1,
+        "completed",
+        35.5,
+        1.25,
+        "100-abc",
+        "6-def",
+        "max_batches_reached",
+        False,
+        "weekday nights",
+    )
     catch_up = database.connection.execute(
         "SELECT index_label, seconds, caught_up FROM batch_index_catch_up ORDER BY index_label"
     ).fetchall()

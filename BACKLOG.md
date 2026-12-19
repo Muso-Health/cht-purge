@@ -38,9 +38,9 @@ Deliberately left out, or unresolved.
   reported. Verify on a cluster with `n > 1` that index `purge_seq` and Nouveau
   `update_seq` can be compared with the database values, or adapt the
   comparison.
-- **Bulk fetch.** Documents are fetched one request each (`open_revs=all`) to
-  get every leaf revision. Evaluate `_bulk_get` or `_all_docs` with conflicts,
-  plus deleted-leaf handling, to reduce requests.
+- **Bulk fetch.** Documents are fetched one request each (`open_revs=all`),
+  concurrently. `_bulk_get` could fetch a batch in one request, if the CHT proxy
+  passes it through and it returns every leaf; not verified.
 - **Tombstones.** Documents whose every leaf is deleted are skipped. An option
   to purge them could free more space.
 - **Compaction.** Not triggered by the tool. Could be offered as a separate,

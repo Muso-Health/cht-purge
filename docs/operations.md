@@ -265,8 +265,12 @@ has just ended; retry.
   index catch-up check behaves as expected on a test instance first; set
   `compare_purge_seq: false` if index `purge_seq` values never match.
 - **One request per document fetch.** Each document is fetched with its own
-  request, to get every leaf revision. `batch.fetch_concurrency` runs several at
-  once; keep it low on a busy instance.
+  `GET /{db}/{id}?open_revs=all` request (JSON accepted), which returns every
+  leaf revision through the CHT proxy. Requests reuse a pool of connections and
+  run `fetch_concurrency` at a time; purge requests are always sent one after
+  the other. At about 0.17 s per request from a distant client, a batch of 100
+  takes about 17 s at concurrency 1 and about 2 s at concurrency 8. The fetch
+  time of each batch is in the audit record (`fetch_seconds`).
 - **Blocked related documents stay pending.** When a candidate's own document is
   skipped, its related document stays pending and is looked at again by every
   run of the related target.

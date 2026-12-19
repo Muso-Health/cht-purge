@@ -57,6 +57,7 @@ class BatchRecord:
     health: HealthSnapshot | None
     stop: Stop | None
     window: str | None = None
+    fetch_seconds: float | None = None
 
     def __post_init__(self) -> None:
         if not 0 <= self.consumed <= len(self.requested):

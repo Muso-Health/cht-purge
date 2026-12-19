@@ -128,6 +128,7 @@ class InMemoryDocumentStore:
         self.fetch_concurrency: list[int] = []
         self.purge_calls: list[dict[DocumentId, tuple[Revision, ...]]] = []
         self.before_purge: Callable[[PurgeRequest], None] | None = None
+        self.before_fetch: Callable[[Sequence[DocumentId]], None] | None = None
         self.ignore_on_purge: set[DocumentId] = set()
         self.purge_error: UnexpectedResponseError | None = None
         self.fetch_error: UnexpectedResponseError | None = None
@@ -163,6 +164,8 @@ class InMemoryDocumentStore:
     ) -> Mapping[DocumentId, StoredDocument | None]:
         if self.fetch_error is not None:
             raise self.fetch_error
+        if self.before_fetch is not None:
+            self.before_fetch(ids)
         self.fetch_calls.append(list(ids))
         self.fetch_concurrency.append(concurrency)
         return {doc_id: self._documents.get(doc_id) for doc_id in ids}
