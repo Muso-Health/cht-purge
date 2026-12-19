@@ -55,6 +55,10 @@ class TestLag:
         assert lag.pending_changes == 0
         assert lag.purge_seq_behind == 0
 
+    def test_state_carries_optional_index_details(self) -> None:
+        state = IndexState(VIEW, 0, None, 10, size_bytes=2048, updater_running=False)
+        assert (state.size_bytes, state.updater_running) == (2048, False)
+
     def test_state_needs_a_way_to_compute_pending(self) -> None:
         with pytest.raises(ValueError, match="updates_pending or update_seq"):
             IndexState(NOUVEAU, updates_pending=None, update_seq=None, purge_seq=0)

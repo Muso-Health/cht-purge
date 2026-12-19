@@ -8,7 +8,7 @@ from enum import StrEnum
 
 from .documents import StoredDocument
 from .eligibility import EligibilityPolicy
-from .identifiers import CandidateId, DocumentId, DocumentIdTemplate, Revision
+from .identifiers import CandidateId, DocumentId, DocumentIdTemplate, Revision, is_reserved
 
 MAX_BATCH_SIZE = 100
 
@@ -29,6 +29,7 @@ class DiscardKind(StrEnum):
     DELETED = "deleted"
     INELIGIBLE = "ineligible"
     DUPLICATE = "duplicate"
+    RESERVED = "reserved"
 
 
 @dataclass(frozen=True)
@@ -63,6 +64,11 @@ def select_for_purge(
             discarded.append(Discarded(candidate, document_id, DiscardKind.DUPLICATE))
             continue
         seen.add(document_id)
+        if is_reserved(document_id):
+            discarded.append(
+                Discarded(candidate, document_id, DiscardKind.RESERVED, "reserved document id")
+            )
+            continue
         document = fetched.get(document_id)
         if document is None:
             discarded.append(Discarded(candidate, document_id, DiscardKind.MISSING))

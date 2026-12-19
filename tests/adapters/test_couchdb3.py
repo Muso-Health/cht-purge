@@ -1,0 +1,234 @@
+import httpx
+import pytest
+
+from cht_purge.adapters.couchdb3 import (
+    CouchDB3ClusterHealth,
+    CouchDB3DocumentStore,
+    CouchDB3IndexMonitor,
+)
+from cht_purge.adapters.http import JsonHttp
+from cht_purge.application.ports import UnexpectedResponseError
+from cht_purge.domain.identifiers import DocumentId, Revision
+from cht_purge.domain.indexes import WatchedIndex
+
+from .fake_couch import FakeCouch, FakeLeaf
+
+
+def http(couch: FakeCouch) -> JsonHttp:
+    return JsonHttp(couch.client())
+
+
+@pytest.fixture
+def couch() -> FakeCouch:
+    return FakeCouch(
+        documents={
+            "a": [FakeLeaf("2-a", {"type": "data_record"}), FakeLeaf("3-ad", {}, deleted=True)],
+            "b": [FakeLeaf("1-b", {"type": "data_record"}), FakeLeaf("1-bc", {"type": "x"})],
+            "gone": [FakeLeaf("2-g", {}, deleted=True)],
+        },
+        views={"medic": {"pending": 4, "purge_seq": 7, "running": True}},
+        nouveau={("medic", "contacts"): {"update_seq": 90, "purge_seq": 7}},
+    )
+
+
+class TestDocumentStore:
+    def test_database_info_comes_from_dbs_info(self, couch: FakeCouch) -> None:
+        info = CouchDB3DocumentStore(http(couch), "medic").database_info()
+        assert (info.doc_count, info.doc_del_count) == (2, 1)
+        assert info.update_seq.number == 100
+        assert info.purge_seq.number == 0
+        request = couch.requests[-1]
+        assert (request.method, request.url.path) == ("POST", "/_dbs_info")
+
+    def test_missing_database_is_unexpected(self, couch: FakeCouch) -> None:
+        with pytest.raises(UnexpectedResponseError, match="not_found"):
+            CouchDB3DocumentStore(http(couch), "nope").database_info()
+
+    def test_fetch_returns_every_leaf_including_conflicts_and_deleted(
+        self, couch: FakeCouch
+    ) -> None:
+        fetched = CouchDB3DocumentStore(http(couch), "medic").fetch(
+            [DocumentId("a"), DocumentId("b"), DocumentId("missing")]
+        )
+        a, b = fetched[DocumentId("a")], fetched[DocumentId("b")]
+        assert a is not None
+        assert b is not None
+        assert a.revisions == ("2-a", "3-ad")
+        assert [leaf.deleted for leaf in a.leaves] == [False, True]
+        assert a.leaves[0].body["type"] == "data_record"
+        assert b.revisions == ("1-b", "1-bc")
+        assert fetched[DocumentId("missing")] is None
+
+    def test_fetch_asks_for_json_open_revs(self, couch: FakeCouch) -> None:
+        CouchDB3DocumentStore(http(couch), "medic").fetch([DocumentId("a")])
+        request = couch.requests[-1]
+        assert request.url.params["open_revs"] == "all"
+        assert request.headers["accept"] == "application/json"
+
+    def test_fetch_escapes_document_ids(self, couch: FakeCouch) -> None:
+        couch.documents["a/b c"] = [FakeLeaf("1-x", {"type": "data_record"})]
+        fetched = CouchDB3DocumentStore(http(couch), "medic").fetch([DocumentId("a/b c")])
+        assert fetched[DocumentId("a/b c")] is not None
+        assert couch.requests[-1].url.raw_path.startswith(b"/medic/a%2Fb%20c")
+
+    def test_deleted_only_document_is_returned_as_deleted(self, couch: FakeCouch) -> None:
+        gone = CouchDB3DocumentStore(http(couch), "medic").fetch([DocumentId("gone")])[
+            DocumentId("gone")
+        ]
+        assert gone is not None
+        assert gone.is_deleted
+
+    def test_missing_leaf_rows_are_ignored(self, couch: FakeCouch) -> None:
+        couch.overrides[("GET", "/medic/a")] = httpx.Response(
+            200, json=[{"missing": "9-zz"}, {"ok": {"_id": "a", "_rev": "2-a", "type": "t"}}]
+        )
+        doc = CouchDB3DocumentStore(http(couch), "medic").fetch([DocumentId("a")])[DocumentId("a")]
+        assert doc is not None
+        assert doc.revisions == ("2-a",)
+
+    def test_empty_open_revs_means_missing(self, couch: FakeCouch) -> None:
+        couch.overrides[("GET", "/medic/a")] = httpx.Response(200, json=[])
+        fetched = CouchDB3DocumentStore(http(couch), "medic").fetch([DocumentId("a")])
+        assert fetched[DocumentId("a")] is None
+
+    def test_purge_sends_all_revisions_and_returns_confirmation(self, couch: FakeCouch) -> None:
+        store = CouchDB3DocumentStore(http(couch), "medic")
+        response = store.purge({DocumentId("a"): (Revision("2-a"), Revision("3-ad"))})
+        assert response.http_status == 201
+        assert response.purged == {DocumentId("a"): (Revision("2-a"), Revision("3-ad"))}
+        assert "a" not in couch.documents
+        assert couch.purge_seq == 1
+        assert response.latency_ms >= 0
+
+    def test_purge_refuses_more_than_one_hundred_ids(self, couch: FakeCouch) -> None:
+        store = CouchDB3DocumentStore(http(couch), "medic")
+        request = {DocumentId(f"d{i}"): (Revision("1-x"),) for i in range(101)}
+        with pytest.raises(ValueError, match="100"):
+            store.purge(request)
+        assert couch.requests == []
+
+    def test_purge_error_status_is_unexpected(self, couch: FakeCouch) -> None:
+        couch.overrides[("POST", "/medic/_purge")] = httpx.Response(500, json={"error": "x"})
+        with pytest.raises(UnexpectedResponseError, match="500"):
+            CouchDB3DocumentStore(http(couch), "medic").purge({DocumentId("a"): (Revision("2-a"),)})
+
+    def test_purge_without_purged_map_is_unexpected(self, couch: FakeCouch) -> None:
+        couch.overrides[("POST", "/medic/_purge")] = httpx.Response(201, json={"ok": True})
+        with pytest.raises(UnexpectedResponseError, match="purged"):
+            CouchDB3DocumentStore(http(couch), "medic").purge({DocumentId("a"): (Revision("2-a"),)})
+
+    def test_never_reads_database_root(self, couch: FakeCouch) -> None:
+        store = CouchDB3DocumentStore(http(couch), "medic")
+        store.database_info()
+        store.fetch([DocumentId("a")])
+        assert all(r.url.path != "/medic" for r in couch.requests)
+
+
+class TestIndexMonitor:
+    def test_view_state_from_design_info(self, couch: FakeCouch) -> None:
+        (state,) = CouchDB3IndexMonitor(http(couch), "medic").observe([WatchedIndex.view("medic")])
+        assert (state.updates_pending, state.update_seq, state.purge_seq) == (4, None, 7)
+        assert (state.size_bytes, state.updater_running) == (4096, True)
+        assert couch.requests[-1].url.path == "/medic/_design/medic/_info"
+
+    def test_nouveau_state_from_nouveau_info(self, couch: FakeCouch) -> None:
+        index = WatchedIndex.nouveau("medic", "contacts")
+        (state,) = CouchDB3IndexMonitor(http(couch), "medic").observe([index])
+        assert (state.updates_pending, state.update_seq, state.purge_seq) == (None, 90, 7)
+        assert state.size_bytes == 8192
+        assert couch.requests[-1].url.path == "/medic/_design/medic/_nouveau_info/contacts"
+
+    def test_nouveau_accepts_clustered_sequences(self, couch: FakeCouch) -> None:
+        couch.nouveau[("medic", "contacts")] = {"update_seq": "95-opaque", "purge_seq": "7-x"}
+        index = WatchedIndex.nouveau("medic", "contacts")
+        (state,) = CouchDB3IndexMonitor(http(couch), "medic").observe([index])
+        assert (state.update_seq, state.purge_seq) == (95, 7)
+
+    def test_unknown_design_document_is_unexpected(self, couch: FakeCouch) -> None:
+        with pytest.raises(UnexpectedResponseError, match="404"):
+            CouchDB3IndexMonitor(http(couch), "medic").observe([WatchedIndex.view("nope")])
+
+    def test_malformed_view_info_is_unexpected(self, couch: FakeCouch) -> None:
+        couch.overrides[("GET", "/medic/_design/medic/_info")] = httpx.Response(
+            200, json={"view_index": {"purge_seq": 1}}
+        )
+        with pytest.raises(UnexpectedResponseError, match="updates_pending"):
+            CouchDB3IndexMonitor(http(couch), "medic").observe([WatchedIndex.view("medic")])
+
+
+class TestClusterHealth:
+    def test_reports_every_node(self, couch: FakeCouch) -> None:
+        health = CouchDB3ClusterHealth(http(couch)).cluster_health()
+        assert health.all_nodes == ("couchdb@node1", "couchdb@node2")
+        assert [n.name for n in health.nodes] == ["couchdb@node1", "couchdb@node2"]
+        assert all(n.reachable for n in health.nodes)
+        assert health.nodes[0].run_queue == 2
+        assert health.nodes[0].memory_processes_bytes == 123456
+        assert health.missing_nodes == ()
+
+    def test_node_names_are_escaped(self, couch: FakeCouch) -> None:
+        CouchDB3ClusterHealth(http(couch)).cluster_health()
+        paths = [r.url.raw_path for r in couch.requests]
+        assert b"/_node/couchdb%40node1/_system" in paths
+
+    def test_unreachable_node_is_reported_not_raised(self, couch: FakeCouch) -> None:
+        couch.down_nodes = {"couchdb@node2"}
+        health = CouchDB3ClusterHealth(http(couch)).cluster_health()
+        assert health.missing_nodes == ("couchdb@node2",)
+
+    def test_node_missing_from_membership(self, couch: FakeCouch) -> None:
+        couch.all_nodes = ["couchdb@node1"]
+        health = CouchDB3ClusterHealth(http(couch)).cluster_health()
+        assert health.missing_nodes == ("couchdb@node2",)
+
+    def test_indexer_tasks(self, couch: FakeCouch) -> None:
+        couch.active_tasks = [
+            {
+                "type": "indexer",
+                "database": "shards/00000000-1fffffff/medic.1700000000",
+                "design_document": "_design/medic",
+                "progress": 10,
+                "changes_done": 100,
+                "total_changes": 1000,
+            },
+            {"type": "replication", "source": "x"},
+        ]
+        health = CouchDB3ClusterHealth(http(couch)).cluster_health()
+        (task,) = health.indexer_tasks
+        assert (task.design_document, task.total_changes, task.progress) == (
+            "_design/medic",
+            1000,
+            10,
+        )
+
+    def test_membership_failure_is_unexpected(self, couch: FakeCouch) -> None:
+        couch.overrides[("GET", "/_membership")] = httpx.Response(503, text="down")
+        with pytest.raises(UnexpectedResponseError, match="503"):
+            CouchDB3ClusterHealth(http(couch)).cluster_health()
+
+
+class TestJsonHttp:
+    def test_non_json_body_is_unexpected(self, couch: FakeCouch) -> None:
+        with pytest.raises(UnexpectedResponseError, match="JSON"):
+            http(couch).get("/medic")
+
+    def test_transport_error_is_unexpected(self) -> None:
+        def fail(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("connection refused", request=request)
+
+        client = httpx.Client(base_url="https://x.example", transport=httpx.MockTransport(fail))
+        with pytest.raises(UnexpectedResponseError, match="connection refused"):
+            JsonHttp(client).get("/_membership")
+
+    def test_errors_never_contain_credentials(self, couch: FakeCouch) -> None:
+        couch.overrides[("GET", "/_membership")] = httpx.Response(500, text="boom")
+        with pytest.raises(UnexpectedResponseError) as caught:
+            http(couch).get("/_membership")
+        assert "s3cret" not in str(caught.value)
+
+    def test_wrong_credentials_are_unexpected(self, couch: FakeCouch) -> None:
+        client = httpx.Client(
+            base_url="https://cht.example.org", auth=("x", "y"), transport=couch.transport()
+        )
+        with pytest.raises(UnexpectedResponseError, match="401"):
+            JsonHttp(client).get("/_membership")

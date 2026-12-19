@@ -1,0 +1,239 @@
+"""A mocked CouchDB 3.x reached through the CHT API proxy, built from the documented API facts.
+
+Facts encoded here:
+- basic auth on every request;
+- GET /{db} is not passed through as CouchDB JSON; database info comes from POST /_dbs_info;
+- purge_seq and update_seq are "<number>-<opaque>";
+- POST /{db}/_purge accepts at most 100 ids;
+- GET /{db}/_design/{ddoc}/_info and GET /{db}/_design/{ddoc}/_nouveau_info/{index};
+- GET /_active_tasks, /_membership, /_node/{node}/_system, /api/v2/monitoring.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import unquote
+
+import httpx
+
+USER, PASSWORD = "purger", "s3cret"
+BASE_URL = "https://cht.example.org"
+
+
+@dataclass
+class FakeLeaf:
+    rev: str
+    body: dict[str, Any]
+    deleted: bool = False
+
+
+@dataclass
+class FakeCouch:
+    database: str = "medic"
+    documents: dict[str, list[FakeLeaf]] = field(default_factory=dict)
+    update_seq: int = 100
+    purge_seq: int = 0
+    views: dict[str, dict[str, Any]] = field(default_factory=dict)
+    nouveau: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+    all_nodes: list[str] = field(default_factory=lambda: ["couchdb@node1", "couchdb@node2"])
+    cluster_nodes: list[str] = field(default_factory=lambda: ["couchdb@node1", "couchdb@node2"])
+    down_nodes: set[str] = field(default_factory=set)
+    active_tasks: list[dict[str, Any]] = field(default_factory=list)
+    monitoring: dict[str, Any] = field(
+        default_factory=lambda: {
+            "version": {"app": "5.3.3", "node": "v20", "couchdb": "3.5.3"},
+            "sentinel": {"backlog": 3},
+        }
+    )
+    overrides: dict[tuple[str, str], httpx.Response] = field(default_factory=dict)
+    purge_ignores: set[str] = field(default_factory=set)
+    requests: list[httpx.Request] = field(default_factory=list)
+
+    def transport(self) -> httpx.MockTransport:
+        return httpx.MockTransport(self.handle)
+
+    def client(self) -> httpx.Client:
+        return httpx.Client(
+            base_url=BASE_URL,
+            auth=(USER, PASSWORD),
+            transport=self.transport(),
+            headers={"Accept": "application/json"},
+        )
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        expected = "Basic " + base64.b64encode(f"{USER}:{PASSWORD}".encode()).decode()
+        if request.headers.get("authorization") != expected:
+            return httpx.Response(401, json={"error": "unauthorized"})
+        path = request.url.raw_path.decode().split("?")[0]
+        override = self.overrides.get((request.method, path))
+        if override is not None:
+            return override
+        parts = [unquote(p) for p in path.strip("/").split("/")]
+        return self._route(request, parts)
+
+    def _route(self, request: httpx.Request, parts: list[str]) -> httpx.Response:
+        method = request.method
+        if method == "POST" and parts == ["_dbs_info"]:
+            return self._dbs_info(json.loads(request.content))
+        if method == "GET" and parts == ["_membership"]:
+            return httpx.Response(
+                200, json={"all_nodes": self.all_nodes, "cluster_nodes": self.cluster_nodes}
+            )
+        if method == "GET" and len(parts) == 3 and parts[0] == "_node" and parts[2] == "_system":
+            return self._system(parts[1])
+        if method == "GET" and parts == ["_active_tasks"]:
+            return httpx.Response(200, json=self.active_tasks)
+        if method == "GET" and parts == ["api", "v2", "monitoring"]:
+            return httpx.Response(200, json=self.monitoring)
+        if method == "GET" and parts == ["api", "info"]:
+            return httpx.Response(200, json={"version": "5.3.3"})
+        if parts[0] != self.database:
+            return httpx.Response(
+                404, json={"error": "not_found", "reason": "Database does not exist."}
+            )
+        if method == "GET" and len(parts) == 1:
+            return httpx.Response(
+                200, text="<html>CHT</html>", headers={"content-type": "text/html"}
+            )
+        if method == "POST" and parts[1:] == ["_purge"]:
+            return self._purge(json.loads(request.content))
+        if method == "GET" and len(parts) == 4 and parts[1] == "_design" and parts[3] == "_info":
+            return self._view_info(parts[2])
+        if (
+            method == "GET"
+            and len(parts) == 5
+            and parts[1] == "_design"
+            and parts[3] == "_nouveau_info"
+        ):
+            return self._nouveau_info(parts[2], parts[4])
+        if method == "GET" and len(parts) == 2:
+            return self._open_revs(request, parts[1])
+        return httpx.Response(404, json={"error": "not_found"})
+
+    def _dbs_info(self, body: dict[str, Any]) -> httpx.Response:
+        rows = []
+        for key in body["keys"]:
+            if key != self.database:
+                rows.append({"key": key, "error": "not_found"})
+                continue
+            live = sum(
+                1 for leaves in self.documents.values() if any(not leaf.deleted for leaf in leaves)
+            )
+            rows.append(
+                {
+                    "key": key,
+                    "info": {
+                        "db_name": key,
+                        "doc_count": live,
+                        "doc_del_count": len(self.documents) - live,
+                        "update_seq": f"{self.update_seq}-g1AAAAJbeJzLYWBg",
+                        "purge_seq": f"{self.purge_seq}-g1AAAAJbeJzLYWBg",
+                        "sizes": {"file": 1, "external": 1, "active": 1},
+                        "cluster": {"q": 8, "n": 1, "w": 1, "r": 1},
+                    },
+                }
+            )
+        return httpx.Response(200, json=rows)
+
+    def _open_revs(self, request: httpx.Request, doc_id: str) -> httpx.Response:
+        if request.url.params.get("open_revs") != "all":
+            return httpx.Response(400, json={"error": "bad_request"})
+        if request.headers.get("accept") != "application/json":
+            return httpx.Response(
+                200, text="--multipart", headers={"content-type": "multipart/mixed"}
+            )
+        leaves = self.documents.get(doc_id)
+        if leaves is None:
+            return httpx.Response(404, json={"error": "not_found", "reason": "missing"})
+        rows = []
+        for leaf in leaves:
+            doc = {"_id": doc_id, "_rev": leaf.rev, **leaf.body}
+            if leaf.deleted:
+                doc = {"_id": doc_id, "_rev": leaf.rev, "_deleted": True}
+            rows.append({"ok": doc})
+        return httpx.Response(200, json=rows)
+
+    def _purge(self, body: dict[str, list[str]]) -> httpx.Response:
+        if len(body) > 100:
+            return httpx.Response(
+                400,
+                json={"error": "bad_request", "reason": "Exceeded maximum number of documents."},
+            )
+        purged: dict[str, list[str]] = {}
+        for doc_id, revs in body.items():
+            leaves = self.documents.get(doc_id, [])
+            if doc_id in self.purge_ignores:
+                purged[doc_id] = []
+                continue
+            removed = [r for r in revs if any(leaf.rev == r for leaf in leaves)]
+            remaining = [leaf for leaf in leaves if leaf.rev not in removed]
+            if remaining:
+                self.documents[doc_id] = remaining
+            else:
+                self.documents.pop(doc_id, None)
+            purged[doc_id] = removed
+        self.purge_seq += 1
+        return httpx.Response(201, json={"purge_seq": None, "purged": purged})
+
+    def _view_info(self, ddoc: str) -> httpx.Response:
+        if ddoc not in self.views:
+            return httpx.Response(404, json={"error": "not_found", "reason": "missing"})
+        state = self.views[ddoc]
+        return httpx.Response(
+            200,
+            json={
+                "name": ddoc,
+                "view_index": {
+                    "updates_pending": {
+                        "minimum": state["pending"],
+                        "preferred": state["pending"],
+                        "total": state["pending"],
+                    },
+                    "waiting_commit": False,
+                    "waiting_clients": 0,
+                    "updater_running": state.get("running", False),
+                    "update_seq": self.update_seq - state["pending"],
+                    "purge_seq": state["purge_seq"],
+                    "sizes": {"file": 4096, "external": 10, "active": 2048},
+                    "signature": "abc",
+                    "language": "javascript",
+                    "compact_running": False,
+                },
+            },
+        )
+
+    def _nouveau_info(self, ddoc: str, index: str) -> httpx.Response:
+        state = self.nouveau.get((ddoc, index))
+        if state is None:
+            return httpx.Response(404, json={"error": "not_found"})
+        return httpx.Response(
+            200,
+            json={
+                "name": f"_design/{ddoc}/{index}",
+                "search_index": {
+                    "update_seq": state["update_seq"],
+                    "purge_seq": state["purge_seq"],
+                    "num_docs": 42,
+                    "disk_size": 8192,
+                },
+            },
+        )
+
+    def _system(self, node: str) -> httpx.Response:
+        if node in self.down_nodes or node not in self.all_nodes:
+            return httpx.Response(500, json={"error": "nodedown"})
+        return httpx.Response(
+            200,
+            json={
+                "uptime": 1000,
+                "memory": {"processes": 123456, "binary": 1},
+                "run_queue": 2,
+                "process_count": 900,
+                "process_limit": 262144,
+                "message_queues": {},
+            },
+        )

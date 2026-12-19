@@ -74,6 +74,16 @@ class TestSelectForPurge:
         selection = select_for_purge([CandidateId("x")], IDENTITY, {}, POLICY)
         assert selection.discarded[0].kind is DiscardKind.MISSING
 
+    def test_reserved_ids_are_never_purged(self) -> None:
+        design = StoredDocument(
+            DocumentId("_design/medic"), (Leaf(Revision("1-a"), False, {"type": "data_record"}),)
+        )
+        fetched = {DocumentId("_design/medic"): design}
+        template = DocumentIdTemplate("_design/{candidate_id}")
+        selection = select_for_purge([CandidateId("medic")], template, fetched, POLICY)
+        assert selection.to_purge == ()
+        assert selection.discarded[0].kind is DiscardKind.RESERVED
+
     def test_duplicate_candidates_are_purged_once(self) -> None:
         fetched = {DocumentId("a"): doc("a", {"type": "data_record"})}
         selection = select_for_purge(

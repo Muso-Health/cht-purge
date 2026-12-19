@@ -17,7 +17,7 @@ from cht_purge.application.settings import PurgeSettings
 from cht_purge.domain.audit import BatchRecord, IndexCatchUp, PurgeOutcome
 from cht_purge.domain.batch import Discarded, PurgeStatus, select_for_purge, verify_purge
 from cht_purge.domain.health import HealthSnapshot, assess_health
-from cht_purge.domain.identifiers import CandidateId, DocumentId
+from cht_purge.domain.identifiers import CandidateId, DocumentId, is_reserved
 from cht_purge.domain.indexes import DatabaseInfo
 from cht_purge.domain.run import BatchPosition, PurgeRun, RunMode
 from cht_purge.domain.stop import Stop, StopReason
@@ -117,7 +117,8 @@ class ExecuteNextBatch:
             return
 
         template = self._settings.document_id_template
-        document_ids = list(dict.fromkeys(template.render(c) for c in candidates))
+        rendered = (template.render(c) for c in candidates)
+        document_ids = list(dict.fromkeys(d for d in rendered if not is_reserved(d)))
         fetched = self._store.fetch(document_ids)
         selection = select_for_purge(candidates, template, fetched, self._settings.policy)
         progress.discarded = selection.discarded

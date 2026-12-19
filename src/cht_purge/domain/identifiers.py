@@ -14,6 +14,11 @@ Revision = NewType("Revision", str)
 PLACEHOLDER = "candidate_id"
 
 
+def is_reserved(document_id: str) -> bool:
+    """Ids starting with ``_`` (design and local documents) are never purged."""
+    return document_id.startswith("_")
+
+
 @dataclass(frozen=True)
 class DocumentIdTemplate:
     """Maps a candidate id to the id of the document to purge, e.g. ``{candidate_id}-info``."""

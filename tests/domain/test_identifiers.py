@@ -1,6 +1,11 @@
 import pytest
 
-from cht_purge.domain.identifiers import CandidateId, DocumentIdTemplate, SequenceNumber
+from cht_purge.domain.identifiers import (
+    CandidateId,
+    DocumentIdTemplate,
+    SequenceNumber,
+    is_reserved,
+)
 
 
 class TestDocumentIdTemplate:
@@ -36,3 +41,9 @@ class TestSequenceNumber:
     def test_rejects_malformed_values(self, value: object) -> None:
         with pytest.raises(ValueError, match="sequence"):
             SequenceNumber.parse(value)
+
+
+def test_reserved_ids() -> None:
+    assert is_reserved("_design/medic")
+    assert is_reserved("_local/x")
+    assert not is_reserved("abc_def")

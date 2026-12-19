@@ -62,6 +62,8 @@ class IndexState:
     updates_pending: int | None
     update_seq: int | None
     purge_seq: int
+    size_bytes: int | None = None
+    updater_running: bool | None = None
 
     def __post_init__(self) -> None:
         if self.updates_pending is None and self.update_seq is None:
