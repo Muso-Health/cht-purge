@@ -1,3 +1,101 @@
 # cht-purge
 
-Work in progress.
+Permanently remove selected documents from the CouchDB database of a
+[Community Health Toolkit](https://communityhealthtoolkit.org) (CHT) instance,
+in small, monitored, resumable batches that leave the running application
+unaffected.
+
+You give it a list of candidate document ids and an eligibility policy. It
+checks every candidate against the policy, purges the eligible ones through the
+CouchDB `_purge` API, waits for every watched index to catch up, checks the
+health of the cluster and of the application, writes an audit record, pauses,
+and does it again. It stops at the first sign of trouble.
+
+## Why `_purge` and not delete
+
+Deleting a CouchDB document does not remove it. It writes a new revision, a
+*tombstone*, which stays in the database, in every index and in every replica
+forever. Old data that has been deleted still takes disk space, still has to be
+indexed, and still replicates.
+
+`_purge` removes the document and all its revisions from the database, as if it
+had never existed. Indexes drop it the next time they update. Replication does
+not carry a purge to other databases or to devices: it applies to one database.
+That makes purging the right tool for reducing the size of a large database,
+and the reason it has to be done carefully:
+
+- it cannot be undone, so the tool purges only what the policy allows and keeps
+  a record of every id;
+- every purge makes every index of the database do some work, so the tool
+  purges in small batches and waits for the indexes before going on;
+- CouchDB keeps a limited history of purges per shard, and an index that falls
+  too far behind rebuilds from scratch, so the tool never lets an index fall
+  more than one batch behind.
+
+## Safety model
+
+- **Dry run by default.** Without `--execute`, every step runs except the purge
+  itself, which is reported as skipped.
+- **Explicit target.** A real purge needs `--execute` and `--confirm-host`
+  equal to the host name of the configured instance.
+- **Short runs.** `--max-batches` defaults to 1. A batch holds at most 100
+  documents.
+- **Strict eligibility.** A document is purged only if every rule holds for every
+  live leaf revision, conflicts included. Missing, deleted, ineligible, duplicate
+  and reserved (`_design/`, `_local/`) ids are skipped and recorded with the reason.
+- **All revisions.** Every leaf revision is purged. The response must confirm
+  each one, or the run stops.
+- **Indexes first.** Before each purge, every watched index must have caught up
+  with the database. After it, the tool waits until they have caught up again.
+- **Stop on any doubt.** The run stops when a purge fails or is partial, when an
+  index does not catch up in time or shows the backlog of a full rebuild, when the
+  application is slow or failing, when a cluster node is missing, or on any
+  unexpected response.
+- **Resumable.** Progress is recorded after every batch. A rerun continues after
+  the last recorded batch, never purges twice, never counts twice, and refuses to
+  start if the candidate file has changed.
+- **One run at a time.** The audit log is locked for the duration of a run.
+
+## Quick start
+
+Requires Python 3.12 and a CouchDB admin account on the instance.
+
+```sh
+python3.12 -m venv .venv
+.venv/bin/pip install -e .
+```
+
+1. Export the candidate ids to a CSV file with a header row, for example
+   `uuid,partition`. Rows of a partition must be next to each other.
+2. Copy `config/example.yaml`, then set the instance, database, candidate file,
+   eligibility rules and watched indexes. Every key is documented in the
+   example.
+3. Put the credentials in the environment variables the configuration names
+   (see `.env.example`).
+4. Check, look, then try:
+
+```sh
+cht-purge validate --config my-target.yaml    # configuration, credentials, candidate file
+cht-purge plan     --config my-target.yaml    # progress and the next batch (offline)
+cht-purge health   --config my-target.yaml    # read-only health snapshot
+cht-purge run      --config my-target.yaml    # dry run of one batch
+cht-purge run      --config my-target.yaml --execute --confirm-host cht.example.org
+cht-purge status   --config my-target.yaml    # progress, rate, estimated completion, alerts
+```
+
+Exit codes: `0` normal stop, `1` configuration or usage error, `2` the run
+stopped on an alert or the health check failed, `130` interrupted.
+
+Read [docs/operations.md](docs/operations.md) before the first real purge.
+
+## Documentation
+
+- [docs/architecture.md](docs/architecture.md): layers, ports, invariants.
+- [docs/operations.md](docs/operations.md): running a pilot, reading the audit
+  log, reacting to each stop reason, known limits.
+- [CONTRIBUTING.md](CONTRIBUTING.md): development setup and conventions.
+- [BACKLOG.md](BACKLOG.md): what is deliberately left out or unresolved.
+
+## Licence
+
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

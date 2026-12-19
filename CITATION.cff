@@ -1,0 +1,16 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: "cht-purge"
+abstract: >-
+  Permanently remove selected documents from a Community Health Toolkit
+  CouchDB in small, monitored, resumable batches.
+authors:
+  - name: "Muso"
+version: "0.1.0"
+license: Apache-2.0
+keywords:
+  - Community Health Toolkit
+  - CouchDB
+  - purge
+  - data retention
