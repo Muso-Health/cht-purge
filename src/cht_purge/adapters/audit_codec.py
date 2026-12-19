@@ -1,6 +1,7 @@
 """JSON representation of audit records (schema version 2; version 1 batch lines are read too).
 
-Derived values (median latency, error rate, alert flag) are written for readers and ignored on read.
+Derived values (median latency, error rate, alert flag, run end) are written for readers and
+ignored on read.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from cht_purge.domain.health import (
 from cht_purge.domain.identifiers import CandidateId, DocumentId, SequenceNumber
 from cht_purge.domain.indexes import DatabaseInfo, IndexKind, WatchedIndex
 from cht_purge.domain.run import RunMode
-from cht_purge.domain.stop import Stop, StopReason
+from cht_purge.domain.stop import Stop, StopReason, run_end
 
 SCHEMA_VERSION = 2
 READABLE_VERSIONS = {1, 2}
@@ -101,6 +102,7 @@ def encode_run(run: RunRecord) -> dict[str, Any]:
         "source_fingerprint": run.source_fingerprint,
         "finished_at": run.finished_at.isoformat() if run.finished_at else None,
         "stop": _encode_stop(run.stop),
+        "end": run_end(run.stop).value if run.finished_at else None,
         "batches": run.batches,
     }
 

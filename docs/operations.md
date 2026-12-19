@@ -307,10 +307,10 @@ gcloud logging read --project $P --freshness 1d \
   --format 'table(timestamp, jsonPayload.end, jsonPayload.stop_reason, jsonPayload.purged)'
 ```
 
-An execution succeeds on exit code `0` (a clean stop). An alarm (`2`) or an
-error (`1`) fails the execution, so the platform reports it; set an alert on
-failed executions of the job. Exit code `3` (finished: nothing left) also shows
-as a failed execution: pause the scheduler then
+An execution succeeds on exit code `0`, for every normal ending: finished
+(nothing left) or a clean stop. An alarm (`2`) or an error (`1`) fails the
+execution, so the platform reports it; set an alert on failed executions of the
+job. When the `run_stopped` event says `"end": "finished"`, pause the scheduler
 (`gcloud scheduler jobs pause <name> --location $R`).
 
 If the task timeout kills a run mid-batch, outcomes already recorded stand; the
@@ -406,7 +406,7 @@ Progress counts only `execute` records. Dry-run records are kept for reference.
 | Reason | What happened | What to do |
 |---|---|---|
 | `max_batches_reached` | Normal end. | Nothing. Rerun to continue. |
-| `candidates_exhausted` | No pending candidate is left (for a related target: none whose own document is done). Exit code `3`. | Done, or run the prerequisite target further. Pause any scheduler. See after the purge below. |
+| `candidates_exhausted` | No pending candidate is left (for a related target: none whose own document is done). Exit code `0`, run end `finished`. | Done, or run the prerequisite target further. Pause any scheduler. See after the purge below. |
 | `window_closed` | Normal end: no operating window is open. | Nothing. The next scheduled run, or `--when-closed wait`, continues. |
 | `max_duration_reached` | Normal end: the run reached `max_run_minutes`. | Nothing. |
 | `interrupted` | Normal end: the operator pressed `Ctrl+C`. | Rerun to continue. |

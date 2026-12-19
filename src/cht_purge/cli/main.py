@@ -33,14 +33,12 @@ from .config import (
 from .output import LogFormat, Output, make_output
 
 EXIT_OK = 0
-"""A clean stop: batch limit, window closed or maximum duration; the next run resumes."""
+"""Every normal ending: finished, or a clean stop; the run end says which."""
 EXIT_ERROR = 1
 EXIT_ALERT = 2
-EXIT_FINISHED = 3
-"""Nothing left to purge for this target."""
 EXIT_INTERRUPTED = 130
 
-_EXIT_OF_END = {RunEnd.STOPPED: EXIT_OK, RunEnd.FINISHED: EXIT_FINISHED, RunEnd.ALARM: EXIT_ALERT}
+_EXIT_OF_END = {RunEnd.STOPPED: EXIT_OK, RunEnd.FINISHED: EXIT_OK, RunEnd.ALARM: EXIT_ALERT}
 
 
 def _batch_limit(value: str) -> int | None:

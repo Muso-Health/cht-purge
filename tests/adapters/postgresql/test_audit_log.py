@@ -134,3 +134,21 @@ def test_other_targets_are_not_blocked(
         other = PostgresAuditLog(other_connection, LIST, "info")
         with audit.exclusive(), other.exclusive():
             pass
+
+
+@pytest.mark.parametrize(
+    ("stop", "end"),
+    [
+        (Stop(StopReason.CANDIDATES_EXHAUSTED, ""), "finished"),
+        (Stop(StopReason.WINDOW_CLOSED, ""), "stopped"),
+        (Stop(StopReason.NODE_MISSING, "couchdb@b"), "alarm"),
+    ],
+)
+def test_the_run_table_shows_how_each_run_ended(
+    audit: PostgresAuditLog, database: Database, stop: Stop, end: str
+) -> None:
+    run = started()
+    audit.start_run(run)
+    assert database.connection.execute("SELECT run_end FROM run").fetchone() == (None,)
+    audit.finish_run(dataclasses.replace(run, finished_at=run.started_at, stop=stop))
+    assert database.connection.execute("SELECT run_end FROM run").fetchone() == (end,)

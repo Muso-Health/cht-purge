@@ -227,7 +227,9 @@ adapters and runs one use case per command. Its output is either text for a
 terminal, or one JSON event per line with `severity`, `message` and `event`
 (one `batch` event per batch, one `run_stopped` event per run, `error` events on
 standard error), for log collectors. The exit code follows the run end:
-`0` stopped, `3` finished, `2` alarm; `1` is a configuration or usage error.
+`0` for finished and stopped alike, `2` for an alarm; `1` is a configuration or
+usage error. The run end itself is in the `run_stopped` event and in the run
+record.
 
 ## Configuration
 

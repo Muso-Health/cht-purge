@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from cht_purge.cli.main import EXIT_ALERT, EXIT_ERROR, EXIT_FINISHED, EXIT_OK
+from cht_purge.cli.main import EXIT_ALERT, EXIT_ERROR, EXIT_OK
 from tests.adapters.fake_couch import PASSWORD
 from tests.cli.test_main import Cli
 
@@ -32,9 +32,7 @@ class TestJsonLogs:
         assert all({"severity", "message", "event"} <= set(e) for e in lines)
 
     def test_one_event_per_batch_and_one_per_stop(self, cli: Cli) -> None:
-        assert cli("run", *EXECUTE, "--max-batches", "10", "--log-format", "json") == (
-            EXIT_FINISHED
-        )
+        assert cli("run", *EXECUTE, "--max-batches", "10", "--log-format", "json") == (EXIT_OK)
         batches = of_kind(cli, "batch")
         assert [b["batch"]["batch_number"] for b in batches] == [1, 2, 3]
         assert batches[0]["batch"]["purged"] == ["a", "b"]
@@ -43,7 +41,7 @@ class TestJsonLogs:
         (stop,) = of_kind(cli, "run_stopped")
         assert stop["end"] == "finished"
         assert stop["stop_reason"] == "candidates_exhausted"
-        assert stop["exit_code"] == EXIT_FINISHED
+        assert stop["exit_code"] == EXIT_OK
         assert stop["batches"] == 3
         assert stop["purged"] == 3
         assert stop["mode"] == "execute"
@@ -77,6 +75,13 @@ class TestJsonLogs:
 
 
 class TestExitCodes:
-    def test_finished_clean_stop_and_alarm_are_distinct(self) -> None:
-        assert len({EXIT_OK, EXIT_FINISHED, EXIT_ALERT, EXIT_ERROR}) == 4
+    def test_every_normal_ending_exits_zero_and_stays_distinguishable(self, cli: Cli) -> None:
+        assert cli("run", *EXECUTE, "--log-format", "json") == EXIT_OK
+        assert of_kind(cli, "run_stopped")[-1]["end"] == "stopped"
+        assert cli("run", *EXECUTE, "--max-batches", "9", "--log-format", "json") == EXIT_OK
+        assert of_kind(cli, "run_stopped")[-1]["end"] == "finished"
+        assert [r["end"] for r in cli.runs() if r["finished_at"]] == ["stopped", "finished"]
+
+    def test_alarm_and_error_are_distinct_non_zero_codes(self) -> None:
         assert EXIT_OK == 0
+        assert len({EXIT_OK, EXIT_ALERT, EXIT_ERROR}) == 3

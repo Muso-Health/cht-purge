@@ -110,11 +110,10 @@ stop), for log collectors.
 
 | Exit code | Meaning |
 |---|---|
-| `0` | Clean stop: batch limit, window closed or maximum duration. The next run resumes. |
-| `3` | Finished: nothing left to purge for this target. |
+| `0` | A normal ending: finished (nothing left to purge), or a clean stop (batch limit, window closed, maximum duration). The `run_stopped` log event and the run record say which (`end`). |
 | `2` | Alarm: the run stopped on an alert, or the health check failed. |
 | `1` | Configuration, usage or record-keeping error. |
-| `130` | Interrupted by the operator. |
+| `130` | Interrupted by the operator (`Ctrl+C`). |
 
 ## On Google Cloud
 
