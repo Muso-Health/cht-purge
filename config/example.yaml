@@ -29,6 +29,9 @@ instance:
   allow_insecure_http: false
 
 target:
+  # Name under which outcomes of this target are recorded. A configuration for
+  # related documents uses another name and "requires" this one.
+  name: document
   # Database to purge from.
   database: medic
   # How a candidate id becomes a document id. "{candidate_id}" is replaced by
@@ -36,6 +39,10 @@ target:
   # database: medic-sentinel in a second configuration for related documents.
   # Ids starting with "_" (design and local documents) are never purged.
   document_id_template: "{candidate_id}"
+  # Optional: only process a candidate once the named target recorded its own
+  # document as purged or absent. Needs a candidate source that keeps outcomes
+  # (postgresql). Example for related documents: requires: document
+  # requires: document
 
 eligibility:
   # A document is purged only if every rule holds for every live (non-deleted)
@@ -68,10 +75,49 @@ candidates:
   delimiter: ","
 
 batch:
+  # Default pace, used when no schedule is configured and by windows that do
+  # not set their own.
   # Documents per batch, between 1 and 100 (the default _purge limit).
   size: 50
   # Pause after each batch, in seconds.
   pause_seconds: 30
+  # Documents fetched in parallel while checking eligibility (1 to 32).
+  fetch_concurrency: 1
+
+# Optional. Without a schedule, batches may start at any time.
+# With one, no batch starts outside a window. A batch running when its window
+# closes finishes, including index catch-up, then the run stops cleanly
+# (stop reason window_closed), or waits for the next window with
+# "run --when-closed wait".
+schedule:
+  # IANA time zone in which windows and exclusions are read.
+  time_zone: UTC
+  # Optional: a run stops after this many minutes (stop reason
+  # max_duration_reached), waiting time included.
+  max_run_minutes: 480
+  # Weekly windows. Days: mon..sun or monday..sunday. Hours: HH:MM-HH:MM, local
+  # time; an end at or before the start runs into the next day ("00:00-00:00"
+  # is the whole day). Where windows overlap, the first one listed applies.
+  # Each window may set its own pace; keys left out come from "batch".
+  windows:
+    - name: night
+      days: [mon, tue, wed, thu, fri]
+      hours: "20:00-06:00"
+      batch:
+        size: 100
+        pause_seconds: 10
+        fetch_concurrency: 4
+    - name: weekend
+      days: [sat, sun]
+      hours: "00:00-00:00"
+  # Exclusions override windows: a single date, an inclusive date range, or a
+  # recurring weekly slot.
+  exclusions:
+    - date: 2027-01-01
+    - from: 2026-12-24
+      to: 2026-12-26
+    - days: [sun]
+      hours: "01:00-03:00"
 
 indexes:
   # Design documents whose view index must catch up after each batch (bare

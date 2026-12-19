@@ -219,3 +219,39 @@ def test_password_never_appears_in_any_output(cli: Cli) -> None:
     audit_text = (cli.tmp_path / "audit" / "example--old-reports.jsonl").read_text()
     assert PASSWORD not in cli.output
     assert PASSWORD not in audit_text
+
+
+def schedule(hours: str) -> dict[str, Any]:
+    days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+    return {
+        "time_zone": "UTC",
+        "windows": [{"name": "morning", "days": days, "hours": hours, "batch": {"size": 1}}],
+    }
+
+
+class TestOperatingWindows:
+    def test_run_outside_a_window_stops_normally(self, cli: Cli) -> None:
+        cli.data["schedule"] = schedule("10:00-11:00")
+        assert cli("run", "--execute", "--confirm-host", "cht.example.org") == EXIT_OK
+        assert "stopped: window_closed (next window opens at 2026-03-01T10:00:00+00:00)" in (
+            cli.output
+        )
+        assert cli.couch.purge_requests() == []
+
+    def test_wait_for_the_window(self, cli: Cli) -> None:
+        cli.data["schedule"] = schedule("10:00-11:00")
+        args = ("run", "--execute", "--confirm-host", "cht.example.org", "--when-closed", "wait")
+        assert cli(*args) == EXIT_OK
+        assert "waiting for the next window at 2026-03-01T10:00:00+00:00" in cli.output
+        assert len(cli.couch.purge_requests()) == 1
+        assert cli.audit()[0]["window"] == "morning"
+        assert "[window morning]" in cli.output
+
+    def test_status_shows_the_window(self, cli: Cli) -> None:
+        cli.data["schedule"] = schedule("08:00-10:00")
+        assert cli("status") == EXIT_OK
+        assert "window: open (morning), closes at 2026-03-01T10:00:00+00:00" in cli.output
+
+    def test_status_without_schedule(self, cli: Cli) -> None:
+        assert cli("status") == EXIT_OK
+        assert "window: always open (no schedule configured)" in cli.output

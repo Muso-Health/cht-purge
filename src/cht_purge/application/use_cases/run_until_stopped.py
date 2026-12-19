@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 
 from cht_purge.application.ports import (
     AuditLog,
@@ -14,11 +15,21 @@ from cht_purge.application.settings import PurgeSettings
 from cht_purge.domain.audit import BatchRecord, RunRecord
 from cht_purge.domain.candidates import CandidateSlice
 from cht_purge.domain.run import CandidateSourceChangedError, PurgeRun, RunMode
+from cht_purge.domain.schedule import WaitUntil, WhenClosed, gate
 from cht_purge.domain.stop import Stop, StopReason
 
 from .check_health import CheckHealth, HealthReport
 from .execute_next_batch import ExecuteNextBatch
 from .plan_run import PlanRun
+
+MAX_SLEEP_SECONDS = 600.0
+
+
+@dataclass(frozen=True)
+class _Hooks:
+    when_closed: WhenClosed
+    on_batch: Callable[[BatchRecord], None] | None
+    on_wait: Callable[[datetime], None] | None
 
 
 @dataclass(frozen=True)
@@ -31,7 +42,8 @@ class RunReport:
 
 
 class RunUntilStopped:
-    """Hold the target, check health, then run batches with a pause between them until a stop."""
+    """Hold the target, then run batches inside operating windows, with a health check before the
+    first batch and after every wait, and a pause between batches, until a stop."""
 
     def __init__(
         self,
@@ -56,6 +68,9 @@ class RunUntilStopped:
         mode: RunMode,
         max_batches: int | None,
         on_batch: Callable[[BatchRecord], None] | None = None,
+        *,
+        when_closed: WhenClosed = WhenClosed.STOP,
+        on_wait: Callable[[datetime], None] | None = None,
     ) -> RunReport:
         with self._audit.exclusive():
             try:
@@ -74,7 +89,7 @@ class RunUntilStopped:
             self._audit.start_run(started)
             records: list[BatchRecord] = []
             try:
-                preflight = self._loop(run, records, on_batch)
+                preflight = self._loop(run, records, _Hooks(when_closed, on_batch, on_wait))
             except KeyboardInterrupt:
                 run.halt(Stop(StopReason.INTERRUPTED, "interrupted by the operator"))
                 self._finish(started, run)
@@ -83,29 +98,50 @@ class RunUntilStopped:
             return RunReport(run.run_id, mode, tuple(records), run.stop, preflight)
 
     def _loop(
-        self,
-        run: PurgeRun,
-        records: list[BatchRecord],
-        on_batch: Callable[[BatchRecord], None] | None,
+        self, run: PurgeRun, records: list[BatchRecord], hooks: _Hooks
     ) -> HealthReport | None:
-        pace = self._settings.pace
+        settings = self._settings
+        deadline = None
+        if settings.max_run_seconds is not None:
+            deadline = self._clock.now() + timedelta(seconds=settings.max_run_seconds)
         preflight: HealthReport | None = None
+        last_preflight: HealthReport | None = None
         while run.stop is None:
-            candidates = self._next(run, pace.batch_size.value)
+            decision = gate(
+                settings.schedule,
+                settings.pace,
+                self._clock.now(),
+                deadline,
+                when_closed=hooks.when_closed,
+            )
+            if isinstance(decision, Stop):
+                run.halt(decision)
+                break
+            if isinstance(decision, WaitUntil):
+                if hooks.on_wait is not None:
+                    hooks.on_wait(decision.moment)
+                self._sleep_until(decision.moment)
+                preflight = None
+                continue
+            candidates = self._next(run, decision.pace.batch_size.value)
             if candidates is None:
                 break
             if preflight is None:
-                preflight = self._check_health.execute()
+                preflight = last_preflight = self._check_health.execute()
                 if not preflight.healthy:
                     run.halt(preflight.stops[0])
                     break
-            record = self._execute_batch.execute(run, candidates, pace)
+            record = self._execute_batch.execute(run, candidates, decision.pace, decision.window)
             records.append(record)
-            if on_batch is not None:
-                on_batch(record)
+            if hooks.on_batch is not None:
+                hooks.on_batch(record)
             if run.stop is None:
-                self._clock.sleep(pace.pause_seconds)
-        return preflight
+                self._clock.sleep(decision.pace.pause_seconds)
+        return last_preflight
+
+    def _sleep_until(self, moment: datetime) -> None:
+        while (remaining := (moment - self._clock.now()).total_seconds()) > 0:
+            self._clock.sleep(min(remaining, MAX_SLEEP_SECONDS))
 
     def _next(self, run: PurgeRun, limit: int) -> CandidateSlice | None:
         try:

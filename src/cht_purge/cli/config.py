@@ -5,11 +5,12 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, tzinfo
 from functools import partial
 from pathlib import Path
 from typing import Any, ClassVar
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 
@@ -27,6 +28,16 @@ from cht_purge.domain.health import HealthThresholds
 from cht_purge.domain.identifiers import DocumentIdTemplate
 from cht_purge.domain.indexes import CatchUpPolicy, WatchedIndex
 from cht_purge.domain.pace import MAX_FETCH_CONCURRENCY, Pace
+from cht_purge.domain.schedule import (
+    DateExclusion,
+    DateRangeExclusion,
+    Exclusion,
+    RecurringExclusion,
+    Schedule,
+    TimeRange,
+    Weekday,
+    Window,
+)
 from cht_purge.domain.targets import Target
 
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -366,12 +377,121 @@ def _target(root: _Section) -> Target | None:
     )
 
 
-def _pace(section: _Section, where: str) -> Pace | None:
-    size = section.integer("size", low=1, high=MAX_BATCH_SIZE)
-    pause = section.number("pause_seconds", 30.0)
-    concurrency = section.integer("fetch_concurrency", 1, low=1, high=MAX_FETCH_CONCURRENCY)
+def _pace(section: _Section, where: str, base: Pace | None = None) -> Pace | None:
+    size = section.integer(
+        "size", base.batch_size.value if base else _MISSING, low=1, high=MAX_BATCH_SIZE
+    )
+    pause = section.number("pause_seconds", base.pause_seconds if base else 30.0)
+    concurrency = section.integer(
+        "fetch_concurrency",
+        base.fetch_concurrency if base else 1,
+        low=1,
+        high=MAX_FETCH_CONCURRENCY,
+    )
     section.finish()
     return _guard(section.errors, where, lambda: Pace(BatchSize(size), pause, concurrency))
+
+
+_DAYS = {
+    **{day.name.lower(): day for day in Weekday},
+    **{day.name.lower()[:3]: day for day in Weekday},
+}
+
+
+def _days(section: _Section) -> frozenset[Weekday]:
+    days: set[Weekday] = set()
+    for name in section.strings("days"):
+        day = _DAYS.get(name.strip().lower())
+        if day is None:
+            section.error("days", f"{name!r} is not a day (mon, tue, ... or monday, tuesday, ...)")
+        else:
+            days.add(day)
+    return frozenset(days)
+
+
+def _hours(section: _Section) -> TimeRange | None:
+    text = section.text("hours")
+    return _guard(section.errors, section.where("hours"), lambda: TimeRange.parse(text))
+
+
+def _day(section: _Section, key: str) -> date | None:
+    value = section.raw(key)
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            pass
+    if value is not _MISSING:
+        section.error(key, "must be a date (YYYY-MM-DD)")
+    return None
+
+
+def _window(item: _Section, base: Pace) -> Window | None:
+    name = item.text("name", pattern=SAFE_NAME)
+    days = _days(item)
+    hours = _hours(item)
+    pace = _pace(item.section("batch", required=False), item.where("batch"), base)
+    item.finish()
+    if hours is None or pace is None:
+        return None
+    return _guard(item.errors, item.path, lambda: Window(name, days, hours, pace))
+
+
+def _exclusion(item: _Section) -> Exclusion | None:
+    exclusion: Exclusion | None = None
+    if item.raw("date", None) is not None:
+        day = _day(item, "date")
+        exclusion = DateExclusion(day) if day else None
+    elif item.raw("from", None) is not None:
+        first, last = _day(item, "from"), _day(item, "to")
+        if first and last:
+            exclusion = _guard(item.errors, item.path, lambda: DateRangeExclusion(first, last))
+    elif item.raw("days", None) is not None:
+        days, hours = _days(item), _hours(item)
+        if hours is not None:
+            exclusion = _guard(item.errors, item.path, lambda: RecurringExclusion(days, hours))
+    else:
+        item.errors.append(f"{item.path}: needs 'date', 'from' and 'to', or 'days' and 'hours'")
+    item.finish()
+    return exclusion
+
+
+@dataclass(frozen=True)
+class _ScheduleOptions:
+    schedule: Schedule | None
+    max_run_seconds: float | None
+
+
+def _schedule(root: _Section, base: Pace | None) -> _ScheduleOptions:
+    if root.raw("schedule", None) is None:
+        return _ScheduleOptions(None, None)
+    section = root.section("schedule")
+    zone_name = section.text("time_zone")
+    zone: tzinfo | None = None
+    try:
+        zone = ZoneInfo(zone_name) if zone_name else None
+    except (ZoneInfoNotFoundError, ValueError):
+        section.error("time_zone", f"unknown time zone {zone_name!r}")
+    minutes = section.raw("max_run_minutes", None)
+    max_run = section.number("max_run_minutes", positive=True) if minutes is not None else None
+    items = section.items("windows")
+    if not items:
+        section.error("windows", "at least one window is required")
+    windows = [_window(item, base) for item in items] if base else []
+    exclusions = [_exclusion(item) for item in section.items("exclusions")]
+    section.finish()
+    if zone is None or None in windows or None in exclusions:
+        return _ScheduleOptions(None, None)
+    return _ScheduleOptions(
+        Schedule(
+            zone,
+            tuple(w for w in windows if w is not None),
+            tuple(e for e in exclusions if e is not None),
+        ),
+        max_run * 60 if max_run is not None else None,
+    )
 
 
 def _candidates(root: _Section, base_dir: Path) -> CsvCandidatesConfig:
@@ -448,6 +568,7 @@ def parse_config(data: object, base_dir: Path) -> Config:
     policy = _policy(root)
     candidates = _candidates(root, base_dir)
     pace = _pace(root.section("batch"), "batch")
+    schedule = _schedule(root, pace)
     if target is not None and target.requires is not None and candidates.kind == "csv":
         errors.append("target.requires: needs a candidate source that keeps outcomes (postgresql)")
     index_options = _index_options(root)
@@ -489,6 +610,8 @@ def parse_config(data: object, base_dir: Path) -> Config:
             poll_interval_seconds=index_options.poll_interval_seconds,
             catch_up_timeout_seconds=index_options.catch_up_timeout_seconds,
             health=thresholds,
+            schedule=schedule.schedule,
+            max_run_seconds=schedule.max_run_seconds,
         ),
     )
     if settings is None:

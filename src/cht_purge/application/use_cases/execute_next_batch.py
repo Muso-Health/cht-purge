@@ -68,7 +68,13 @@ class ExecuteNextBatch:
         self._clock = clock
         self._settings = settings
 
-    def execute(self, run: PurgeRun, candidates: CandidateSlice, pace: Pace) -> BatchRecord:
+    def execute(
+        self,
+        run: PurgeRun,
+        candidates: CandidateSlice,
+        pace: Pace,
+        window: str | None = None,
+    ) -> BatchRecord:
         if len(candidates.candidates) > pace.batch_size.value:
             raise ValueError("the slice is larger than the batch size")
         number = run.begin(candidates)
@@ -99,6 +105,7 @@ class ExecuteNextBatch:
                 catch_up=progress.catch_up,
                 health=progress.health,
                 stop=progress.stop,
+                window=window,
             )
         )
         self._audit.append(record)

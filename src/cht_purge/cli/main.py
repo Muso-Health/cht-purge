@@ -18,6 +18,7 @@ from cht_purge.adapters.jsonl_audit import AuditLogError
 from cht_purge.adapters.system_clock import SystemClock
 from cht_purge.application.ports import AuditLogBusyError, Clock
 from cht_purge.domain.run import RunMode
+from cht_purge.domain.schedule import WhenClosed
 
 from . import composition, render
 from .config import Config, ConfigError, load_config, read_credentials
@@ -68,6 +69,13 @@ def _parser() -> argparse.ArgumentParser:
         type=_batch_limit,
         default=1,
         help="stop after this many batches, or 'unlimited' (default 1)",
+    )
+    run.add_argument(
+        "--when-closed",
+        choices=[w.value for w in WhenClosed],
+        default=WhenClosed.STOP.value,
+        help="outside operating windows: stop (default, for an external scheduler) "
+        "or wait for the next window",
     )
     return parser
 
@@ -129,14 +137,14 @@ def _validate(context: _Context) -> int:
 
 def _plan(context: _Context) -> int:
     preview = composition.plan_run(context.config, context.clock).preview()
-    status = composition.report_status(context.config).execute()
+    status = composition.report_status(context.config, context.clock).execute()
     for line in render.preview(preview, status):
         context.say(line)
     return EXIT_OK
 
 
 def _status(context: _Context) -> int:
-    for line in render.status(composition.report_status(context.config).execute()):
+    for line in render.status(composition.report_status(context.config, context.clock).execute()):
         context.say(line)
     return EXIT_OK
 
@@ -173,7 +181,11 @@ def _run(context: _Context) -> int:
     with composition.remote(config, context.environ, context.transport) as ports:
         runner = composition.run_until_stopped(config, ports, context.clock)
         report = runner.execute(
-            mode, args.max_batches, on_batch=lambda record: say(render.batch_line(record))
+            mode,
+            args.max_batches,
+            on_batch=lambda record: say(render.batch_line(record)),
+            when_closed=WhenClosed(args.when_closed),
+            on_wait=lambda moment: say(render.waiting_line(moment)),
         )
     for line in render.run_summary(report):
         say(line)

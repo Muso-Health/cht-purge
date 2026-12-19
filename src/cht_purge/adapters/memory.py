@@ -241,12 +241,14 @@ class InMemoryClusterHealth:
         self.unreachable = unreachable
         self.indexer_tasks = indexer_tasks
         self.error: UnexpectedResponseError | None = None
+        self.calls = 0
 
     @classmethod
     def healthy(cls, nodes: tuple[str, ...]) -> InMemoryClusterHealth:
         return cls(cluster_nodes=nodes, all_nodes=nodes)
 
     def cluster_health(self) -> ClusterHealth:
+        self.calls += 1
         if self.error is not None:
             raise self.error
         return ClusterHealth(
@@ -271,12 +273,14 @@ class InMemoryApplicationHealth:
         self.sentinel_backlog = sentinel_backlog
         self.version = version
         self.error: UnexpectedResponseError | None = None
+        self.calls = 0
 
     @classmethod
     def healthy(cls) -> InMemoryApplicationHealth:
         return cls((ProbeSample("/api/info", 50.0, ok=True, detail="200"),))
 
     def application_health(self) -> ApplicationHealth:
+        self.calls += 1
         if self.error is not None:
             raise self.error
         return ApplicationHealth(self.samples, self.sentinel_backlog, self.version)

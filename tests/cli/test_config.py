@@ -1,6 +1,7 @@
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -10,6 +11,13 @@ from cht_purge.domain.eligibility import DateBefore, DateFormat, FieldEquals, Fi
 from cht_purge.domain.identifiers import DocumentIdTemplate
 from cht_purge.domain.indexes import WatchedIndex
 from cht_purge.domain.pace import Pace
+from cht_purge.domain.schedule import (
+    DateExclusion,
+    DateRangeExclusion,
+    RecurringExclusion,
+    TimeRange,
+    Weekday,
+)
 from cht_purge.domain.targets import Target
 
 from .sample_config import config_data, write_config
@@ -189,3 +197,98 @@ class TestCredentials:
         config = load(tmp_path, config_data())
         with pytest.raises(ConfigError, match="PURGE_PASS is not set"):
             read_credentials(config.instance, {"PURGE_USER": "u"})
+
+
+SCHEDULE = {
+    "time_zone": "Europe/Paris",
+    "max_run_minutes": 360,
+    "windows": [
+        {
+            "name": "night",
+            "days": ["mon", "tue", "wed", "thu", "friday"],
+            "hours": "22:00-06:00",
+            "batch": {"size": 100, "pause_seconds": 5, "fetch_concurrency": 8},
+        },
+        {"name": "weekend", "days": ["sat", "sun"], "hours": "08:00-18:00"},
+    ],
+    "exclusions": [
+        {"date": date(2026, 12, 25)},
+        {"from": "2026-12-28", "to": "2026-12-31"},
+        {"days": ["sun"], "hours": "01:00-03:00"},
+    ],
+}
+
+
+class TestSchedule:
+    def test_windows_exclusions_and_pace(self, tmp_path: Path) -> None:
+        settings = load(tmp_path, config_data(schedule=SCHEDULE)).settings
+        schedule = settings.schedule
+        assert schedule is not None
+        assert schedule.zone == ZoneInfo("Europe/Paris")
+        night, weekend = schedule.windows
+        assert night.days == frozenset(Weekday(d) for d in range(5))
+        assert night.hours == TimeRange(time(22), time(6))
+        assert night.pace == Pace(BatchSize(100), 5.0, 8)
+        assert weekend.pace == settings.pace
+        assert schedule.exclusions == (
+            DateExclusion(date(2026, 12, 25)),
+            DateRangeExclusion(date(2026, 12, 28), date(2026, 12, 31)),
+            RecurringExclusion(frozenset({Weekday.SUNDAY}), TimeRange(time(1), time(3))),
+        )
+        assert settings.max_run_seconds == 360 * 60
+
+    def test_window_pace_keys_fall_back_to_the_batch_section(self, tmp_path: Path) -> None:
+        schedule = {
+            "time_zone": "UTC",
+            "windows": [
+                {"name": "w", "days": ["mon"], "hours": "01:00-02:00", "batch": {"size": 7}}
+            ],
+        }
+        loaded = load(tmp_path, config_data(schedule=schedule)).settings.schedule
+        assert loaded is not None
+        assert loaded.windows[0].pace == Pace(BatchSize(7), 30.0, 1)
+
+    def test_no_schedule_means_always_open(self, tmp_path: Path) -> None:
+        settings = load(tmp_path, config_data()).settings
+        assert settings.schedule is None
+        assert settings.max_run_seconds is None
+
+    @pytest.mark.parametrize(
+        ("change", "where"),
+        [
+            ({"time_zone": "Mars/Olympus"}, "schedule.time_zone"),
+            ({"windows": []}, "schedule.windows"),
+            ({"max_run_minutes": 0}, "schedule.max_run_minutes"),
+        ],
+    )
+    def test_invalid_schedule(self, tmp_path: Path, change: dict[str, Any], where: str) -> None:
+        assert where in errors_of(tmp_path, config_data(schedule={**SCHEDULE, **change}))
+
+    @pytest.mark.parametrize(
+        ("window", "where"),
+        [
+            ({"name": "w", "days": ["someday"], "hours": "01:00-02:00"}, "windows[0].days"),
+            ({"name": "w", "days": ["mon"], "hours": "1h-2h"}, "windows[0].hours"),
+            (
+                {"name": "w", "days": ["mon"], "hours": "01:00-02:00", "batch": {"size": 101}},
+                "windows[0].batch.size",
+            ),
+        ],
+    )
+    def test_invalid_window(self, tmp_path: Path, window: dict[str, Any], where: str) -> None:
+        schedule = {"time_zone": "UTC", "windows": [window]}
+        assert where in errors_of(tmp_path, config_data(schedule=schedule))
+
+    def test_invalid_exclusions(self, tmp_path: Path) -> None:
+        schedule = {
+            **SCHEDULE,
+            "exclusions": [
+                {"from": "2026-12-31", "to": "2026-12-01"},
+                {"date": "tomorrow"},
+                {"x": 1},
+            ],
+        }
+        message = errors_of(tmp_path, config_data(schedule=schedule))
+        assert "schedule.exclusions[0]" in message
+        assert "schedule.exclusions[1].date" in message
+        assert "schedule.exclusions[2]" in message

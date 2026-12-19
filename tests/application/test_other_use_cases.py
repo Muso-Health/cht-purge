@@ -1,11 +1,16 @@
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 from cht_purge.application.ports import UnexpectedResponseError
+from cht_purge.domain.batch import BatchSize
 from cht_purge.domain.health import ProbeSample
+from cht_purge.domain.pace import Pace
 from cht_purge.domain.run import RunMode
+from cht_purge.domain.schedule import Schedule, TimeRange, Weekday, Window
 from cht_purge.domain.stop import StopReason
 
-from .world import VIEW, World, eligible
+from .world import VIEW, World, eligible, settings
+
+PACE = Pace(BatchSize(10), 5.0, 1)
 
 
 class TestPlanRun:
@@ -101,3 +106,14 @@ class TestReportStatus:
         world.runner().execute(RunMode.EXECUTE, max_batches=1)
         world.source.fingerprint_value = "other"
         assert not world.status().execute().source_matches_checkpoint
+
+    def test_shows_the_current_window(self) -> None:
+        night = Window("night", frozenset(Weekday), TimeRange.parse("22:00-06:00"), PACE)
+        world = World(config=settings(schedule=Schedule(UTC, (night,))))
+        window = world.status().execute().window
+        assert window is not None
+        assert not window.open
+        assert window.next_opens_at == datetime(2026, 3, 1, 22, tzinfo=UTC)
+
+    def test_no_window_without_schedule(self) -> None:
+        assert World().status().execute().window is None

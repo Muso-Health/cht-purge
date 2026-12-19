@@ -49,8 +49,8 @@ def plan_run(config: Config, clock: Clock) -> PlanRun:
     return PlanRun(candidate_source(config), audit_log(config), clock, config.settings)
 
 
-def report_status(config: Config) -> ReportStatus:
-    return ReportStatus(candidate_source(config), audit_log(config), config.settings)
+def report_status(config: Config, clock: Clock) -> ReportStatus:
+    return ReportStatus(candidate_source(config), audit_log(config), clock, config.settings)
 
 
 @dataclass(frozen=True)

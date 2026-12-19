@@ -74,6 +74,7 @@ def encode(record: BatchRecord) -> dict[str, Any]:
         ],
         "health": _encode_health(record.health),
         "stop": _encode_stop(record.stop),
+        "window": record.window,
     }
 
 
@@ -225,6 +226,7 @@ def decode(data: dict[str, Any]) -> BatchRecord:
         ),
         health=_decode_health(data["health"]),
         stop=_decode_stop(data["stop"]),
+        window=data.get("window"),
     )
 
 

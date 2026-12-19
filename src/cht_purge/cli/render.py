@@ -9,6 +9,7 @@ from cht_purge.application.use_cases import HealthReport, Preview, RunReport, St
 from cht_purge.domain.audit import BatchRecord
 from cht_purge.domain.health import HealthSnapshot
 from cht_purge.domain.run import RunMode
+from cht_purge.domain.schedule import WindowState
 from cht_purge.domain.stop import Stop
 
 from .config import Config
@@ -67,11 +68,26 @@ def batch_line(record: BatchRecord) -> str:
         f"{c.index.label} {c.seconds:.1f}s" if c.seconds is not None else f"{c.index.label} LATE"
         for c in record.catch_up
     )
+    window = f" [window {record.window}]" if record.window else ""
     return (
-        f"batch {record.batch_number} [{_span(record)}] "
+        f"batch {record.batch_number} [{_span(record)}]{window} "
         f"requested {len(record.requested)}, purged {len(record.purged)}, {discarded} | "
         f"{purge} | catch-up {catch_up or 'n/a'} | {_health_brief(record.health)}"
     )
+
+
+def waiting_line(moment: datetime) -> str:
+    return f"outside operating windows; waiting for the next window at {_when(moment)}"
+
+
+def window_line(state: WindowState | None) -> str:
+    if state is None:
+        return "window: always open (no schedule configured)"
+    if state.window is not None:
+        return f"window: open ({state.window.name}), closes at {_when(state.closes_at)}"
+    if state.next_opens_at is None:
+        return "window: closed, no window opens again"
+    return f"window: closed, next opens at {_when(state.next_opens_at)}"
 
 
 def run_summary(report: RunReport) -> list[str]:
@@ -166,6 +182,7 @@ def status(report: StatusReport) -> list[str]:
             f"{p.pending:>10} {p.percent:>6.1f}%"
         )
     lines.append(f"total pending: {summary.total_pending}")
+    lines.append(window_line(report.window))
     if not report.source_matches_checkpoint:
         lines.append("WARNING: the candidate list differs from the one recorded progress refers to")
     if summary.rate is not None:

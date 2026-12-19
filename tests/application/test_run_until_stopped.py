@@ -1,14 +1,18 @@
 from collections.abc import Mapping
+from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 
 from cht_purge.application.ports import UnexpectedResponseError
+from cht_purge.application.settings import PurgeSettings
 from cht_purge.domain.batch import BatchSize, DiscardKind, PurgeStatus
 from cht_purge.domain.health import ProbeSample
 from cht_purge.domain.identifiers import CandidateId, DocumentId, Revision
 from cht_purge.domain.outcomes import OutcomeStatus
 from cht_purge.domain.pace import Pace
 from cht_purge.domain.run import RunMode
+from cht_purge.domain.schedule import Schedule, TimeRange, Weekday, WhenClosed, Window
 from cht_purge.domain.stop import StopReason
 
 from .world import INFO, NOUVEAU, VIEW, World, eligible, ineligible, settings
@@ -366,3 +370,83 @@ def test_reports_each_batch_as_it_finishes() -> None:
         RunMode.DRY_RUN, max_batches=2, on_batch=lambda r: seen.append(r.batch_number)
     )
     assert seen == [r.batch_number for r in report.records] == [1, 2]
+
+
+EVERY_DAY = frozenset(Weekday)
+FAST = Pace(BatchSize(1), 60.0, 2)
+
+
+def window(hours: str, pace: Pace = FAST, name: str = "morning") -> Window:
+    return Window(name, EVERY_DAY, TimeRange.parse(hours), pace)
+
+
+def windowed(*windows: Window, **overrides: Any) -> PurgeSettings:
+    return settings(schedule=Schedule(UTC, windows), **overrides)
+
+
+class TestOperatingWindows:
+    def test_no_batch_starts_outside_a_window(self) -> None:
+        world = World(config=windowed(window("10:00-11:00")))
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=None)
+        assert report.records == ()
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.WINDOW_CLOSED
+        assert not report.stop.reason.is_alert
+        assert world.store.fetch_calls == []
+        assert world.cluster.calls == 0
+
+    def test_batches_follow_the_pace_of_the_open_window(self) -> None:
+        world = World(config=windowed(window("08:00-12:00")))
+        report = world.runner().execute(RunMode.DRY_RUN, max_batches=2)
+        assert [r.requested for r in report.records] == [("a",), ("b",)]
+        assert [r.window for r in report.records] == ["morning", "morning"]
+        assert world.store.fetch_concurrency == [2, 2]
+        assert world.clock.sleeps.count(60.0) == 1
+
+    def test_a_closing_window_lets_the_batch_finish_then_stops(self) -> None:
+        world = World(config=windowed(window("08:00-09:01")))
+        report = world.runner().execute(RunMode.DRY_RUN, max_batches=None)
+        assert len(report.records) == 1
+        assert report.records[0].stop is None
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.WINDOW_CLOSED
+        last_run = world.audit.last_run()
+        assert last_run is not None
+        assert last_run.stop == report.stop
+
+    def test_waits_for_the_next_window_and_checks_health_again(self) -> None:
+        world = World(config=windowed(window("10:00-11:00")))
+        report = world.runner().execute(RunMode.DRY_RUN, max_batches=1, when_closed=WhenClosed.WAIT)
+        assert len(report.records) == 1
+        assert report.records[0].started_at == datetime(2026, 3, 1, 10, 0, tzinfo=UTC)
+        assert sum(world.clock.sleeps) >= 3600
+        assert max(world.clock.sleeps) <= 600
+
+    def test_health_is_checked_again_after_a_wait(self) -> None:
+        world = World(config=windowed(window("09:00-09:01"), window("10:00-11:00", name="b")))
+        report = world.runner().execute(
+            RunMode.DRY_RUN, max_batches=None, when_closed=WhenClosed.WAIT
+        )
+        assert [r.window for r in report.records] == ["morning", "b", "b", "b", "b"]
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.CANDIDATES_EXHAUSTED
+        batches, preflights = 5, 2
+        assert world.application.calls == batches + preflights
+
+    def test_max_duration_stops_the_run(self) -> None:
+        world = World(config=settings(max_run_seconds=20.0))
+        report = world.runner().execute(RunMode.DRY_RUN, max_batches=None)
+        assert len(report.records) == 1
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.MAX_DURATION_REACHED
+        assert not report.stop.reason.is_alert
+
+    def test_waiting_never_outlasts_the_maximum_duration(self) -> None:
+        world = World(config=windowed(window("10:00-11:00"), max_run_seconds=600.0))
+        report = world.runner().execute(
+            RunMode.DRY_RUN, max_batches=None, when_closed=WhenClosed.WAIT
+        )
+        assert report.records == ()
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.MAX_DURATION_REACHED
+        assert world.clock.sleeps == []

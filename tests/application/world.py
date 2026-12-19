@@ -120,4 +120,4 @@ class World:
         )
 
     def status(self) -> ReportStatus:
-        return ReportStatus(self.source, self.audit, self.config)
+        return ReportStatus(self.source, self.audit, self.clock, self.config)
