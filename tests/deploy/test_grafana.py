@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 import yaml
+from tools import grafana_dashboard
 
 from tests.adapters.postgresql.test_reporting_views import (
     REPORTING_VIEWS,
@@ -300,3 +301,16 @@ class TestPreview:
         assert services["grafana"]["image"].endswith("grafana/grafana-oss:10.0.13}")
         assert "ssl=on" in services["postgres"]["command"]
         assert services["postgres"]["tmpfs"] == ["/var/lib/postgresql/data"]
+
+
+def test_the_committed_dashboard_is_what_the_generator_produces() -> None:
+    committed = (ROOT / "dashboards" / "cht-purge.json").read_text(encoding="utf-8")
+    assert committed == grafana_dashboard.rendered(), "run make grafana-dashboard"
+
+
+def test_the_generator_check_mode(tmp_path: Path) -> None:
+    stale = tmp_path / "dashboard.json"
+    stale.write_text("{}\n", encoding="utf-8")
+    assert grafana_dashboard.main(["--output", str(stale), "--check"]) == 1
+    assert grafana_dashboard.main(["--output", str(stale)]) == 0
+    assert grafana_dashboard.main(["--output", str(stale), "--check"]) == 0

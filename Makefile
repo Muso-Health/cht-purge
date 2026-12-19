@@ -9,18 +9,18 @@ TEST_GCS_URL ?= http://127.0.0.1:$(GCS_PORT)
 
 .PHONY: install format lint typecheck test test-pg pg-up pg-down gcs-up gcs-down test-all check \
 	lock image \
-	grafana-preview grafana-preview-down
+	grafana-dashboard grafana-preview grafana-preview-down
 
 install:
 	$(PY) -m pip install -e '.[dev]'
 
 format:
-	$(PY) -m ruff format src tests
-	$(PY) -m ruff check --fix src tests
+	$(PY) -m ruff format src tests tools
+	$(PY) -m ruff check --fix src tests tools
 
 lint:
-	$(PY) -m ruff format --check src tests
-	$(PY) -m ruff check src tests
+	$(PY) -m ruff format --check src tests tools
+	$(PY) -m ruff check src tests tools
 	.venv/bin/shellcheck release.sh deploy/grafana/preview/preview.sh
 
 typecheck:
@@ -55,6 +55,10 @@ test-all:
 		CHT_PURGE_TEST_GCS_URL=$(TEST_GCS_URL) CHT_PURGE_REQUIRE_GCS=1 $(PY) -m pytest -q
 
 check: lint typecheck test
+
+# Regenerate deploy/grafana/dashboards/cht-purge.json from tools/grafana_dashboard.py.
+grafana-dashboard:
+	$(PY) -m tools.grafana_dashboard
 
 # Local look at the Grafana dashboard with synthetic data (needs Docker). Never for production.
 grafana-preview:
