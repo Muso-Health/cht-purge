@@ -1,3 +1,5 @@
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -12,13 +14,21 @@ from cht_purge.adapters.postgresql import (
     PostgresCandidateSource,
     RecordKeepingError,
 )
-from cht_purge.application.ports import CandidateFilesError, UnexpectedResponseError
+from cht_purge.application.ports import (
+    CandidateFilesError,
+    CandidateImportBusyError,
+    UnexpectedResponseError,
+)
 from cht_purge.application.use_cases import ImportCandidates, ImportRequest
 from cht_purge.domain.candidate_files import (
     CandidateFields,
+    CandidateFile,
+    ImportResult,
+    ImportSummary,
     MalformedCandidateError,
     PartitionCount,
 )
+from cht_purge.domain.candidates import Candidate
 from cht_purge.domain.identifiers import CandidateId, DocumentIdTemplate
 from cht_purge.domain.outcomes import Outcome, OutcomeStatus
 from cht_purge.domain.targets import Target
@@ -64,12 +74,20 @@ class TestImport:
     ) -> None:
         path = write(tmp_path, ROWS)
         load(database, tmp_path)
-        imported = load_csv(database, LIST, path, FakeClock(AT))
-        assert (imported.new, imported.known) == (0, 5)
+        again = load_csv(database, LIST, path, FakeClock(AT))
+        assert again.earlier
+        assert (again.rows, again.new) == (5, 5)
+        write(tmp_path, ROWS + "f,f1,2020\n")
+        changed = load_csv(database, LIST, path, FakeClock(AT))
+        assert (changed.earlier, changed.new, changed.known) == (False, 1, 5)
         imports = database.connection.execute(
             "SELECT rows_inserted, source FROM candidate_import ORDER BY id"
         ).fetchall()
-        assert imports == [(5, str(path)), (0, str(path))]
+        assert imports == [(5, str(path)), (1, str(path))]
+        runs = database.connection.execute(
+            "SELECT files_loaded, files_earlier, result FROM candidate_import_run ORDER BY id"
+        ).fetchall()
+        assert runs == [(1, 0, "loaded"), (0, 1, "loaded"), (1, 0, "loaded")]
 
     def test_refuses_contradictions_within_the_file(
         self, database: Database, tmp_path: Path
@@ -105,7 +123,7 @@ class TestImport:
         )
         loader = PostgresCandidateLoader(database, FakeClock(AT))
         request = ImportRequest(LIST, str(path), CandidateFields("uuid", "form", "reported_year"))
-        (imported,) = ImportCandidates(LocalCandidateFiles(), loader).execute(request)
+        (imported,) = ImportCandidates(LocalCandidateFiles(), loader).execute(request).files
         assert imported.partitions == (PartitionCount("2018", 2, 2, 0),)
 
     def test_known_candidates_count_per_partition(self, database: Database, tmp_path: Path) -> None:
@@ -125,6 +143,129 @@ class TestImport:
     def test_missing_file(self, database: Database, tmp_path: Path) -> None:
         with pytest.raises(CandidateFilesError, match="no such file"):
             load_csv(database, LIST, tmp_path / "none.csv", FakeClock(AT))
+
+
+def export(tmp_path: Path, files: dict[str, str]) -> Path:
+    for name, text in files.items():
+        path = tmp_path / "export" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return tmp_path / "export"
+
+
+EXPORT = {
+    "2018/part-0.json": '{"id":"a","partition":2018}\n{"id":"b","partition":2018}\n',
+    "2018/part-1.json": "",
+    "2019/part-0.json": '{"id":"c","partition":"2019"}\n',
+}
+
+
+class _Rows:
+    def __init__(self, candidates: tuple[Candidate, ...]) -> None:
+        self._candidates = candidates
+
+    def __iter__(self) -> Iterator[Candidate]:
+        return iter(self._candidates)
+
+    @property
+    def sha256(self) -> str:
+        return "0" * 64
+
+
+@contextmanager
+def rows(*candidates: Candidate) -> Iterator[_Rows]:
+    yield _Rows(candidates)
+
+
+class TestImportRuns:
+    def run(self, database: Database, location: Path, expected: int | None = None) -> ImportSummary:
+        loader = PostgresCandidateLoader(database, FakeClock(AT))
+        request = ImportRequest(LIST, str(location), expected_rows=expected)
+        return ImportCandidates(LocalCandidateFiles(), loader).execute(request)
+
+    def test_records_the_run_its_files_and_their_partitions(
+        self, database: Database, tmp_path: Path
+    ) -> None:
+        summary = self.run(database, export(tmp_path, EXPORT), expected=3)
+        assert summary.result is ImportResult.MATCHED
+        run = database.connection.execute(
+            "SELECT source, expected_rows, files_listed, files_empty, files_earlier, files_loaded,"
+            " source_rows, rows_read, rows_inserted, rows_unchanged, result, failure,"
+            " finished_at IS NOT NULL FROM candidate_import_run"
+        ).fetchall()
+        assert run == [(str(tmp_path / "export"), 3, 3, 1, 0, 2, 3, 3, 3, 0, "matched", None, True)]
+        assert database.connection.execute(
+            "SELECT i.source_size, p.partition, p.rows_read, p.rows_inserted"
+            " FROM candidate_import i JOIN candidate_import_partition p ON p.import_id = i.id"
+            " ORDER BY i.id"
+        ).fetchall() == [(56, "2018", 2, 2), (30, "2019", 1, 1)]
+
+    def test_a_rerun_skips_what_was_loaded_and_counts_it(
+        self, database: Database, tmp_path: Path
+    ) -> None:
+        location = export(tmp_path, EXPORT)
+        self.run(database, location)
+        export(tmp_path, {"2020/part-0.json": '{"id":"d","partition":2020}\n'})
+        summary = self.run(database, location, expected=4)
+        assert (len(summary.earlier), len(summary.loaded)) == (2, 1)
+        assert summary.partitions == (
+            PartitionCount("2018", 2, 2, 0),
+            PartitionCount("2019", 1, 1, 0),
+            PartitionCount("2020", 1, 1, 0),
+        )
+        assert summary.result is ImportResult.MATCHED
+        assert database.connection.execute("SELECT count(*) FROM candidate_import").fetchone() == (
+            3,
+        )
+
+    def test_a_failed_file_is_recorded_and_a_rerun_resumes_there(
+        self, database: Database, tmp_path: Path
+    ) -> None:
+        location = export(tmp_path, {**EXPORT, "2019/part-0.json": '{"id":"c"}\n'})
+        with pytest.raises(MalformedCandidateError, match="line 1: no partition"):
+            self.run(database, location)
+        assert database.connection.execute(
+            "SELECT files_loaded, result, failure LIKE '%2019/part-0.json line 1%'"
+            " FROM candidate_import_run"
+        ).fetchone() == (1, "failed", True)
+        export(tmp_path, EXPORT)
+        summary = self.run(database, location)
+        assert (len(summary.earlier), len(summary.loaded)) == (1, 1)
+
+    def test_a_mismatch_is_recorded(self, database: Database, tmp_path: Path) -> None:
+        summary = self.run(database, export(tmp_path, EXPORT), expected=4)
+        assert summary.result is ImportResult.MISMATCH
+        assert database.connection.execute(
+            "SELECT result FROM candidate_import_run"
+        ).fetchone() == ("mismatch",)
+
+    def test_a_load_done_again_in_the_same_run_is_not_recorded_twice(
+        self, database: Database
+    ) -> None:
+        file = CandidateFile("gs://b/2019/part-0.json", 30, "md5:x")
+        loader = PostgresCandidateLoader(database, FakeClock(AT))
+        import_run = loader.begin(LIST, file.location, None)
+        first = loader.load(
+            import_run, LIST, file, lambda: rows(Candidate(CandidateId("c"), "2019"))
+        )
+        again = loader.load(
+            import_run, LIST, file, lambda: rows(Candidate(CandidateId("c"), "2019"))
+        )
+        assert again == first
+        assert database.connection.execute("SELECT count(*) FROM candidate_import").fetchone() == (
+            1,
+        )
+
+    def test_one_import_at_a_time_per_list(
+        self, database: Database, database_url: str, schema: str, tmp_path: Path
+    ) -> None:
+        loader = PostgresCandidateLoader(database, FakeClock(AT))
+        held = loader.begin(LIST, "first", None)
+        with Database(database_url, schema) as other:
+            with pytest.raises(CandidateImportBusyError, match="old-reports"):
+                PostgresCandidateLoader(other, FakeClock(AT)).begin(LIST, "second", None)
+            loader.end(held, ImportSummary("first", (), listed=0, empty=0))
+            PostgresCandidateLoader(other, FakeClock(AT)).begin(LIST, "second", None)
 
 
 class TestRegistration:

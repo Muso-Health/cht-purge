@@ -41,9 +41,10 @@ def test_migrate_then_import(cli: Cli) -> None:
     assert "applied migration 0001 candidates_and_runs" in cli.output
     path = str(cli.tmp_path / "import.csv")
     assert cli("import-candidates", "--file", path) == EXIT_OK
-    assert "rows read 5, new candidates 5, already known 0" in cli.output
+    assert "loaded now: rows 5, new candidates 5, already known 0" in cli.output
     assert cli("import-candidates", "--file", path) == EXIT_OK
-    assert "rows read 5, new candidates 0, already known 5" in cli.output
+    assert f"{path}: already loaded (import 1)" in cli.output
+    assert "1 file(s), 0 loaded now, 1 already loaded, 0 empty skipped" in cli.output
 
 
 def write_export(root: Path, files: dict[str, str]) -> Path:
@@ -74,9 +75,42 @@ def test_import_a_folder_of_json_lines_with_configured_fields(cli: Cli) -> None:
     assert cli("migrate") == EXIT_OK
     assert cli("import-candidates", "--source", str(export)) == EXIT_OK
     assert f"{export}/2018/part-0.json: rows 2, new 2, already known 0" in cli.output
-    assert "rows read 3, new candidates 3, already known 0" in cli.output
+    assert "3 file(s), 2 loaded now, 0 already loaded, 1 empty skipped" in cli.output
+    assert "  2018: rows 2, new 2, already known 0" in cli.output
+    assert "  total: rows 3, new 3, already known 0" in cli.output
     assert cli("validate") == EXIT_OK
     assert "2018: 2 candidates, 2 pending" in cli.output
+
+
+@pytest.mark.parametrize(("expected", "code"), [("3", EXIT_OK), ("4", EXIT_ERROR)])
+def test_import_checks_the_expected_total(cli: Cli, expected: str, code: int) -> None:
+    export = write_export(
+        cli.tmp_path, {"2018/part-0.jsonl": '{"id":"a","partition":1}\n{"id":"b","partition":1}\n'}
+    )
+    assert cli("migrate") == EXIT_OK
+    assert cli("import-candidates", "--source", str(export / "2018")) == EXIT_OK
+    more = {"2019/part-0.jsonl": '{"id":"c","partition":2}\n'}
+    write_export(cli.tmp_path, more)
+    assert cli("import-candidates", "--source", str(export), "--expected-total", expected) == code
+    if code == EXIT_OK:
+        assert "expected total 3: matches" in cli.output
+    else:
+        assert f"expected total 4 does not match: the files of {export} hold 3 rows" in cli.output
+
+
+def test_import_events_in_json(cli: Cli) -> None:
+    export = write_export(cli.tmp_path, {"a.jsonl": '{"id":"a","partition":1}\n', "b.jsonl": ""})
+    assert cli("migrate") == EXIT_OK
+    args = ("import-candidates", "--log-format", "json", "--source", str(export))
+    assert cli(*args, "--expected-total", "1") == EXIT_OK
+    events = [json.loads(line) for line in cli.output.splitlines() if line.startswith("{")]
+    (file_event,) = [e for e in events if e["event"] == "candidate_file"]
+    assert (file_event["rows"], file_event["already_loaded"]) == (1, False)
+    (finished,) = [e for e in events if e["event"] == "import_finished"]
+    assert finished["result"] == "matched"
+    assert (finished["files_listed"], finished["files_empty"], finished["rows"]) == (2, 1, 1)
+    assert finished["partitions"] == {"1": {"rows": 1, "new": 1, "known": 0}}
+    assert finished["exit_code"] == EXIT_OK
 
 
 def test_import_reports_a_malformed_line(cli: Cli) -> None:

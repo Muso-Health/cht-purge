@@ -13,6 +13,7 @@ from cht_purge.application.ports import (
     AuditLogBusyError,
     AuditLogUnavailableError,
     CandidateFilesError,
+    CandidateImportBusyError,
     CandidateImportRefusedError,
     CandidateReading,
     PresenceCheck,
@@ -21,7 +22,12 @@ from cht_purge.application.ports import (
 )
 from cht_purge.domain.audit import BatchRecord, RunRecord
 from cht_purge.domain.batch import PurgeRequest
-from cht_purge.domain.candidate_files import CandidateFile, FileImport, PartitionCount
+from cht_purge.domain.candidate_files import (
+    CandidateFile,
+    FileImport,
+    ImportSummary,
+    PartitionCount,
+)
 from cht_purge.domain.candidates import Candidate, CandidateCursor, CandidateSlice
 from cht_purge.domain.documents import StoredDocument
 from cht_purge.domain.health import (
@@ -98,11 +104,33 @@ class InMemoryCandidateLoader:
 
     def __init__(self) -> None:
         self.candidates: dict[str, dict[str, Candidate]] = {}
-        self.imports: list[FileImport] = []
+        self.imports: list[tuple[str, FileImport]] = []
+        self.runs: list[ImportSummary] = []
+        self.busy: set[str] = set()
+        self._holding: dict[int, str] = {}
         self.fail_first_attempts = 0
+
+    def begin(self, list_name: str, source: str, expected_rows: int | None) -> int:
+        if list_name in self.busy:
+            raise CandidateImportBusyError(f"another import into list {list_name} is running")
+        self.busy.add(list_name)
+        import_run = len(self._holding) + 1
+        self._holding[import_run] = list_name
+        return import_run
+
+    def earlier(self, list_name: str, file: CandidateFile) -> FileImport | None:
+        for name, imported in reversed(self.imports):
+            if name == list_name and imported.file == file:
+                return dataclasses.replace(imported, earlier=True)
+        return None
+
+    def end(self, import_run: int, summary: ImportSummary) -> None:
+        self.runs.append(summary)
+        self.busy.discard(self._holding[import_run])
 
     def load(
         self,
+        import_run: int,
         list_name: str,
         file: CandidateFile,
         read: Callable[[], AbstractContextManager[CandidateReading]],
@@ -144,7 +172,7 @@ class InMemoryCandidateLoader:
             sha256,
             tuple(PartitionCount(p, rows_of[p], new_of[p], known_of[p]) for p in sorted(rows_of)),
         )
-        self.imports.append(imported)
+        self.imports.append((list_name, imported))
         return imported
 
 

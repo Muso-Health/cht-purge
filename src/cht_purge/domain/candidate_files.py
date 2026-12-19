@@ -218,3 +218,79 @@ class FileImport:
     @property
     def known(self) -> int:
         return sum(p.known for p in self.partitions)
+
+
+class ImportResult(StrEnum):
+    LOADED = "loaded"
+    MATCHED = "matched"
+    MISMATCH = "mismatch"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class ImportSummary:
+    """An import of every file of a source. ``files`` are the non-empty files loaded now or
+    recognised as loaded by an earlier import, in file order; ``expected_rows`` is compared
+    with the rows of all of them."""
+
+    source: str
+    files: tuple[FileImport, ...]
+    listed: int
+    empty: int
+    expected_rows: int | None = None
+    failure: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.failure is None and len(self.files) + self.empty != self.listed:
+            raise ValueError("listed files must be loaded, recognised or empty")
+        if self.expected_rows is not None and self.expected_rows < 0:
+            raise ValueError("an expected total cannot be negative")
+
+    @property
+    def loaded(self) -> tuple[FileImport, ...]:
+        return tuple(f for f in self.files if not f.earlier)
+
+    @property
+    def earlier(self) -> tuple[FileImport, ...]:
+        return tuple(f for f in self.files if f.earlier)
+
+    @property
+    def partitions(self) -> tuple[PartitionCount, ...]:
+        totals: dict[str, PartitionCount] = {}
+        for count in (c for f in self.files for c in f.partitions):
+            totals[count.partition] = (
+                totals[count.partition] + count if count.partition in totals else count
+            )
+        return tuple(totals[p] for p in sorted(totals))
+
+    @property
+    def rows(self) -> int:
+        return sum(f.rows for f in self.files)
+
+    @property
+    def new(self) -> int:
+        return sum(f.new for f in self.files)
+
+    @property
+    def known(self) -> int:
+        return sum(f.known for f in self.files)
+
+    @property
+    def loaded_rows(self) -> int:
+        return sum(f.rows for f in self.loaded)
+
+    @property
+    def loaded_new(self) -> int:
+        return sum(f.new for f in self.loaded)
+
+    @property
+    def loaded_known(self) -> int:
+        return sum(f.known for f in self.loaded)
+
+    @property
+    def result(self) -> ImportResult:
+        if self.failure is not None:
+            return ImportResult.FAILED
+        if self.expected_rows is None:
+            return ImportResult.LOADED
+        return ImportResult.MATCHED if self.rows == self.expected_rows else ImportResult.MISMATCH

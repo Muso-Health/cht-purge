@@ -38,9 +38,10 @@ except ImportError:  # pragma: no cover - the postgresql extra is not installed
 def load_csv(database: Any, list_name: str, path: Path, clock: Clock) -> FileImport:
     """Import one local CSV file with the default columns id, form and partition."""
     loader = PostgresCandidateLoader(database, clock)
-    (imported,) = ImportCandidates(LocalCandidateFiles(), loader).execute(
+    summary = ImportCandidates(LocalCandidateFiles(), loader).execute(
         ImportRequest(list_name, str(path))
     )
+    (imported,) = summary.files
     return imported
 
 

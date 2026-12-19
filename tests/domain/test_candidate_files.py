@@ -6,7 +6,11 @@ from cht_purge.domain.candidate_files import (
     CandidateFields,
     CandidateFile,
     FileFormat,
+    FileImport,
+    ImportResult,
+    ImportSummary,
     MalformedCandidateError,
+    PartitionCount,
     read_candidates,
 )
 from cht_purge.domain.candidates import Candidate
@@ -170,3 +174,46 @@ def test_reading_is_lazy() -> None:
 
     reader = iter(read_candidates(endless(), FileFormat.JSON_LINES, CandidateFields(), "f"))
     assert next(reader) == candidate("a", "1")
+
+
+def imported(location: str, *counts: PartitionCount, earlier: bool = False) -> FileImport:
+    return FileImport(CandidateFile(location, 10, "md5:x"), 1, "0" * 64, counts, earlier)
+
+
+class TestImportSummary:
+    FILES = (
+        imported("a", PartitionCount("2018", 3, 3, 0), earlier=True),
+        imported("b", PartitionCount("2018", 2, 1, 1), PartitionCount("2019", 1, 1, 0)),
+        imported("c", PartitionCount("2019", 4, 4, 0)),
+    )
+
+    def test_adds_up_files_and_partitions(self) -> None:
+        summary = ImportSummary("gs://b/export/", self.FILES, listed=5, empty=2)
+        assert [f.file.location for f in summary.loaded] == ["b", "c"]
+        assert [f.file.location for f in summary.earlier] == ["a"]
+        assert summary.partitions == (
+            PartitionCount("2018", 5, 4, 1),
+            PartitionCount("2019", 5, 5, 0),
+        )
+        assert (summary.rows, summary.new, summary.known) == (10, 9, 1)
+        assert (summary.loaded_rows, summary.loaded_new, summary.loaded_known) == (7, 6, 1)
+        assert summary.result is ImportResult.LOADED
+
+    @pytest.mark.parametrize(
+        ("expected", "result"), [(10, ImportResult.MATCHED), (11, ImportResult.MISMATCH)]
+    )
+    def test_compares_every_row_of_the_source_with_the_expected_total(
+        self, expected: int, result: ImportResult
+    ) -> None:
+        summary = ImportSummary("s", self.FILES, listed=3, empty=0, expected_rows=expected)
+        assert summary.result is result
+
+    def test_a_failed_import_is_never_compared(self) -> None:
+        summary = ImportSummary("s", self.FILES, 3, 0, expected_rows=10, failure="line 2: x")
+        assert summary.result is ImportResult.FAILED
+
+    def test_counts_must_be_consistent(self) -> None:
+        with pytest.raises(ValueError, match="listed"):
+            ImportSummary("s", self.FILES, listed=3, empty=1)
+        with pytest.raises(ValueError, match="expected"):
+            ImportSummary("s", (), listed=0, empty=0, expected_rows=-1)

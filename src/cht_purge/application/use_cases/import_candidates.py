@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 
 from cht_purge.application.ports import (
@@ -17,6 +17,7 @@ from cht_purge.domain.candidate_files import (
     CandidateFile,
     FileFormat,
     FileImport,
+    ImportSummary,
     read_candidates,
 )
 from cht_purge.domain.candidates import Candidate
@@ -26,12 +27,14 @@ SHOWN = 5
 
 @dataclass(frozen=True)
 class ImportRequest:
-    """``file_format`` None: each file's name says its format."""
+    """``file_format`` None: each file's name says its format. ``expected_rows``: the rows the
+    source should hold in all, checked once every file is loaded."""
 
     list_name: str
     source: str
     fields: CandidateFields = field(default_factory=CandidateFields)
     file_format: FileFormat | None = None
+    expected_rows: int | None = None
 
 
 class _Reading:
@@ -55,7 +58,7 @@ class _Reading:
 
 
 class ImportCandidates:
-    """Loads every file of a source into a list, one file at a time, each in one transaction."""
+    """Loads every file of a source into a list, in file order, each file in one transaction."""
 
     def __init__(self, files: CandidateFiles, loader: CandidateLoader) -> None:
         self._files = files
@@ -63,19 +66,49 @@ class ImportCandidates:
 
     def execute(
         self, request: ImportRequest, on_file: Callable[[FileImport], None] = lambda _: None
-    ) -> tuple[FileImport, ...]:
+    ) -> ImportSummary:
+        """Files an earlier import loaded are recognised and skipped; empty files are counted
+        and skipped. A failure ends the import at the file that failed, whose candidates are
+        not loaded; running it again resumes there."""
         files = self._files.files(request.source)
         if not files:
             raise CandidateFilesError(f"no candidate file at {request.source}")
         formats = self._formats(files, request.file_format)
-        loaded: list[FileImport] = []
-        for file in files:
-            if file.empty:
-                continue
-            imported = self._load(request, file, formats[file.location])
-            loaded.append(imported)
-            on_file(imported)
-        return tuple(loaded)
+        import_run = self._loader.begin(request.list_name, request.source, request.expected_rows)
+        done: list[FileImport] = []
+        try:
+            for file in files:
+                if file.empty:
+                    continue
+                imported = self._loader.earlier(request.list_name, file) or self._load(
+                    import_run, request, file, formats[file.location]
+                )
+                done.append(imported)
+                on_file(imported)
+        except BaseException as error:
+            failed = self._summary(request, files, done, str(error) or type(error).__name__)
+            with suppress(Exception):
+                self._loader.end(import_run, failed)
+            raise
+        summary = self._summary(request, files, done, None)
+        self._loader.end(import_run, summary)
+        return summary
+
+    @staticmethod
+    def _summary(
+        request: ImportRequest,
+        files: Sequence[CandidateFile],
+        done: list[FileImport],
+        failure: str | None,
+    ) -> ImportSummary:
+        return ImportSummary(
+            request.source,
+            tuple(done),
+            len(files),
+            sum(1 for f in files if f.empty),
+            request.expected_rows,
+            failure,
+        )
 
     @staticmethod
     def _formats(files: Iterable[CandidateFile], given: FileFormat | None) -> dict[str, FileFormat]:
@@ -89,11 +122,15 @@ class ImportCandidates:
         return {location: known for location, known in formats.items() if known is not None}
 
     def _load(
-        self, request: ImportRequest, file: CandidateFile, file_format: FileFormat
+        self,
+        import_run: int,
+        request: ImportRequest,
+        file: CandidateFile,
+        file_format: FileFormat,
     ) -> FileImport:
         @contextmanager
         def read() -> Iterator[_Reading]:
             with self._files.lines(file) as lines:
                 yield _Reading(lines, file_format, request.fields, file.location)
 
-        return self._loader.load(request.list_name, file, read)
+        return self._loader.load(import_run, request.list_name, file, read)

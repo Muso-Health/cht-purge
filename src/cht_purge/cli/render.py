@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -15,7 +14,7 @@ from cht_purge.application.use_cases import (
     VerificationReport,
 )
 from cht_purge.domain.audit import BatchRecord
-from cht_purge.domain.candidate_files import FileImport
+from cht_purge.domain.candidate_files import FileImport, ImportResult, ImportSummary
 from cht_purge.domain.health import HealthSnapshot
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WindowState
@@ -105,18 +104,38 @@ def batch_line(record: BatchRecord) -> str:
 
 
 def file_import_line(imported: FileImport) -> str:
+    if imported.earlier:
+        return f"{imported.file.location}: already loaded (import {imported.import_id})"
     return (
         f"{imported.file.location}: rows {imported.rows}, new {imported.new}, "
         f"already known {imported.known} (import {imported.import_id})"
     )
 
 
-def import_summary(loaded: Sequence[FileImport], list_name: str) -> list[str]:
-    return [
-        f"imported {len(loaded)} file(s) into list {list_name}",
-        f"rows read {sum(f.rows for f in loaded)}, new candidates {sum(f.new for f in loaded)}, "
-        f"already known {sum(f.known for f in loaded)}",
+def import_summary(summary: ImportSummary, list_name: str) -> list[str]:
+    lines = [
+        f"source {summary.source} into list {list_name}: {summary.listed} file(s), "
+        f"{len(summary.loaded)} loaded now, {len(summary.earlier)} already loaded, "
+        f"{summary.empty} empty skipped",
+        f"loaded now: rows {summary.loaded_rows}, new candidates {summary.loaded_new}, "
+        f"already known {summary.loaded_known}",
+        "every file of the source, per partition:",
     ]
+    lines.extend(
+        f"  {c.partition}: rows {c.rows}, new {c.new}, already known {c.known}"
+        for c in summary.partitions
+    )
+    lines.append(f"  total: rows {summary.rows}, new {summary.new}, already known {summary.known}")
+    if summary.result is ImportResult.MATCHED:
+        lines.append(f"expected total {summary.expected_rows}: matches")
+    return lines
+
+
+def import_mismatch(summary: ImportSummary) -> str:
+    return (
+        f"expected total {summary.expected_rows} does not match: the files of "
+        f"{summary.source} hold {summary.rows} rows"
+    )
 
 
 def reporting_grant(grant: ReportingGrant, schema: str) -> list[str]:

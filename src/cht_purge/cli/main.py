@@ -21,11 +21,12 @@ from cht_purge.adapters.system_clock import SystemClock
 from cht_purge.application.ports import (
     AuditLogBusyError,
     CandidateFilesError,
+    CandidateImportBusyError,
     CandidateImportRefusedError,
     Clock,
 )
 from cht_purge.application.use_cases.import_candidates import ImportRequest
-from cht_purge.domain.candidate_files import MalformedCandidateError
+from cht_purge.domain.candidate_files import ImportResult, MalformedCandidateError
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WhenClosed
 from cht_purge.domain.stop import RunEnd, run_end
@@ -59,6 +60,16 @@ def _batch_limit(value: str) -> int | None:
         raise argparse.ArgumentTypeError("must be a positive integer or 'unlimited'") from None
     if number < 1:
         raise argparse.ArgumentTypeError("must be at least 1")
+    return number
+
+
+def _non_negative(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a whole number") from None
+    if number < 0:
+        raise argparse.ArgumentTypeError("must not be negative")
     return number
 
 
@@ -106,6 +117,13 @@ def _parser() -> argparse.ArgumentParser:
         dest="source",
         required=True,
         help="a file or a folder, read recursively; gs://bucket/object or gs://bucket/prefix/",
+    )
+    importer.add_argument(
+        "--expected-total",
+        type=_non_negative,
+        metavar="ROWS",
+        help="rows the source should hold in all, already loaded files included; "
+        "a mismatch exits with an error",
     )
     commands.add_parser(
         "plan", parents=[common], help="show progress and the next batch (no CHT access)"
@@ -218,6 +236,7 @@ def run_cli(
         AuditLogBusyError,
         RecordKeepingError,
         CandidateFilesError,
+        CandidateImportBusyError,
         CandidateImportRefusedError,
         MalformedCandidateError,
     ) as error:
@@ -283,15 +302,14 @@ def _import_candidates(context: _Context) -> int:
         context.args.source,
         options.importing.fields,
         options.importing.file_format,
+        context.args.expected_total,
     )
     with composition.postgresql_database(config, context.environ) as database:
         use_case = composition.import_candidates(database, request.source, context.clock)
-        loaded = use_case.execute(
-            request, on_file=lambda imported: context.say(render.file_import_line(imported))
-        )
-    for line in render.import_summary(loaded, options.list):
-        context.say(line)
-    return EXIT_OK
+        summary = use_case.execute(request, on_file=context.output.file_imported)
+    code = EXIT_ERROR if summary.result is ImportResult.MISMATCH else EXIT_OK
+    context.output.import_finished(summary, options.list, code)
+    return code
 
 
 def _plan(context: _Context) -> int:

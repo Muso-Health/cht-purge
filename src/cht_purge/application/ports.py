@@ -10,7 +10,7 @@ from typing import Protocol
 
 from cht_purge.domain.audit import BatchRecord, RunRecord
 from cht_purge.domain.batch import PurgeRequest
-from cht_purge.domain.candidate_files import CandidateFile, FileImport
+from cht_purge.domain.candidate_files import CandidateFile, FileImport, ImportSummary
 from cht_purge.domain.candidates import Candidate, CandidateCursor, CandidateSlice
 from cht_purge.domain.documents import StoredDocument
 from cht_purge.domain.health import ApplicationHealth, ClusterHealth
@@ -59,6 +59,10 @@ class CandidateImportRefusedError(Exception):
     """A candidate file contradicts itself or the list; nothing of it was loaded."""
 
 
+class CandidateImportBusyError(Exception):
+    """Another import into the same list is running."""
+
+
 class CandidateFiles(Protocol):
     """Where candidate files are kept: one file, or every file under a folder or prefix."""
 
@@ -81,10 +85,21 @@ class CandidateReading(Protocol):
 
 
 class CandidateLoader(Protocol):
-    """Adds the candidates of a file to a list, in one transaction."""
+    """Adds the candidates of files to a list, one file per transaction, and records each
+    import run: when, from where, which files, with which result."""
+
+    def begin(self, list_name: str, source: str, expected_rows: int | None) -> int:
+        """Records a new import run and holds the list until ``end``; raises
+        CandidateImportBusyError if another import holds it."""
+        ...
+
+    def earlier(self, list_name: str, file: CandidateFile) -> FileImport | None:
+        """The import that already loaded this file, same location, size and checksum."""
+        ...
 
     def load(
         self,
+        import_run: int,
         list_name: str,
         file: CandidateFile,
         read: Callable[[], AbstractContextManager[CandidateReading]],
@@ -92,6 +107,8 @@ class CandidateLoader(Protocol):
         """``read`` opens the file again from its start each time it is called, so a load
         interrupted by a dropped connection is done again from the start."""
         ...
+
+    def end(self, import_run: int, summary: ImportSummary) -> None: ...
 
 
 class CandidateSource(Protocol):

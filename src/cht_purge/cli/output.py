@@ -16,6 +16,7 @@ from cht_purge.application.use_cases.check_health import HealthReport
 from cht_purge.application.use_cases.run_until_stopped import RunReport
 from cht_purge.application.use_cases.verify_purged import VerificationReport
 from cht_purge.domain.audit import BatchRecord
+from cht_purge.domain.candidate_files import FileImport, ImportResult, ImportSummary
 from cht_purge.domain.stop import RunEnd
 from cht_purge.domain.verification import VerificationBatch
 
@@ -41,6 +42,10 @@ class Output(Protocol):
     def verification_stopped(
         self, report: VerificationReport, end: RunEnd | None, exit_code: int
     ) -> None: ...
+
+    def file_imported(self, imported: FileImport) -> None: ...
+
+    def import_finished(self, summary: ImportSummary, list_name: str, exit_code: int) -> None: ...
 
     def warning(self, message: str) -> None: ...
 
@@ -80,6 +85,15 @@ class TextOutput:
     ) -> None:
         for text in render.verification_summary(report):
             self.line(text)
+
+    def file_imported(self, imported: FileImport) -> None:
+        self.line(render.file_import_line(imported))
+
+    def import_finished(self, summary: ImportSummary, list_name: str, exit_code: int) -> None:
+        for text in render.import_summary(summary, list_name):
+            self.line(text)
+        if summary.result is ImportResult.MISMATCH:
+            self.error(render.import_mismatch(summary))
 
     def warning(self, message: str) -> None:
         print(message, file=self._err, flush=True)
@@ -178,6 +192,50 @@ class JsonOutput:
             reappeared=verification.reappeared if verification else 0,
             open_reappeared=verification.open_reappeared if verification else 0,
             abandoned_runs=list(report.abandoned),
+            exit_code=exit_code,
+        )
+
+    def file_imported(self, imported: FileImport) -> None:
+        self._emit(
+            self._out,
+            "INFO",
+            "candidate_file",
+            render.file_import_line(imported),
+            location=imported.file.location,
+            size=imported.file.size,
+            import_id=imported.import_id,
+            already_loaded=imported.earlier,
+            rows=imported.rows,
+            new=imported.new,
+            known=imported.known,
+            partitions={c.partition: c.rows for c in imported.partitions},
+        )
+
+    def import_finished(self, summary: ImportSummary, list_name: str, exit_code: int) -> None:
+        mismatch = summary.result is ImportResult.MISMATCH
+        self._emit(
+            self._out,
+            "ERROR" if mismatch else "NOTICE",
+            "import_finished",
+            render.import_mismatch(summary)
+            if mismatch
+            else " ".join(render.import_summary(summary, list_name)[:2]),
+            list=list_name,
+            source=summary.source,
+            result=summary.result.value,
+            files_listed=summary.listed,
+            files_empty=summary.empty,
+            files_already_loaded=len(summary.earlier),
+            files_loaded=len(summary.loaded),
+            rows=summary.rows,
+            expected_rows=summary.expected_rows,
+            loaded_rows=summary.loaded_rows,
+            new=summary.loaded_new,
+            known=summary.loaded_known,
+            partitions={
+                c.partition: {"rows": c.rows, "new": c.new, "known": c.known}
+                for c in summary.partitions
+            },
             exit_code=exit_code,
         )
 

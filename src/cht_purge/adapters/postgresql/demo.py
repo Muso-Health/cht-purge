@@ -17,7 +17,7 @@ from datetime import UTC, datetime, time, timedelta
 from cht_purge.adapters.memory import FakeClock
 from cht_purge.domain.audit import BatchRecord, IndexCatchUp, PurgeOutcome, RunRecord
 from cht_purge.domain.batch import BatchSize, Discarded, DiscardKind, PurgeStatus
-from cht_purge.domain.candidate_files import CandidateFile
+from cht_purge.domain.candidate_files import CandidateFile, ImportSummary
 from cht_purge.domain.candidates import Candidate
 from cht_purge.domain.health import (
     ApplicationHealth,
@@ -148,9 +148,11 @@ def load_demo(
     sizes = partitions or DEFAULT_PARTITIONS
     start = (now - timedelta(days=days)).replace(hour=12, minute=0, second=0, microsecond=0)
     queue = [(p, f"{p}-{n:07d}") for p in sorted(sizes) for n in range(sizes[p])]
-    PostgresCandidateLoader(database, FakeClock(start)).load(
-        LIST, CandidateFile("demo/candidates.jsonl", 1, "demo"), lambda: _rows(queue)
-    )
+    loader = PostgresCandidateLoader(database, FakeClock(start))
+    import_run = loader.begin(LIST, "demo", None)
+    file = CandidateFile("demo/candidates.jsonl", 1, "demo")
+    imported = loader.load(import_run, LIST, file, lambda: _rows(queue))
+    loader.end(import_run, ImportSummary("demo", (imported,), listed=1, empty=0))
     source = PostgresCandidateSource(database, LIST)
     source.register(DOCUMENT)
     rng = random.Random(seed)
