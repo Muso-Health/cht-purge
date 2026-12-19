@@ -67,6 +67,14 @@ dependencies, run `make lock` to regenerate the hash-locked
   already-handed-out content changes.
 - *A schema change for PostgreSQL:* add the next numbered file in
   `adapters/postgresql/migrations`. Never edit an applied migration.
+- *A reporting view or dashboard panel:* reporting views are a public contract:
+  add views or columns, never rename or remove them, and add the new view to the
+  scale test in `tests/adapters/postgresql/test_reporting_views.py`. Change the
+  dashboard in `make grafana-preview`, export it as JSON (without the `id`
+  field), replace `deploy/grafana/dashboards/cht-purge.json` and keep every data
+  source reference as `${datasource}`. `tests/deploy/test_grafana.py` runs every
+  panel and alert query against PostgreSQL and refuses any query outside the
+  reporting views.
 
 ## Changes
 

@@ -84,7 +84,32 @@ Deliberately left out, or unresolved.
 - **Machine-readable status.** `--log-format json` gives structured `batch`,
   `run_stopped` and `health` events; `status` and `plan` are still text lines
   inside JSON events.
-- **Notifications.** Webhook or e-mail on alert stops.
+- **Notifications without Grafana.** The Grafana alert rules notify on alarm
+  stops, stalls and slow index catch-up; without Grafana, the tool itself sends
+  nothing (no webhook or e-mail).
+- **Grafana panels with Watchdog metrics.** Panels combining purge progress with
+  the CHT metrics CHT Watchdog already collects (API response times, CouchDB
+  request rates, Sentinel backlog over time), to see the purge's effect on the
+  application in one place. Needs the Watchdog data source names and metric
+  names agreed with the team running it.
+- **Database size over time.** `report_database` has document counts only. The
+  file and active sizes returned by `_dbs_info` are not recorded yet; recording
+  them per batch would show the space a purge frees after compaction.
+- **Alert thresholds per environment.** Grafana provisioning files substitute
+  environment variables but offer no default values, so the thresholds are YAML
+  anchors edited in the file. A rendering step could take them from the
+  environment instead.
+- **Alert rules for a manually imported data source.** The rules refer to the
+  provisioned data source uid `cht-purge-postgresql`; with a data source created
+  by hand they must be edited or recreated.
+- **Grafana before 10.0.** Not tested; 10.0, 10.4, 11.6 and 12.0 are.
+- **Granting views after upgrades.** `grant-reporting` must be run again after a
+  `migrate` that adds reporting views; `migrate` could re-grant the roles that
+  already hold them.
+- **Window shown in the reporting views.** It is the configured window as of
+  the last run; after changing the windows it is right again from the next run.
+- **Dashboards for the JSON Lines audit log.** The reporting views exist only on
+  the PostgreSQL system of record.
 - **Resurrected documents.** Detect purged ids that reappear (for example
   uploaded again by a device).
 

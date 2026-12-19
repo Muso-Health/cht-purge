@@ -13,7 +13,8 @@ candidate, pauses, and does it again, inside the operating windows you allow.
 It stops at the first sign of trouble.
 
 The candidate list and all run state live in PostgreSQL, queryable with
-ordinary SQL and sized for tens of millions of candidates. A CSV file and a
+ordinary SQL and sized for tens of millions of candidates, with read-only
+reporting views and a ready-made Grafana dashboard with alert rules. A CSV file and a
 JSON Lines log can be used instead, for development or without a database.
 The tool runs from a terminal, from any scheduler, or as a managed Cloud Run
 Job on Google Cloud, deployed with one command.
@@ -132,6 +133,15 @@ explicitly says otherwise, with the confirmed host name.
 
 See [Deploying on Google Cloud](docs/operations.md#deploying-on-google-cloud).
 
+## Monitoring in Grafana
+
+`deploy/grafana/` holds a dashboard, its PostgreSQL data source and three alert
+rules, as Grafana provisioning files (Grafana 10.0 or later, no plugins). They
+read the [reporting views](docs/reporting.md) through a role that can read
+nothing else (`cht-purge grant-reporting`). `make grafana-preview` shows the
+dashboard locally with synthetic data. The team running Grafana needs only
+[the handover note](docs/grafana-handover.md).
+
 Read [docs/operations.md](docs/operations.md) before the first real purge.
 
 ## Documentation
@@ -139,8 +149,12 @@ Read [docs/operations.md](docs/operations.md) before the first real purge.
 - [docs/architecture.md](docs/architecture.md): layers, ports, invariants.
 - [docs/operations.md](docs/operations.md): setting up PostgreSQL, importing
   candidates, running a pilot, operating windows and scheduling, deploying on
-  Google Cloud, reading progress with SQL, reacting to each stop reason, known
-  limits.
+  Google Cloud, reading progress with SQL, the Grafana dashboard, reacting to
+  each stop reason, known limits.
+- [docs/reporting.md](docs/reporting.md): the reporting views, the public
+  read-only contract for dashboards.
+- [docs/grafana-handover.md](docs/grafana-handover.md): installing the
+  dashboard and alerts on an existing Grafana.
 - [CONTRIBUTING.md](CONTRIBUTING.md): development setup and conventions.
 - [BACKLOG.md](BACKLOG.md): what is deliberately left out or unresolved.
 

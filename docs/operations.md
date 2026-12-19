@@ -402,49 +402,77 @@ without purging anything twice. Set `TASK_TIMEOUT` above
 
 ## Reading progress in PostgreSQL
 
-Everything is in ordinary tables of the configured schema:
+The [reporting views](reporting.md) answer the usual questions, each in milliseconds whatever
+the size of the purge:
 
 ```sql
 SET search_path TO cht_purge;
 
--- progress per target and partition (reads counters: instant at any size)
-SELECT * FROM progress WHERE list = 'old-reports' ORDER BY target, partition;
+-- where are we, per target and per partition
+SELECT * FROM report_target_progress WHERE list = 'old-reports';
+SELECT * FROM report_progress WHERE list = 'old-reports' ORDER BY target, partition;
 
--- overall, per target
-SELECT target, sum(total) AS total, sum(purged) AS purged, sum(absent) AS absent,
-       sum(skipped) AS skipped, sum(pending) AS pending,
-       round(100.0 * sum(total - pending) / nullif(sum(total), 0), 2) AS percent_done
-FROM progress WHERE list = 'old-reports' GROUP BY target;
+-- when does it finish
+SELECT target, candidates_per_hour, purged_last_24h, estimated_completion
+FROM report_forecast WHERE list = 'old-reports';
 
+-- is it getting slower: average step times per day
+SELECT date_trunc('day', time) AS day, count(*) AS batches,
+       round(avg(fetch_seconds)::numeric, 2) AS fetch_s,
+       round(avg(purge_seconds)::numeric, 2) AS purge_s,
+       round(avg(catch_up_seconds)::numeric, 2) AS catch_up_s
+FROM report_batch_timing
+WHERE list = 'old-reports' AND target = 'document' AND mode = 'execute'
+  AND time > now() - interval '14 days'
+GROUP BY 1 ORDER BY 1 DESC;
+
+-- which index is the bottleneck, over the last day
+SELECT index_label, round(avg(seconds)::numeric, 1) AS avg_s, max(seconds) AS max_s
+FROM report_index_catch_up
+WHERE list = 'old-reports' AND target = 'document' AND time > now() - interval '1 day'
+GROUP BY 1 ORDER BY 2 DESC;
+
+-- recent runs and how they ended (abandoned: the run could not record its end)
+SELECT * FROM report_runs WHERE list = 'old-reports' ORDER BY started_at DESC LIMIT 20;
+
+-- the state of each target now
+SELECT * FROM report_target_status WHERE list = 'old-reports';
+```
+
+Questions about individual candidates go to the tables, which the views never scan:
+
+```sql
 -- why candidates were skipped
 SELECT reason, count(*) FROM outcome
 WHERE list = 'old-reports' AND target = 'document' AND status = 'skipped'
 GROUP BY reason ORDER BY count(*) DESC;
-
--- purge rate per day
-SELECT date_trunc('day', finished_at) AS day, sum(purged) AS purged,
-       round(avg(fetch_seconds)::numeric, 2) AS avg_fetch_s,
-       round(avg(purge_latency_ms)::numeric) AS avg_purge_ms
-FROM batch WHERE list = 'old-reports' AND mode = 'execute'
-GROUP BY 1 ORDER BY 1 DESC;
-
--- recent runs and how they ended (abandoned: the run could not record its end)
-SELECT run_id, mode, started_at, finished_at, batches, stop_reason, stop_detail
-FROM run WHERE list = 'old-reports' ORDER BY started_at DESC LIMIT 20;
-
--- index catch-up per batch
-SELECT b.batch_number, b.purged, b.purge_latency_ms, c.index_label, c.seconds
-FROM batch b JOIN batch_index_catch_up c USING (list, target, run_id, batch_number)
-WHERE b.list = 'old-reports' AND b.mode = 'execute' ORDER BY b.finished_at DESC LIMIT 50;
-
--- every alert
-SELECT * FROM alert WHERE list = 'old-reports' ORDER BY at DESC;
 ```
 
 `batch.record` holds the complete batch record as JSON, in the format described
-below; `health_snapshot.snapshot` holds the full health snapshot. Use `outcome`
-for questions about individual candidates; a candidate with no row there is
-still pending.
+below; `health_snapshot.snapshot` holds the full health snapshot. A candidate
+with no row in `outcome` is still pending.
+
+## Grafana dashboard
+
+`deploy/grafana/` holds a Grafana dashboard (Grafana 10.0 or later, no plugins), its data
+source and three alert rules, all reading the reporting views through a read-only role. The
+rows answer, in order: where are we, when does it finish, is it getting slower, which index is
+the bottleneck, are users affected, what stopped and why. Alarm stops appear as annotations on
+every time series.
+
+- **Handing it over.** Give the team running Grafana the files and
+  [the handover note](grafana-handover.md), plus, through a secure channel, the network path to
+  PostgreSQL and the password of the role created as described
+  [below](#read-only-access-for-dashboards).
+- **Previewing it.** `make grafana-preview` starts, on this machine only, a disposable
+  PostgreSQL filled with 28 days of synthetic history and Grafana 10.0 with everything
+  provisioned, at http://127.0.0.1:3000/d/cht-purge-progress (no login).
+  `make grafana-preview-down` discards it. It needs Docker and `make install`, and is never for
+  production: throwaway passwords, anonymous admin access. `PREVIEW_GRAFANA_PORT`,
+  `PREVIEW_POSTGRES_PORT` and `PREVIEW_GRAFANA_IMAGE` change ports and Grafana version.
+- **Alert thresholds** (60 minutes without progress, 300 s index catch-up) are at the top of
+  `deploy/grafana/provisioning/alerting/cht-purge.yaml`. Keep the stall threshold above the
+  pause between batches plus the index timeout, or a slow but healthy batch looks stalled.
 
 ## Read-only access for dashboards
 

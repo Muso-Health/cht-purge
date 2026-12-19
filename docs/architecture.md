@@ -177,6 +177,7 @@ that the schema is at the version the tool expects.
 | `partition_size`, `outcome_count` | Candidates per partition, and outcomes per target, partition and status. |
 | `run`, `batch`, `batch_index_catch_up`, `health_snapshot` | Runs and their stop; batches with their counts, fetch time, purge latency, sequences, stop and full record; catch-up per index; health per batch. |
 | `alert`, `progress` | Views over alert stops, and over the counters per list, target and partition. |
+| `report_*` | The reporting views: the read-only public contract for dashboards. |
 
 - **Pending is implicit.** A candidate without an outcome row for a target is
   pending for it. Registering a target, at its first run, writes a single row,
@@ -207,6 +208,30 @@ that the schema is at the version the tool expects.
   A new candidate that sorts before a target's frontier moves the frontier back.
 - The source fingerprint is the list name: adding candidates to a list is
   expected and does not invalidate progress.
+
+#### Reporting views
+
+The `report_*` views are a read model published for dashboards, one per question: progress,
+forecast, purge timeline, batch timing, index catch-up, application health, database counts,
+runs, stops and the current state of each target. They are a contract: columns are added, never
+renamed or removed; every other table and view may change. Two rules keep them cheap at any
+scale:
+
+- **Nothing is aggregated over history at read time.** Progress comes from the counters. Each
+  executed batch stores the running totals of purged and settled candidates for its target, taken
+  from the target row in the same insert, and each run the documents it purged; rates and the
+  estimated completion are differences between two of these totals.
+- **Time series read index ranges.** Batches, runs and health snapshots are indexed by list,
+  target and time, and per-batch details (index catch-up) are looked up from the batches of the
+  range by primary key.
+
+Each run records the operating window open when it started and ended, or else the next one, so a
+dashboard knows whether progress is expected without evaluating the schedule.
+
+A dashboard role gets `USAGE` on the schema and `SELECT` on the reporting views only. The views
+run with their owner's rights, so the role reads them without any right on the tables. Granting
+verifies afterwards that the role reaches no table through `PUBLIC` or an inherited role, and
+grants nothing otherwise.
 
 ### Files
 
