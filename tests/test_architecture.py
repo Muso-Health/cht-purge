@@ -37,3 +37,12 @@ def test_application_never_depends_on_adapters_or_entry_points(path: Path) -> No
         top = module.split(".")[0]
         allowed = module.startswith(("cht_purge.domain", "cht_purge.application"))
         assert top in sys.stdlib_module_names or allowed, module
+
+
+@pytest.mark.parametrize(
+    "path",
+    [p for p in sorted(PACKAGE.rglob("*.py")) if "postgresql" not in p.parts],
+    ids=lambda p: str(p.relative_to(PACKAGE)),
+)
+def test_psycopg_stays_in_its_adapter(path: Path) -> None:
+    assert not any(m.split(".")[0] == "psycopg" for m in imports_of(path))

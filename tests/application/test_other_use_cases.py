@@ -19,7 +19,8 @@ class TestPlanRun:
         world.runner().execute(RunMode.EXECUTE, max_batches=2)
         plan = world.plan().execute(RunMode.DRY_RUN, max_batches=3)
         assert plan.next_batch_number == 3
-        assert plan.run_id == world.clock.now().strftime("%Y%m%dT%H%M%S%fZ")
+        assert plan.run_id.startswith(world.clock.now().strftime("%Y%m%dT%H%M%S%fZ-"))
+        assert plan.run_id != world.plan().execute(RunMode.DRY_RUN, max_batches=3).run_id
         assert plan.mode is RunMode.DRY_RUN
         assert plan.target == "document"
 

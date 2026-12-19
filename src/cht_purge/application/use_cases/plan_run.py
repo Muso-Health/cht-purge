@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass
 
 from cht_purge.application.ports import AuditLog, CandidateSource, Clock
@@ -29,7 +30,7 @@ class PlanRun:
 
     def execute(self, mode: RunMode, max_batches: int | None) -> PurgeRun:
         return PurgeRun.start(
-            run_id=self._clock.now().strftime("%Y%m%dT%H%M%S%fZ"),
+            run_id=f"{self._clock.now():%Y%m%dT%H%M%S%fZ}-{uuid.uuid4().hex[:8]}",
             target=self._settings.target.name,
             mode=mode,
             max_batches=max_batches,

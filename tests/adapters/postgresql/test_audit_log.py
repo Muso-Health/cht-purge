@@ -1,0 +1,129 @@
+import dataclasses
+from pathlib import Path
+
+import psycopg
+import pytest
+
+from cht_purge.adapters.memory import FakeClock
+from cht_purge.adapters.postgresql import (
+    PostgresAuditLog,
+    PostgresCandidateSource,
+    connect,
+    import_candidates,
+)
+from cht_purge.application.ports import AuditLogBusyError
+from cht_purge.domain.audit import RunRecord
+from cht_purge.domain.identifiers import DocumentIdTemplate
+from cht_purge.domain.run import RunMode
+from cht_purge.domain.stop import Stop, StopReason
+from cht_purge.domain.targets import Target
+from tests.adapters.test_jsonl_audit import T0, full_record
+
+LIST = "old-reports"
+DOCUMENT = Target("document", "medic", DocumentIdTemplate("{candidate_id}"))
+RUN_ID = "20260301T090000000000Z"
+
+
+@pytest.fixture
+def audit(connection: psycopg.Connection, tmp_path: Path) -> PostgresAuditLog:
+    path = tmp_path / "candidates.csv"
+    path.write_text("id,partition\na,2019\n", encoding="utf-8")
+    import_candidates(connection, LIST, path, FakeClock(T0))
+    PostgresCandidateSource(connection, LIST).register(DOCUMENT)
+    return PostgresAuditLog(connection, LIST, DOCUMENT.name)
+
+
+def started(run_id: str = RUN_ID, mode: RunMode = RunMode.EXECUTE) -> RunRecord:
+    return RunRecord(run_id, "document", mode, 1, T0, "sha256:abc")
+
+
+def test_empty(audit: PostgresAuditLog) -> None:
+    assert audit.last_batch_number() == 0
+    assert audit.recorded_fingerprint() is None
+    assert audit.latest_run_batches() == ()
+    assert audit.recent_alerts(5) == ()
+    assert audit.last_run() is None
+
+
+def test_runs_round_trip(audit: PostgresAuditLog) -> None:
+    run = started()
+    audit.start_run(run)
+    assert audit.last_run() == run
+    finished = dataclasses.replace(
+        run, finished_at=T0.replace(minute=9), stop=Stop(StopReason.NODE_MISSING, "n2"), batches=0
+    )
+    audit.finish_run(finished)
+    assert audit.last_run() == finished
+    (alert,) = audit.recent_alerts(5)
+    assert (alert.run_id, alert.stop, alert.at) == (RUN_ID, finished.stop, finished.finished_at)
+
+
+def test_batches_round_trip_and_answer_queries(audit: PostgresAuditLog) -> None:
+    audit.start_run(started())
+    first, second = full_record(1), dataclasses.replace(full_record(2), stop=None)
+    audit.append(first)
+    audit.append(second)
+    assert audit.latest_run_batches() == (first, second)
+    assert audit.last_batch_number() == 2
+    assert audit.recorded_fingerprint() == "sha256:abc"
+
+
+def test_dry_runs_never_count_as_progress(audit: PostgresAuditLog) -> None:
+    audit.start_run(started(mode=RunMode.DRY_RUN))
+    audit.append(dataclasses.replace(full_record(1), mode=RunMode.DRY_RUN))
+    assert audit.last_batch_number() == 0
+    assert audit.latest_run_batches() == ()
+
+
+def test_batch_details_are_queryable(
+    audit: PostgresAuditLog, connection: psycopg.Connection
+) -> None:
+    audit.start_run(started())
+    audit.append(full_record(1))
+    batch = connection.execute(
+        "SELECT requested, purged, discarded, purge_status, purge_latency_ms,"
+        " update_seq_before, purge_seq_after, stop_reason, alert FROM batch"
+    ).fetchone()
+    assert batch == (3, 2, 1, "completed", 35.5, "100-abc", "6-def", "max_batches_reached", False)
+    catch_up = connection.execute(
+        "SELECT index_label, seconds, caught_up FROM batch_index_catch_up ORDER BY index_label"
+    ).fetchall()
+    assert catch_up == [("nouveau:medic/contacts", None, False), ("view:medic", 10.0, True)]
+    health = connection.execute(
+        "SELECT median_latency_ms, sentinel_backlog, nodes_expected, nodes_missing"
+        " FROM health_snapshot"
+    ).fetchone()
+    assert health == (42.0, 3, 1, 0)
+
+
+def test_alerts_view_lists_alert_stops(
+    audit: PostgresAuditLog, connection: psycopg.Connection
+) -> None:
+    audit.start_run(started())
+    audit.append(dataclasses.replace(full_record(1), stop=Stop(StopReason.PURGE_FAILED, "500")))
+    rows = connection.execute("SELECT batch_number, stop_reason FROM alert").fetchall()
+    assert rows == [(1, "purge_failed")]
+
+
+def test_one_run_at_a_time_per_target(
+    audit: PostgresAuditLog, database_url: str, schema: str
+) -> None:
+    with connect(database_url, schema) as other_connection:
+        other = PostgresAuditLog(other_connection, LIST, DOCUMENT.name)
+        with (
+            audit.exclusive(),
+            pytest.raises(AuditLogBusyError, match="document"),
+            other.exclusive(),
+        ):
+            pass
+        with other.exclusive():
+            pass
+
+
+def test_other_targets_are_not_blocked(
+    audit: PostgresAuditLog, database_url: str, schema: str
+) -> None:
+    with connect(database_url, schema) as other_connection:
+        other = PostgresAuditLog(other_connection, LIST, "info")
+        with audit.exclusive(), other.exclusive():
+            pass

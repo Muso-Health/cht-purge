@@ -1,0 +1,247 @@
+"""Runs and batches of one target, kept in PostgreSQL tables that answer ordinary SQL."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any
+
+import psycopg
+from psycopg.types.json import Jsonb
+
+from cht_purge.adapters.audit_codec import decode, encode
+from cht_purge.application.ports import AuditLogBusyError
+from cht_purge.domain.audit import BatchRecord, RunRecord
+from cht_purge.domain.progress import Alert
+from cht_purge.domain.run import RunMode
+from cht_purge.domain.stop import Stop, StopReason
+
+from .errors import record_keeping
+
+_RUN_COLUMNS = (
+    "run_id, mode, max_batches, started_at, source_fingerprint,"
+    " finished_at, stop_reason, stop_detail, batches"
+)
+
+
+def _stop(reason: str | None, detail: str | None) -> Stop | None:
+    return None if reason is None else Stop(StopReason(reason), detail or "")
+
+
+class PostgresAuditLog:
+    def __init__(self, connection: psycopg.Connection, list_name: str, target: str) -> None:
+        self._connection = connection
+        self._list = list_name
+        self._target = target
+
+    def _key(self) -> dict[str, Any]:
+        return {"list": self._list, "target": self._target}
+
+    def _run(self, row: tuple[Any, ...]) -> RunRecord:
+        run_id, mode, max_batches, started, fingerprint, finished, reason, detail, batches = row
+        return RunRecord(
+            run_id=run_id,
+            target=self._target,
+            mode=RunMode(mode),
+            max_batches=max_batches,
+            started_at=started,
+            source_fingerprint=fingerprint,
+            finished_at=finished,
+            stop=_stop(reason, detail),
+            batches=batches,
+        )
+
+    @record_keeping
+    def start_run(self, run: RunRecord) -> None:
+        self._connection.execute(
+            "INSERT INTO run (list, target, run_id, mode, max_batches, started_at,"
+            " source_fingerprint) VALUES (%(list)s, %(target)s, %(run_id)s, %(mode)s,"
+            " %(max_batches)s, %(started_at)s, %(fingerprint)s)",
+            {
+                **self._key(),
+                "run_id": run.run_id,
+                "mode": run.mode.value,
+                "max_batches": run.max_batches,
+                "started_at": run.started_at,
+                "fingerprint": run.source_fingerprint,
+            },
+        )
+
+    @record_keeping
+    def finish_run(self, run: RunRecord) -> None:
+        self._connection.execute(
+            "UPDATE run SET finished_at = %(finished_at)s, stop_reason = %(reason)s,"
+            " stop_detail = %(detail)s, alert = %(alert)s, batches = %(batches)s"
+            " WHERE list = %(list)s AND target = %(target)s AND run_id = %(run_id)s",
+            {
+                **self._key(),
+                "run_id": run.run_id,
+                "finished_at": run.finished_at,
+                "reason": run.stop.reason.value if run.stop else None,
+                "detail": run.stop.detail if run.stop else None,
+                "alert": bool(run.stop and run.stop.reason.is_alert),
+                "batches": run.batches,
+            },
+        )
+
+    @record_keeping
+    def append(self, record: BatchRecord) -> None:
+        key = {**self._key(), "run_id": record.run_id, "batch_number": record.batch_number}
+        before, after, stop = record.database_before, record.database_after, record.stop
+        with self._connection.transaction():
+            self._connection.execute(
+                "INSERT INTO batch (list, target, run_id, batch_number, mode, partition,"
+                " window_name, started_at, finished_at, requested, purged, discarded, consumed,"
+                " purge_status, purge_http_status, purge_latency_ms, doc_count_before,"
+                " doc_count_after, update_seq_before, update_seq_after, purge_seq_before,"
+                " purge_seq_after, stop_reason, stop_detail, alert, record) VALUES ("
+                " %(list)s, %(target)s, %(run_id)s, %(batch_number)s, %(mode)s, %(partition)s,"
+                " %(window)s, %(started_at)s, %(finished_at)s, %(requested)s, %(purged)s,"
+                " %(discarded)s, %(consumed)s, %(purge_status)s, %(http_status)s,"
+                " %(latency)s, %(doc_before)s, %(doc_after)s, %(update_before)s,"
+                " %(update_after)s, %(purge_before)s, %(purge_after)s, %(reason)s,"
+                " %(detail)s, %(alert)s, %(record)s)",
+                {
+                    **key,
+                    "mode": record.mode.value,
+                    "partition": record.partition,
+                    "window": record.window,
+                    "started_at": record.started_at,
+                    "finished_at": record.finished_at,
+                    "requested": len(record.requested),
+                    "purged": len(record.purged),
+                    "discarded": len(record.discarded),
+                    "consumed": record.consumed,
+                    "purge_status": record.purge.status.value,
+                    "http_status": record.purge.http_status,
+                    "latency": record.purge.latency_ms,
+                    "doc_before": before.doc_count if before else None,
+                    "doc_after": after.doc_count if after else None,
+                    "update_before": before.update_seq.raw if before else None,
+                    "update_after": after.update_seq.raw if after else None,
+                    "purge_before": before.purge_seq.raw if before else None,
+                    "purge_after": after.purge_seq.raw if after else None,
+                    "reason": stop.reason.value if stop else None,
+                    "detail": stop.detail if stop else None,
+                    "alert": bool(stop and stop.reason.is_alert),
+                    "record": Jsonb(encode(record)),
+                },
+            )
+            for catch_up in record.catch_up:
+                self._connection.execute(
+                    "INSERT INTO batch_index_catch_up (list, target, run_id, batch_number,"
+                    " index_label, seconds, caught_up) VALUES (%(list)s, %(target)s,"
+                    " %(run_id)s, %(batch_number)s, %(label)s, %(seconds)s, %(caught_up)s)",
+                    {
+                        **key,
+                        "label": catch_up.index.label,
+                        "seconds": catch_up.seconds,
+                        "caught_up": catch_up.caught_up,
+                    },
+                )
+            if record.health is not None:
+                self._insert_health(key, record)
+
+    def _insert_health(self, key: dict[str, Any], record: BatchRecord) -> None:
+        health = record.health
+        assert health is not None
+        cluster, application = health.cluster, health.application
+        self._connection.execute(
+            "INSERT INTO health_snapshot (list, target, run_id, batch_number, taken_at,"
+            " median_latency_ms, error_rate, sentinel_backlog, nodes_expected, nodes_missing,"
+            " nodes_unreachable, snapshot) VALUES (%(list)s, %(target)s, %(run_id)s,"
+            " %(batch_number)s, %(taken_at)s, %(latency)s, %(error_rate)s, %(backlog)s,"
+            " %(expected)s, %(missing)s, %(unreachable)s, %(snapshot)s)",
+            {
+                **key,
+                "taken_at": health.taken_at,
+                "latency": application.median_latency_ms,
+                "error_rate": application.error_rate,
+                "backlog": application.sentinel_backlog,
+                "expected": len(cluster.cluster_nodes),
+                "missing": len(cluster.missing_nodes),
+                "unreachable": sum(1 for node in cluster.nodes if not node.reachable),
+                "snapshot": Jsonb(encode(record)["health"]),
+            },
+        )
+
+    @record_keeping
+    def last_batch_number(self) -> int:
+        row = self._connection.execute(
+            "SELECT coalesce(max(batch_number), 0) FROM batch"
+            " WHERE list = %(list)s AND target = %(target)s AND mode = 'execute'",
+            self._key(),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    @record_keeping
+    def recorded_fingerprint(self) -> str | None:
+        row = self._connection.execute(
+            "SELECT record->>'source_fingerprint' FROM batch"
+            " WHERE list = %(list)s AND target = %(target)s AND mode = 'execute'"
+            " ORDER BY batch_number DESC LIMIT 1",
+            self._key(),
+        ).fetchone()
+        return str(row[0]) if row else None
+
+    @record_keeping
+    def latest_run_batches(self) -> tuple[BatchRecord, ...]:
+        rows = self._connection.execute(
+            "SELECT record FROM batch WHERE list = %(list)s AND target = %(target)s"
+            " AND run_id = (SELECT run_id FROM batch WHERE list = %(list)s"
+            " AND target = %(target)s AND mode = 'execute'"
+            " ORDER BY batch_number DESC LIMIT 1)"
+            " ORDER BY batch_number",
+            self._key(),
+        ).fetchall()
+        return tuple(decode(row[0]) for row in rows)
+
+    @record_keeping
+    def recent_alerts(self, limit: int) -> tuple[Alert, ...]:
+        rows = self._connection.execute(
+            "SELECT coalesce(finished_at, started_at), run_id, mode, stop_reason, stop_detail"
+            " FROM run WHERE list = %(list)s AND target = %(target)s AND alert"
+            " ORDER BY coalesce(finished_at, started_at) DESC LIMIT %(limit)s",
+            {**self._key(), "limit": limit},
+        ).fetchall()
+        alerts = []
+        for at, run_id, mode, reason, detail in rows:
+            stop = _stop(reason, detail)
+            assert stop is not None
+            alerts.append(Alert(at, run_id, RunMode(mode), stop))
+        return tuple(alerts)
+
+    @record_keeping
+    def last_run(self) -> RunRecord | None:
+        row = self._connection.execute(
+            f"SELECT {_RUN_COLUMNS} FROM run WHERE list = %(list)s AND target = %(target)s"
+            " ORDER BY started_at DESC, run_id DESC LIMIT 1",
+            self._key(),
+        ).fetchone()
+        return self._run(row) if row else None
+
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        """A session lock: it is released when the process ends, however it ends."""
+        lock = f"cht_purge:run:{self._list}:{self._target}"
+        row = self._take(lock)
+        if not row:
+            raise AuditLogBusyError(
+                f"another run holds target {self._target!r} of list {self._list!r}"
+            )
+        try:
+            yield
+        finally:
+            self._release(lock)
+
+    @record_keeping
+    def _take(self, lock: str) -> bool:
+        row = self._connection.execute(
+            "SELECT pg_try_advisory_lock(hashtextextended(%s, 0))", (lock,)
+        ).fetchone()
+        return bool(row and row[0])
+
+    @record_keeping
+    def _release(self, lock: str) -> None:
+        if not self._connection.closed:
+            self._connection.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (lock,))
