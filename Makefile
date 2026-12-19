@@ -4,7 +4,8 @@ PG_CONTAINER ?= cht-purge-test-pg
 PG_PORT ?= 55432
 TEST_DATABASE_URL ?= postgresql://postgres:test@127.0.0.1:$(PG_PORT)/cht_purge_test
 
-.PHONY: install format lint typecheck test test-pg pg-up pg-down check lock image
+.PHONY: install format lint typecheck test test-pg pg-up pg-down check lock image \
+	grafana-preview grafana-preview-down
 
 install:
 	$(PY) -m pip install -e '.[dev]'
@@ -16,7 +17,7 @@ format:
 lint:
 	$(PY) -m ruff format --check src tests
 	$(PY) -m ruff check src tests
-	.venv/bin/shellcheck release.sh
+	.venv/bin/shellcheck release.sh deploy/grafana/preview/preview.sh
 
 typecheck:
 	$(PY) -m mypy
@@ -37,6 +38,13 @@ test-pg:
 	CHT_PURGE_TEST_DATABASE_URL=$(TEST_DATABASE_URL) CHT_PURGE_REQUIRE_POSTGRESQL=1 $(PY) -m pytest -q
 
 check: lint typecheck test
+
+# Local look at the Grafana dashboard with synthetic data (needs Docker). Never for production.
+grafana-preview:
+	deploy/grafana/preview/preview.sh up
+
+grafana-preview-down:
+	deploy/grafana/preview/preview.sh down
 
 # Regenerate the hash-locked requirements the container image installs.
 lock:

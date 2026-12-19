@@ -1,0 +1,50 @@
+# Local preview of the CHT purge dashboard: a disposable PostgreSQL filled with synthetic history
+# and a Grafana with the files of deploy/grafana provisioned. Started by preview.sh; bound to
+# 127.0.0.1 only, with throwaway passwords and anonymous admin access. Never use in production.
+name: cht-purge-grafana-preview
+
+services:
+  postgres:
+    image: postgres:16
+    command:
+      - postgres
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem
+      - -c
+      - ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
+    environment:
+      POSTGRES_PASSWORD: ${PREVIEW_ADMIN_PASSWORD:-}
+      POSTGRES_DB: cht_purge
+    ports:
+      - 127.0.0.1:${PREVIEW_POSTGRES_PORT:-55434}:5432
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -U, postgres, -d, cht_purge]
+      interval: 1s
+      retries: 60
+
+  grafana:
+    image: ${PREVIEW_GRAFANA_IMAGE:-grafana/grafana-oss:10.0.13}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      CHT_PURGE_GRAFANA_DB_HOST: postgres:5432
+      CHT_PURGE_GRAFANA_DB_USER: purge_dashboard
+      CHT_PURGE_GRAFANA_DB_NAME: cht_purge
+      CHT_PURGE_GRAFANA_DB_PASSWORD: ${PREVIEW_READER_PASSWORD:-}
+    ports:
+      - 127.0.0.1:${PREVIEW_GRAFANA_PORT:-3000}:3000
+    volumes:
+      - ../provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ../provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ../provisioning/alerting:/etc/grafana/provisioning/alerting:ro
+      - ../dashboards:/etc/grafana/dashboards/cht-purge:ro

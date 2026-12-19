@@ -249,3 +249,35 @@ class TestAgainstPostgresql:
         ]
         assert rows[0][:2] == ("l", "document")
         assert float(rows[0][2]) > alerts()["x-thresholds"]["stalled_minutes"]
+
+
+class TestPreview:
+    COMPOSE = ROOT / "preview" / "compose.yaml"
+
+    def services(self) -> dict[str, Any]:
+        loaded: dict[str, Any] = yaml.safe_load(self.COMPOSE.read_text(encoding="utf-8"))
+        return loaded["services"]  # type: ignore[no-any-return]
+
+    def test_listens_on_localhost_only(self) -> None:
+        for service in self.services().values():
+            assert all(str(port).startswith("127.0.0.1:") for port in service["ports"])
+
+    def test_provisions_the_shipped_files(self) -> None:
+        mounts = {
+            volume.split(":")[1]: (self.COMPOSE.parent / volume.split(":")[0]).resolve()
+            for volume in self.services()["grafana"]["volumes"]
+        }
+        assert mounts == {
+            "/etc/grafana/provisioning/datasources": DATASOURCE.parent,
+            "/etc/grafana/provisioning/dashboards": PROVIDER.parent,
+            "/etc/grafana/provisioning/alerting": ALERTS.parent,
+            "/etc/grafana/dashboards/cht-purge": DASHBOARD.parent,
+        }
+        (provider,) = yaml.safe_load(PROVIDER.read_text(encoding="utf-8"))["providers"]
+        assert provider["options"]["path"] == "/etc/grafana/dashboards/cht-purge"
+
+    def test_runs_the_minimum_grafana_with_encrypted_postgresql(self) -> None:
+        services = self.services()
+        assert services["grafana"]["image"].endswith("grafana/grafana-oss:10.0.13}")
+        assert "ssl=on" in services["postgres"]["command"]
+        assert services["postgres"]["tmpfs"] == ["/var/lib/postgresql/data"]

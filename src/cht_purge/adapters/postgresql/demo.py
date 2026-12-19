@@ -105,8 +105,8 @@ def load_demo(
     seed: int = 7,
 ) -> DemoSummary:
     """Write ``days`` of history ending at ``now``: weeknight windows, one index slowly becoming
-    the bottleneck, an alarm, an abandoned run, a dry run, a related target, and an open run if
-    ``now`` is inside a window."""
+    the bottleneck, an alarm and an abandoned run in the last week, a dry run, a related target,
+    and an open run if ``now`` is inside a window."""
     database.run(lambda connection: migrate(connection, database.schema))
     sizes = partitions or DEFAULT_PARTITIONS
     start = (now - timedelta(days=days)).replace(hour=12, minute=0, second=0, microsecond=0)
@@ -125,16 +125,15 @@ def load_demo(
         PostgresAuditLog(database, LIST, DOCUMENT.name), source, DOCUMENT, rng, days, queue
     )
     _dry_run(document, start + timedelta(hours=3))
-    night = 0
+    nights = []
     day = start.date()
-    while True:
-        opens = datetime.combine(day, time(20), tzinfo=UTC)
-        if opens >= now:
-            break
+    while (opens := datetime.combine(day, time(20), tzinfo=UTC)) < now:
         if day.weekday() < 5:
-            _night(document, night, opens, now)
-            night += 1
+            nights.append(opens)
         day += timedelta(days=1)
+    alarm, abandoned = len(nights) - 4, len(nights) - 3
+    for night, opens in enumerate(nights):
+        _night(document, night, opens, now, alarm=night == alarm, abandoned=night == abandoned)
     source.register(INFO)
     info = _History(
         PostgresAuditLog(database, LIST, INFO.name), source, INFO, rng, days, document.settled
@@ -167,14 +166,14 @@ def _dry_run(history: _History, at: datetime) -> None:
     history.runs += 1
 
 
-def _night(history: _History, night: int, opens: datetime, now: datetime) -> None:
+def _night(
+    history: _History, night: int, opens: datetime, now: datetime, *, alarm: bool, abandoned: bool
+) -> None:
     rng = history.rng
     begin = opens + timedelta(seconds=rng.randint(5, 90))
     closes = opens + timedelta(hours=9)
-    alarm_at = 40 if night == 1 else None
-    abandoned = night == 2
-    if night == 3:
-        history.audit.abandon_unfinished(begin)
+    alarm_at = 40 if alarm else None
+    history.audit.abandon_unfinished(begin)
     run = RunRecord(
         _run_id(begin),
         history.target.name,
