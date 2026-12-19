@@ -4,19 +4,20 @@ from dataclasses import dataclass
 
 from cht_purge.application.ports import AuditLog, CandidateSource, Clock
 from cht_purge.application.settings import PurgeSettings
-from cht_purge.domain.identifiers import CandidateId, DocumentId
-from cht_purge.domain.run import BatchPosition, Checkpoint, PurgeRun, RunMode
+from cht_purge.domain.candidates import CandidateSlice
+from cht_purge.domain.identifiers import DocumentId
+from cht_purge.domain.run import PurgeRun, RunMode
 
 
 @dataclass(frozen=True)
 class Preview:
-    position: BatchPosition | None
-    candidates: tuple[CandidateId, ...]
+    batch_number: int
+    candidates: CandidateSlice | None
     document_ids: tuple[DocumentId, ...]
 
 
 class PlanRun:
-    """Start a run from the recorded checkpoint, refusing a changed candidate source."""
+    """Start a run after the last recorded batch, refusing a changed candidate source."""
 
     def __init__(
         self, source: CandidateSource, audit: AuditLog, clock: Clock, settings: PurgeSettings
@@ -26,21 +27,26 @@ class PlanRun:
         self._clock = clock
         self._settings = settings
 
-    def execute(self, mode: RunMode, max_batches: int) -> PurgeRun:
+    def execute(self, mode: RunMode, max_batches: int | None) -> PurgeRun:
         return PurgeRun.start(
             run_id=self._clock.now().strftime("%Y%m%dT%H%M%S%fZ"),
+            target=self._settings.target.name,
             mode=mode,
             max_batches=max_batches,
-            batch_size=self._settings.batch_size,
-            partitions=self._source.partitions(),
-            checkpoint=Checkpoint.from_records(self._audit.records()),
+            last_batch_number=self._audit.last_batch_number(),
+            recorded_fingerprint=self._audit.recorded_fingerprint(),
             source_fingerprint=self._source.fingerprint(),
         )
 
     def preview(self) -> Preview:
-        position = self.execute(RunMode.DRY_RUN, max_batches=1).next_position()
-        if position is None:
-            return Preview(None, (), ())
-        candidates = self._source.candidates(position.partition, position.offset, position.limit)
-        template = self._settings.document_id_template
-        return Preview(position, candidates, tuple(template.render(c) for c in candidates))
+        run = self.execute(RunMode.DRY_RUN, max_batches=1)
+        target = self._settings.target
+        candidates = self._source.next_pending(target, None, self._settings.pace.batch_size.value)
+        if candidates is None:
+            return Preview(run.next_batch_number, None, ())
+        template = target.document_id_template
+        return Preview(
+            run.next_batch_number,
+            candidates,
+            tuple(template.render(c) for c in candidates.ids),
+        )

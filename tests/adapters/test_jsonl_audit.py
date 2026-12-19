@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import stat
 from datetime import UTC, datetime
@@ -7,7 +8,7 @@ import pytest
 
 from cht_purge.adapters.jsonl_audit import AuditLogError, JsonlAuditLog
 from cht_purge.application.ports import AuditLogBusyError
-from cht_purge.domain.audit import BatchRecord, IndexCatchUp, PurgeOutcome
+from cht_purge.domain.audit import BatchRecord, IndexCatchUp, PurgeOutcome, RunRecord
 from cht_purge.domain.batch import Discarded, DiscardKind, PurgeStatus
 from cht_purge.domain.health import (
     ApplicationHealth,
@@ -111,7 +112,8 @@ def test_one_readable_json_object_per_line(tmp_path: Path) -> None:
     lines = path.read_text().splitlines()
     assert len(lines) == 2
     first = json.loads(lines[0])
-    assert first["schema_version"] == 1
+    assert first["schema_version"] == 2
+    assert first["record_type"] == "batch"
     assert first["stop"] == {
         "reason": "max_batches_reached",
         "detail": "1 batch(es) done",
@@ -152,3 +154,35 @@ def test_exclusive_lock_refuses_a_second_holder(tmp_path: Path) -> None:
         pass
     with second.exclusive():
         pass
+
+
+def test_runs_are_recorded_and_the_latest_state_wins(tmp_path: Path) -> None:
+    log = JsonlAuditLog(tmp_path / "run.jsonl")
+    started = RunRecord("r1", "document", RunMode.EXECUTE, None, T0, "fp")
+    log.start_run(started)
+    assert log.last_run() == started
+    alert = Stop(StopReason.NODE_MISSING, "node2")
+    finished = dataclasses.replace(started, finished_at=T0.replace(minute=5), stop=alert, batches=0)
+    log.finish_run(finished)
+    assert JsonlAuditLog(log.path).runs() == (finished,)
+    assert [a.stop for a in log.recent_alerts(5)] == [alert]
+
+
+def test_queries_over_batches(tmp_path: Path) -> None:
+    log = JsonlAuditLog(tmp_path / "run.jsonl")
+    log.append(full_record(1))
+    log.append(full_record(2))
+    assert log.last_batch_number() == 2
+    assert log.recorded_fingerprint() == "sha256:abc"
+    assert [r.batch_number for r in log.latest_run_batches()] == [1, 2]
+
+
+def test_reads_schema_version_1_batches_and_null_offsets(tmp_path: Path) -> None:
+    path = tmp_path / "run.jsonl"
+    JsonlAuditLog(path).append(dataclasses.replace(full_record(), offset=None))
+    data = json.loads(path.read_text())
+    data["schema_version"] = 1
+    del data["record_type"]
+    path.write_text(json.dumps(data) + "\n")
+    (record,) = JsonlAuditLog(path).records()
+    assert record.offset is None

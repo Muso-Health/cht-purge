@@ -1,4 +1,4 @@
-"""Why a run stops. Every reason except the two normal ones is an alert."""
+"""Why a run stops. Reasons that are not normal ends are alerts."""
 
 from __future__ import annotations
 
@@ -9,6 +9,9 @@ from enum import StrEnum
 class StopReason(StrEnum):
     MAX_BATCHES_REACHED = "max_batches_reached"
     CANDIDATES_EXHAUSTED = "candidates_exhausted"
+    WINDOW_CLOSED = "window_closed"
+    MAX_DURATION_REACHED = "max_duration_reached"
+    INTERRUPTED = "interrupted"
     PURGE_FAILED = "purge_failed"
     PARTIAL_PURGE = "partial_purge"
     INDEX_CATCH_UP_TIMEOUT = "index_catch_up_timeout"
@@ -22,10 +25,21 @@ class StopReason(StrEnum):
 
     @property
     def is_alert(self) -> bool:
-        return self not in {StopReason.MAX_BATCHES_REACHED, StopReason.CANDIDATES_EXHAUSTED}
+        return self not in _NORMAL
 
 
 @dataclass(frozen=True)
 class Stop:
     reason: StopReason
     detail: str
+
+
+_NORMAL = frozenset(
+    {
+        StopReason.MAX_BATCHES_REACHED,
+        StopReason.CANDIDATES_EXHAUSTED,
+        StopReason.WINDOW_CLOSED,
+        StopReason.MAX_DURATION_REACHED,
+        StopReason.INTERRUPTED,
+    }
+)

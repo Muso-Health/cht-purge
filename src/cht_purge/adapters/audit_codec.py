@@ -1,4 +1,4 @@
-"""JSON representation of audit records (schema version 1).
+"""JSON representation of audit records (schema version 2; version 1 batch lines are read too).
 
 Derived values (median latency, error rate, alert flag) are written for readers and ignored on read.
 """
@@ -8,7 +8,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from cht_purge.domain.audit import BatchRecord, IndexCatchUp, PurgeOutcome
+from cht_purge.domain.audit import BatchRecord, IndexCatchUp, PurgeOutcome, RunRecord
 from cht_purge.domain.batch import Discarded, DiscardKind, PurgeStatus
 from cht_purge.domain.health import (
     ApplicationHealth,
@@ -23,12 +23,14 @@ from cht_purge.domain.indexes import DatabaseInfo, IndexKind, WatchedIndex
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.stop import Stop, StopReason
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+READABLE_VERSIONS = {1, 2}
 
 
 def encode(record: BatchRecord) -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
+        "record_type": "batch",
         "run_id": record.run_id,
         "mode": record.mode.value,
         "partition": record.partition,
@@ -71,14 +73,60 @@ def encode(record: BatchRecord) -> dict[str, Any]:
             for c in record.catch_up
         ],
         "health": _encode_health(record.health),
-        "stop": None
-        if record.stop is None
-        else {
-            "reason": record.stop.reason.value,
-            "detail": record.stop.detail,
-            "alert": record.stop.reason.is_alert,
-        },
+        "stop": _encode_stop(record.stop),
     }
+
+
+def _encode_stop(stop: Stop | None) -> dict[str, Any] | None:
+    if stop is None:
+        return None
+    return {"reason": stop.reason.value, "detail": stop.detail, "alert": stop.reason.is_alert}
+
+
+def _decode_stop(data: dict[str, Any] | None) -> Stop | None:
+    return None if data is None else Stop(StopReason(data["reason"]), data["detail"])
+
+
+def encode_run(run: RunRecord) -> dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "record_type": "run",
+        "run_id": run.run_id,
+        "target": run.target,
+        "mode": run.mode.value,
+        "max_batches": run.max_batches,
+        "started_at": run.started_at.isoformat(),
+        "source_fingerprint": run.source_fingerprint,
+        "finished_at": run.finished_at.isoformat() if run.finished_at else None,
+        "stop": _encode_stop(run.stop),
+        "batches": run.batches,
+    }
+
+
+def decode_run(data: dict[str, Any]) -> RunRecord:
+    _check_version(data)
+    finished = data["finished_at"]
+    return RunRecord(
+        run_id=str(data["run_id"]),
+        target=str(data["target"]),
+        mode=RunMode(data["mode"]),
+        max_batches=data["max_batches"],
+        started_at=datetime.fromisoformat(data["started_at"]),
+        source_fingerprint=str(data["source_fingerprint"]),
+        finished_at=datetime.fromisoformat(finished) if finished else None,
+        stop=_decode_stop(data["stop"]),
+        batches=int(data["batches"]),
+    )
+
+
+def is_run(data: dict[str, Any]) -> bool:
+    return data.get("record_type") == "run"
+
+
+def _check_version(data: dict[str, Any]) -> None:
+    version = data.get("schema_version")
+    if version not in READABLE_VERSIONS:
+        raise ValueError(f"unsupported schema_version {version!r}")
 
 
 def _encode_database(info: DatabaseInfo | None) -> dict[str, Any] | None:
@@ -137,17 +185,14 @@ def _encode_health(snapshot: HealthSnapshot | None) -> dict[str, Any] | None:
 
 
 def decode(data: dict[str, Any]) -> BatchRecord:
-    version = data.get("schema_version")
-    if version != SCHEMA_VERSION:
-        raise ValueError(f"unsupported schema_version {version!r}")
+    _check_version(data)
     purge = data["purge"]
-    stop = data["stop"]
     return BatchRecord(
         run_id=str(data["run_id"]),
         mode=RunMode(data["mode"]),
         partition=str(data["partition"]),
         batch_number=int(data["batch_number"]),
-        offset=int(data["offset"]),
+        offset=None if data["offset"] is None else int(data["offset"]),
         consumed=int(data["consumed"]),
         started_at=datetime.fromisoformat(data["started_at"]),
         finished_at=datetime.fromisoformat(data["finished_at"]),
@@ -179,7 +224,7 @@ def decode(data: dict[str, Any]) -> BatchRecord:
             for c in data["catch_up"]
         ),
         health=_decode_health(data["health"]),
-        stop=None if stop is None else Stop(StopReason(stop["reason"]), stop["detail"]),
+        stop=_decode_stop(data["stop"]),
     )
 
 

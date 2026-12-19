@@ -59,7 +59,13 @@ class Cli:
 
     def audit(self) -> list[dict[str, Any]]:
         path = self.tmp_path / "audit" / "example--old-reports.jsonl"
-        return [json.loads(line) for line in path.read_text().splitlines()]
+        lines = [json.loads(line) for line in path.read_text().splitlines()]
+        return [line for line in lines if line["record_type"] == "batch"]
+
+    def runs(self) -> list[dict[str, Any]]:
+        path = self.tmp_path / "audit" / "example--old-reports.jsonl"
+        lines = [json.loads(line) for line in path.read_text().splitlines()]
+        return [line for line in lines if line["record_type"] == "run"]
 
 
 @pytest.fixture
@@ -136,7 +142,8 @@ class TestRun:
             "kind": "missing",
             "detail": "",
         }
-        assert records[-1]["stop"]["reason"] == "candidates_exhausted"
+        assert records[-1]["stop"] is None
+        assert cli.runs()[-1]["stop"]["reason"] == "candidates_exhausted"
 
     def test_alert_exits_with_alert_code(self, cli: Cli) -> None:
         cli.couch.down_nodes = {"couchdb@node2"}
@@ -148,7 +155,18 @@ class TestRun:
         cli.couch.overrides[("POST", "/medic/_purge")] = httpx.Response(500, json={"error": "x"})
         assert cli("run", "--execute", "--confirm-host", "cht.example.org") == EXIT_ALERT
         assert cli.audit()[0]["stop"]["reason"] == "purge_failed"
+        assert cli.runs()[-1]["stop"]["reason"] == "purge_failed"
         assert cli.audit()[0]["consumed"] == 0
+
+    def test_unlimited_batches(self, cli: Cli) -> None:
+        args = ("run", "--execute", "--confirm-host", "cht.example.org")
+        assert cli(*args, "--max-batches", "unlimited") == EXIT_OK
+        assert "no batch limit" in cli.output
+        assert cli.runs()[-1]["stop"]["reason"] == "candidates_exhausted"
+
+    def test_bad_batch_limit_is_refused(self, cli: Cli) -> None:
+        with pytest.raises(SystemExit):
+            cli("run", "--max-batches", "lots")
 
     def test_missing_credentials_stop_before_any_request(self, cli: Cli) -> None:
         assert cli("run", environ={"PURGE_USER": USER}) == EXIT_ERROR
@@ -188,7 +206,7 @@ class TestHealthAndStatus:
 
     def test_status_without_records(self, cli: Cli) -> None:
         assert cli("status") == EXIT_OK
-        assert "no batch recorded yet" in cli.output
+        assert "no run recorded yet" in cli.output
 
 
 def test_password_never_appears_in_any_output(cli: Cli) -> None:

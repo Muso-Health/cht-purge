@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 
 from cht_purge.adapters.http import JsonHttp
@@ -45,8 +46,14 @@ class CouchDB3DocumentStore:
         except ValueError as error:
             raise UnexpectedResponseError(f"_dbs_info: {error}") from error
 
-    def fetch(self, ids: Sequence[DocumentId]) -> Mapping[DocumentId, StoredDocument | None]:
-        return {document_id: self._open_revs(document_id) for document_id in ids}
+    def fetch(
+        self, ids: Sequence[DocumentId], concurrency: int = 1
+    ) -> Mapping[DocumentId, StoredDocument | None]:
+        if concurrency <= 1 or len(ids) <= 1:
+            return {document_id: self._open_revs(document_id) for document_id in ids}
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            documents = list(pool.map(self._open_revs, ids))
+        return dict(zip(ids, documents, strict=True))
 
     def _open_revs(self, document_id: DocumentId) -> StoredDocument | None:
         path = f"{self._root}/{segment(document_id)}"

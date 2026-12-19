@@ -16,16 +16,18 @@ from .config import Config
 
 def header(config: Config) -> str:
     instance = config.instance
+    target = config.settings.target
     return (
         f"job {config.name} | instance {instance.name} ({instance.environment}) | "
-        f"host {instance.hostname} | database {config.settings.database}"
+        f"host {instance.hostname} | target {target.name} | database {target.database}"
     )
 
 
-def mode_banner(mode: RunMode, max_batches: int) -> str:
+def mode_banner(mode: RunMode, max_batches: int | None) -> str:
+    limit = "no batch limit" if max_batches is None else f"max {max_batches} batch(es)"
     if mode is RunMode.EXECUTE:
-        return f"mode: EXECUTE, documents will be permanently purged (max {max_batches} batch(es))"
-    return f"mode: DRY RUN, nothing will be purged (max {max_batches} batch(es))"
+        return f"mode: EXECUTE, documents will be permanently purged ({limit})"
+    return f"mode: DRY RUN, nothing will be purged ({limit})"
 
 
 def stop_line(stop: Stop | None) -> str:
@@ -45,8 +47,13 @@ def _health_brief(snapshot: HealthSnapshot | None) -> str:
     return f"app {latency}, {app.error_rate:.0%} errors, nodes {nodes}/{expected}"
 
 
+def _span(record: BatchRecord) -> str:
+    if record.offset is None:
+        return record.partition
+    return f"{record.partition} {record.offset}-{record.offset + len(record.requested) - 1}"
+
+
 def batch_line(record: BatchRecord) -> str:
-    end = record.offset + len(record.requested) - 1
     kinds = Counter(d.kind.value for d in record.discarded)
     discarded = f"discarded {len(record.discarded)}"
     if kinds:
@@ -61,7 +68,7 @@ def batch_line(record: BatchRecord) -> str:
         for c in record.catch_up
     )
     return (
-        f"batch {record.batch_number} [{record.partition} {record.offset}-{end}] "
+        f"batch {record.batch_number} [{_span(record)}] "
         f"requested {len(record.requested)}, purged {len(record.purged)}, {discarded} | "
         f"{purge} | catch-up {catch_up or 'n/a'} | {_health_brief(record.health)}"
     )
@@ -79,17 +86,18 @@ def run_summary(report: RunReport) -> list[str]:
 
 
 def preview(report: Preview, status: StatusReport) -> list[str]:
-    lines = [f"{p.key}: {p.consumed}/{p.total} done" for p in status.summary.partitions]
-    if report.position is None:
+    lines = [f"{p.key}: {p.done}/{p.total} done" for p in status.summary.partitions]
+    candidates = report.candidates
+    if candidates is None:
         lines.append("nothing left to purge")
         return lines
-    position = report.position
+    where = f", offset {candidates.offset}" if candidates.offset is not None else ""
     lines.append(
-        f"next batch {position.batch_number}: partition {position.partition}, "
-        f"offset {position.offset}, {len(report.candidates)} candidate(s)"
+        f"next batch {report.batch_number}: partition {candidates.partition}{where}, "
+        f"{len(candidates.ids)} candidate(s)"
     )
-    lines.append("candidates: " + ", ".join(report.candidates))
-    if tuple(report.document_ids) != tuple(str(c) for c in report.candidates):
+    lines.append("candidates: " + ", ".join(candidates.ids))
+    if report.document_ids != tuple(str(c) for c in candidates.ids):
         lines.append("document ids: " + ", ".join(report.document_ids))
     return lines
 
@@ -149,17 +157,17 @@ def _when(moment: datetime | None) -> str:
 def status(report: StatusReport) -> list[str]:
     summary = report.summary
     lines = [
-        f"{'partition':<20} {'total':>10} {'done':>10} {'purged':>10} {'remaining':>10} {'%':>7}"
+        f"{'partition':<16} {'total':>10} {'purged':>10} {'absent':>10} {'skipped':>10} "
+        f"{'pending':>10} {'%':>7}"
     ]
     for p in summary.partitions:
         lines.append(
-            f"{p.key:<20} {p.total:>10} {p.consumed:>10} {p.purged:>10} "
-            f"{p.remaining:>10} {p.percent:>6.1f}%"
+            f"{p.key:<16} {p.total:>10} {p.purged:>10} {p.absent:>10} {p.skipped:>10} "
+            f"{p.pending:>10} {p.percent:>6.1f}%"
         )
-    lines.append(f"total remaining: {summary.total_remaining}")
-    if report.batches_recorded == 0:
-        lines.append("no batch recorded yet")
-        return lines
+    lines.append(f"total pending: {summary.total_pending}")
+    if not report.source_matches_checkpoint:
+        lines.append("WARNING: the candidate list differs from the one recorded progress refers to")
     if summary.rate is not None:
         lines.append(
             f"rate (latest run): {summary.rate.candidates_per_hour:.0f} candidates/h, "
@@ -169,13 +177,16 @@ def status(report: StatusReport) -> list[str]:
             f"estimated completion: {_when(summary.estimated_completion)} "
             f"(in {summary.estimated_remaining})"
         )
-    if not report.source_matches_checkpoint:
-        lines.append("WARNING: the candidate file differs from the one recorded progress refers to")
-    lines.append("last " + stop_line(summary.last_stop))
+    if summary.last_run_unfinished:
+        lines.append("last run: unfinished (still running, or ended without recording its end)")
+    elif summary.last_stop is None:
+        lines.append("no run recorded yet")
+    else:
+        lines.append("last " + stop_line(summary.last_stop))
     if summary.last_alerts:
         lines.append("last alerts:")
         lines.extend(
-            f"  {_when(a.at)} batch {a.batch_number} ({a.mode}) {a.stop.reason}: {a.stop.detail}"
+            f"  {_when(a.at)} run {a.run_id} ({a.mode}) {a.stop.reason}: {a.stop.detail}"
             for a in summary.last_alerts
         )
     return lines

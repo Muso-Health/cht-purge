@@ -1,10 +1,12 @@
 import pytest
 
 from cht_purge.domain.batch import BatchSize
+from cht_purge.domain.candidates import Candidate, CandidateCursor, CandidateSlice
+from cht_purge.domain.identifiers import CandidateId
+from cht_purge.domain.pace import Pace
 from cht_purge.domain.run import (
     CandidateSourceChangedError,
     Checkpoint,
-    Partition,
     PurgeRun,
     RunMode,
 )
@@ -12,25 +14,31 @@ from cht_purge.domain.stop import Stop, StopReason
 
 from .builders import record
 
-PARTITIONS = (Partition("p1", 5), Partition("p2", 3))
-
 
 def start(
-    checkpoint: Checkpoint | None = None,
     *,
     mode: RunMode = RunMode.EXECUTE,
-    max_batches: int = 10,
-    size: int = 2,
+    max_batches: int | None = 10,
+    last_batch_number: int = 0,
+    recorded: str | None = None,
     fingerprint: str = "fp",
 ) -> PurgeRun:
     return PurgeRun.start(
         run_id="run-2",
+        target="document",
         mode=mode,
         max_batches=max_batches,
-        batch_size=BatchSize(size),
-        partitions=PARTITIONS,
-        checkpoint=checkpoint or Checkpoint.empty(),
+        last_batch_number=last_batch_number,
+        recorded_fingerprint=recorded,
         source_fingerprint=fingerprint,
+    )
+
+
+def slice_of(*ids: str, partition: str = "p1", position: str = "2") -> CandidateSlice:
+    return CandidateSlice(
+        tuple(Candidate(CandidateId(i), partition) for i in ids),
+        CandidateCursor(partition, position),
+        offset=0,
     )
 
 
@@ -52,7 +60,6 @@ class TestCheckpoint:
         )
         assert checkpoint.offset("p1") == 4
         assert checkpoint.last_batch_number == 3
-        assert checkpoint.purged("p1") == 5
 
     def test_keeps_latest_fingerprint(self) -> None:
         checkpoint = Checkpoint.from_records(
@@ -62,80 +69,62 @@ class TestCheckpoint:
 
 
 class TestPurgeRun:
-    def test_first_position_starts_at_beginning(self) -> None:
-        position = start().next_position()
-        assert position is not None
-        assert (position.partition, position.offset, position.limit, position.batch_number) == (
-            "p1",
-            0,
-            2,
-            1,
-        )
-
-    def test_resumes_after_checkpoint(self) -> None:
-        checkpoint = Checkpoint.from_records(
-            [record(number=1, consumed=2), record(number=2, offset=2, consumed=2)]
-        )
-        position = start(checkpoint).next_position()
-        assert position is not None
-        assert (position.partition, position.offset, position.limit, position.batch_number) == (
-            "p1",
-            4,
-            1,
-            3,
-        )
-
-    def test_moves_to_next_partition_and_never_spans_two(self) -> None:
-        checkpoint = Checkpoint.from_records([record(consumed=5)])
-        position = start(checkpoint).next_position()
-        assert position is not None
-        assert (position.partition, position.offset, position.limit) == ("p2", 0, 2)
+    def test_numbers_batches_after_the_last_recorded_one(self) -> None:
+        run = start(last_batch_number=4)
+        assert run.begin(slice_of("a", "b")) == 5
+        assert run.cursor is None
 
     def test_refuses_to_resume_with_changed_source(self) -> None:
-        checkpoint = Checkpoint.from_records([record(fingerprint="old")])
         with pytest.raises(CandidateSourceChangedError):
-            start(checkpoint, fingerprint="new")
+            start(recorded="old", fingerprint="new")
 
-    def test_advances_in_memory_after_each_record(self) -> None:
+    def test_record_advances_cursor_and_numbering(self) -> None:
         run = start()
+        run.begin(slice_of("a", "b", position="2"))
         run.record(record(number=1, consumed=2, run_id="run-2"))
-        position = run.next_position()
-        assert position is not None
-        assert (position.offset, position.batch_number) == (2, 2)
+        assert run.cursor == CandidateCursor("p1", "2")
+        assert run.begin(slice_of("c", position="3")) == 2
 
-    def test_failed_batch_does_not_advance(self) -> None:
+    def test_record_must_match_the_open_batch(self) -> None:
         run = start()
-        run.record(record(number=1, consumed=0))
-        position = run.next_position()
-        assert position is not None
-        assert position.offset == 0
-
-    def test_record_must_match_position(self) -> None:
-        run = start()
+        with pytest.raises(ValueError, match="no batch"):
+            run.record(record(number=1))
+        run.begin(slice_of("a", "b"))
         with pytest.raises(ValueError, match="does not match"):
-            run.record(record(number=1, offset=2))
+            run.record(record(number=2))
 
-    def test_stops_after_max_batches(self) -> None:
+    def test_one_batch_at_a_time(self) -> None:
+        run = start()
+        run.begin(slice_of("a", "b"))
+        with pytest.raises(ValueError, match="already open"):
+            run.begin(slice_of("c"))
+
+    def test_stops_after_max_batches_and_marks_the_record(self) -> None:
         run = start(max_batches=1)
-        run.record(record(number=1, consumed=2))
+        run.begin(slice_of("a", "b"))
+        final = run.record(record(number=1, consumed=2))
         assert run.stop == Stop(StopReason.MAX_BATCHES_REACHED, "1 batch(es) done")
-        assert run.next_position() is None
+        assert final.stop == run.stop
 
-    def test_stops_when_candidates_exhausted(self) -> None:
-        checkpoint = Checkpoint.from_records(
-            [record(consumed=5), record(number=2, partition="p2", consumed=3)]
-        )
-        run = start(checkpoint)
-        assert run.next_position() is None
-        assert run.stop is not None
-        assert run.stop.reason is StopReason.CANDIDATES_EXHAUSTED
+    def test_unlimited_batches(self) -> None:
+        run = start(max_batches=None)
+        for number in range(1, 4):
+            run.begin(slice_of("a", "b"))
+            run.record(record(number=number, consumed=2))
+        assert run.stop is None
+
+    def test_no_batch_after_a_stop(self) -> None:
+        run = start()
+        run.halt(Stop(StopReason.CANDIDATES_EXHAUSTED, "done"))
+        with pytest.raises(ValueError, match="stopped"):
+            run.begin(slice_of("a"))
 
     def test_alert_in_record_stops_run(self) -> None:
         run = start()
         alert = Stop(StopReason.PARTIAL_PURGE, "b not purged")
+        run.begin(slice_of("a", "b"))
         run.record(record(number=1, consumed=0, stop=alert))
         assert run.stop == alert
-        assert run.next_position() is None
 
     def test_stop_cannot_be_overridden(self) -> None:
         run = start()
@@ -148,6 +137,26 @@ class TestPurgeRun:
             start(max_batches=0)
 
     def test_stop_reasons_know_if_they_are_alerts(self) -> None:
-        assert not StopReason.MAX_BATCHES_REACHED.is_alert
-        assert not StopReason.CANDIDATES_EXHAUSTED.is_alert
-        assert StopReason.PURGE_FAILED.is_alert
+        normal = {
+            StopReason.MAX_BATCHES_REACHED,
+            StopReason.CANDIDATES_EXHAUSTED,
+            StopReason.WINDOW_CLOSED,
+            StopReason.MAX_DURATION_REACHED,
+            StopReason.INTERRUPTED,
+        }
+        for reason in StopReason:
+            assert reason.is_alert is (reason not in normal)
+
+
+class TestPace:
+    def test_valid(self) -> None:
+        pace = Pace(BatchSize(50), 10.0, 4)
+        assert (pace.batch_size.value, pace.pause_seconds, pace.fetch_concurrency) == (50, 10.0, 4)
+
+    def test_rejects_bad_values(self) -> None:
+        with pytest.raises(ValueError, match="pause"):
+            Pace(BatchSize(1), -1.0, 1)
+        with pytest.raises(ValueError, match="fetch_concurrency"):
+            Pace(BatchSize(1), 1.0, 0)
+        with pytest.raises(ValueError, match="fetch_concurrency"):
+            Pace(BatchSize(1), 1.0, 33)

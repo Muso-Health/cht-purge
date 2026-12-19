@@ -7,7 +7,10 @@ import pytest
 from cht_purge.cli.config import ConfigError, load_config, read_credentials
 from cht_purge.domain.batch import BatchSize
 from cht_purge.domain.eligibility import DateBefore, DateFormat, FieldEquals, FieldIn
+from cht_purge.domain.identifiers import DocumentIdTemplate
 from cht_purge.domain.indexes import WatchedIndex
+from cht_purge.domain.pace import Pace
+from cht_purge.domain.targets import Target
 
 from .sample_config import config_data, write_config
 
@@ -32,7 +35,8 @@ class TestValidConfig:
         assert config.instance.hostname == "cht.example.org"
         assert config.instance.environment == "test"
         assert settings.database == "medic"
-        assert settings.batch_size == BatchSize(2)
+        assert settings.pace == Pace(BatchSize(2), 30.0, 1)
+        assert settings.target == Target("document", "medic", DocumentIdTemplate("{candidate_id}"))
         assert settings.indexes == (
             WatchedIndex.view("medic"),
             WatchedIndex.nouveau("medic", "contacts"),
@@ -72,9 +76,25 @@ class TestValidConfig:
         assert config.settings.document_id_template.template == "{candidate_id}-info"
         assert config.settings.database == "medic-sentinel"
 
+    def test_target_name_and_fetch_concurrency(self, tmp_path: Path) -> None:
+        data = config_data(target={"name": "info", "database": "medic-sentinel"})
+        data["batch"]["fetch_concurrency"] = 4
+        config = load(tmp_path, data)
+        assert config.settings.target.name == "info"
+        assert config.settings.pace.fetch_concurrency == 4
+
+    def test_prerequisite_needs_a_stateful_source(self, tmp_path: Path) -> None:
+        data = config_data(target={"name": "info", "database": "m", "requires": "document"})
+        assert "target.requires" in errors_of(tmp_path, data)
+
+    def test_fetch_concurrency_is_bounded(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["batch"]["fetch_concurrency"] = 100
+        assert "batch.fetch_concurrency" in errors_of(tmp_path, data)
+
     def test_shipped_example_is_valid(self) -> None:
         config = load_config(EXAMPLE)
-        assert config.settings.batch_size.value <= 100
+        assert config.settings.pace.batch_size.value <= 100
 
 
 class TestInvalidConfig:
@@ -131,7 +151,7 @@ class TestInvalidConfig:
     def test_bad_template(self, tmp_path: Path) -> None:
         data = config_data()
         data["target"]["document_id_template"] = "{uuid}"
-        assert "target.document_id_template" in errors_of(tmp_path, data)
+        assert "target: document id template" in errors_of(tmp_path, data)
 
     def test_no_index_watched(self, tmp_path: Path) -> None:
         data = config_data()

@@ -31,11 +31,13 @@ from .config import Config, read_credentials
 
 def candidate_source(config: Config) -> CsvCandidateSource:
     options = config.candidates
+    audit = audit_log(config)
     return CsvCandidateSource(
         options.path,
         id_column=options.id_column,
         partition_column=options.partition_column,
         delimiter=options.delimiter,
+        records=audit.records,
     )
 
 
@@ -48,7 +50,7 @@ def plan_run(config: Config, clock: Clock) -> PlanRun:
 
 
 def report_status(config: Config) -> ReportStatus:
-    return ReportStatus(candidate_source(config), audit_log(config))
+    return ReportStatus(candidate_source(config), audit_log(config), config.settings)
 
 
 @dataclass(frozen=True)
@@ -109,6 +111,7 @@ def run_until_stopped(config: Config, ports: Remote, clock: Clock) -> RunUntilSt
             settings,
         ),
         check_health(config, ports, clock),
+        source,
         audit,
         clock,
         settings,

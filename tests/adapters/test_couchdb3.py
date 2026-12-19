@@ -59,6 +59,11 @@ class TestDocumentStore:
         assert b.revisions == ("1-b", "1-bc")
         assert fetched[DocumentId("missing")] is None
 
+    def test_fetch_in_parallel_returns_the_same_documents(self, couch: FakeCouch) -> None:
+        store = CouchDB3DocumentStore(http(couch), "medic")
+        ids = [DocumentId("a"), DocumentId("b"), DocumentId("missing"), DocumentId("gone")]
+        assert store.fetch(ids, concurrency=4) == store.fetch(ids)
+
     def test_fetch_asks_for_json_open_revs(self, couch: FakeCouch) -> None:
         CouchDB3DocumentStore(http(couch), "medic").fetch([DocumentId("a")])
         request = couch.requests[-1]

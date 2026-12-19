@@ -16,11 +16,15 @@ from cht_purge.application.ports import (
 from cht_purge.application.settings import PurgeSettings
 from cht_purge.domain.audit import BatchRecord, IndexCatchUp, PurgeOutcome
 from cht_purge.domain.batch import Discarded, PurgeStatus, select_for_purge, verify_purge
+from cht_purge.domain.candidates import CandidateSlice
 from cht_purge.domain.health import HealthSnapshot, assess_health
 from cht_purge.domain.identifiers import CandidateId, DocumentId, is_reserved
 from cht_purge.domain.indexes import DatabaseInfo
-from cht_purge.domain.run import BatchPosition, PurgeRun, RunMode
+from cht_purge.domain.outcomes import outcomes_for
+from cht_purge.domain.pace import Pace
+from cht_purge.domain.run import PurgeRun, RunMode
 from cht_purge.domain.stop import Stop, StopReason
+from cht_purge.domain.targets import blocked_candidates
 
 
 @dataclass
@@ -42,7 +46,7 @@ class _Progress:
 
 
 class ExecuteNextBatch:
-    """Run one batch at the run's next position and append its audit record."""
+    """Run one batch on the given candidates, record their outcomes, append the batch record."""
 
     def __init__(
         self,
@@ -64,14 +68,14 @@ class ExecuteNextBatch:
         self._clock = clock
         self._settings = settings
 
-    def execute(self, run: PurgeRun) -> BatchRecord:
-        position = run.next_position()
-        if position is None:
-            raise ValueError("the run has no next batch")
+    def execute(self, run: PurgeRun, candidates: CandidateSlice, pace: Pace) -> BatchRecord:
+        if len(candidates.candidates) > pace.batch_size.value:
+            raise ValueError("the slice is larger than the batch size")
+        number = run.begin(candidates)
         started_at = self._clock.now()
-        progress = _Progress()
+        progress = _Progress(requested=candidates.ids)
         try:
-            self._process(run.mode, position, progress)
+            self._process(run, number, candidates, pace, progress)
         except UnexpectedResponseError as error:
             progress.stop = progress.stop or Stop(StopReason.UNEXPECTED_RESPONSE, str(error))
         self._observe_health(progress)
@@ -79,9 +83,9 @@ class ExecuteNextBatch:
             BatchRecord(
                 run_id=run.run_id,
                 mode=run.mode,
-                partition=position.partition,
-                batch_number=position.batch_number,
-                offset=position.offset,
+                partition=candidates.partition,
+                batch_number=number,
+                offset=candidates.offset,
                 consumed=progress.consumed,
                 started_at=started_at,
                 finished_at=self._clock.now(),
@@ -100,14 +104,16 @@ class ExecuteNextBatch:
         self._audit.append(record)
         return record
 
-    def _process(self, mode: RunMode, position: BatchPosition, progress: _Progress) -> None:
-        candidates = self._source.candidates(position.partition, position.offset, position.limit)
-        progress.requested = candidates
-        if len(candidates) != position.limit:
-            raise UnexpectedResponseError(
-                f"candidate source returned {len(candidates)} ids for partition "
-                f"{position.partition!r} at offset {position.offset}, expected {position.limit}"
-            )
+    def _process(
+        self,
+        run: PurgeRun,
+        number: int,
+        candidates: CandidateSlice,
+        pace: Pace,
+        progress: _Progress,
+    ) -> None:
+        target = self._settings.target
+        ids = candidates.ids
         progress.database_before = self._store.database_info()
 
         ready = wait_for_indexes(self._store, self._monitor, self._clock, self._settings)
@@ -116,23 +122,25 @@ class ExecuteNextBatch:
             progress.stop = ready.stop
             return
 
-        template = self._settings.document_id_template
-        rendered = (template.render(c) for c in candidates)
+        template = target.document_id_template
+        blocked = blocked_candidates(target, candidates.candidates)
+        rendered = (template.render(c) for c in ids if c not in blocked)
         document_ids = list(dict.fromkeys(d for d in rendered if not is_reserved(d)))
-        fetched = self._store.fetch(document_ids)
-        selection = select_for_purge(candidates, template, fetched, self._settings.policy)
+        fetched = self._store.fetch(document_ids, pace.fetch_concurrency)
+        selection = select_for_purge(ids, template, fetched, self._settings.policy, blocked)
         progress.discarded = selection.discarded
         request = selection.purge_request()
 
-        if mode is RunMode.DRY_RUN:
+        if run.mode is RunMode.DRY_RUN:
             progress.purge = PurgeOutcome(
                 PurgeStatus.SKIPPED_DRY_RUN, None, None, f"{len(request)} document(s) eligible"
             )
-            progress.consumed = len(candidates)
+            progress.consumed = len(ids)
             return
         if not request:
+            self._record_outcomes(run, number, ids, (), selection.discarded)
             progress.purge = PurgeOutcome(PurgeStatus.NOTHING_TO_PURGE, None, None, "")
-            progress.consumed = len(candidates)
+            progress.consumed = len(ids)
             return
 
         sent = self._clock.monotonic()
@@ -148,18 +156,39 @@ class ExecuteNextBatch:
         progress.purge = PurgeOutcome(
             verification.status, response.http_status, response.latency_ms, ""
         )
+        self._record_outcomes(run, number, ids, verification.purged, selection.discarded)
         if verification.not_purged:
             progress.stop = Stop(
                 StopReason.PARTIAL_PURGE,
                 f"not purged: {', '.join(verification.not_purged)}",
             )
             return
-        progress.consumed = len(candidates)
+        progress.consumed = len(ids)
 
         progress.database_after = self._store.database_info()
         caught_up = wait_for_indexes(self._store, self._monitor, self._clock, self._settings)
         progress.catch_up = caught_up.catch_up
         progress.stop = caught_up.stop
+
+    def _record_outcomes(
+        self,
+        run: PurgeRun,
+        number: int,
+        requested: tuple[CandidateId, ...],
+        purged: tuple[DocumentId, ...],
+        discarded: tuple[Discarded, ...],
+    ) -> None:
+        outcomes = outcomes_for(
+            target=self._settings.target,
+            requested=requested,
+            purged=purged,
+            discarded=discarded,
+            run_id=run.run_id,
+            batch_number=number,
+            at=self._clock.now(),
+        )
+        if outcomes:
+            self._source.record_outcomes(self._settings.target, outcomes)
 
     def _observe_health(self, progress: _Progress) -> None:
         try:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -30,6 +30,7 @@ class DiscardKind(StrEnum):
     INELIGIBLE = "ineligible"
     DUPLICATE = "duplicate"
     RESERVED = "reserved"
+    BLOCKED = "blocked"
 
 
 @dataclass(frozen=True)
@@ -54,6 +55,7 @@ def select_for_purge(
     template: DocumentIdTemplate,
     fetched: Mapping[DocumentId, StoredDocument | None],
     policy: EligibilityPolicy,
+    blocked: Collection[CandidateId] = frozenset(),
 ) -> Selection:
     kept: list[StoredDocument] = []
     discarded: list[Discarded] = []
@@ -64,6 +66,11 @@ def select_for_purge(
             discarded.append(Discarded(candidate, document_id, DiscardKind.DUPLICATE))
             continue
         seen.add(document_id)
+        if candidate in blocked:
+            discarded.append(
+                Discarded(candidate, document_id, DiscardKind.BLOCKED, "required target not done")
+            )
+            continue
         if is_reserved(document_id):
             discarded.append(
                 Discarded(candidate, document_id, DiscardKind.RESERVED, "reserved document id")

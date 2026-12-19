@@ -5,7 +5,9 @@ import pytest
 
 from cht_purge.adapters.csv_source import CandidateFileError, CsvCandidateSource
 from cht_purge.application.ports import UnexpectedResponseError
-from cht_purge.domain.run import Partition
+from cht_purge.domain.identifiers import DocumentIdTemplate
+from cht_purge.domain.targets import Target
+from tests.domain.builders import record
 
 
 def write(tmp_path: Path, text: str, name: str = "candidates.csv") -> Path:
@@ -23,14 +25,11 @@ def source(path: Path, **options: object) -> CsvCandidateSource:
 
 class TestPartitions:
     def test_partitions_in_file_order_with_sizes(self, tmp_path: Path) -> None:
-        assert source(write(tmp_path, ROWS)).partitions() == (
-            Partition("2019", 7),
-            Partition("2020", 2),
-        )
+        assert source(write(tmp_path, ROWS)).sizes() == {"2019": 7, "2020": 2}
 
     def test_without_partition_column_everything_is_one_partition(self, tmp_path: Path) -> None:
         src = CsvCandidateSource(write(tmp_path, ROWS), id_column="uuid", partition_column=None)
-        assert src.partitions() == (Partition("all", 9),)
+        assert src.sizes() == {"all": 9}
 
     def test_partitions_must_be_contiguous(self, tmp_path: Path) -> None:
         path = write(tmp_path, "uuid,period\na,2019\nb,2020\nc,2019\n")
@@ -65,7 +64,7 @@ class TestCandidates:
     def test_blank_lines_windows_newlines_and_bom(self, tmp_path: Path) -> None:
         path = write(tmp_path, "\ufeffuuid,period\r\na,p\r\n\r\nb,p\r\n\nc,p")
         src = source(path, index_stride=1)
-        assert src.partitions() == (Partition("p", 3),)
+        assert src.sizes() == {"p": 3}
         assert src.candidates("p", 1, 5) == ("b", "c")
 
     def test_quoted_values_and_other_delimiter(self, tmp_path: Path) -> None:
@@ -75,7 +74,7 @@ class TestCandidates:
 
     def test_values_are_stripped(self, tmp_path: Path) -> None:
         src = source(write(tmp_path, "uuid,period\n  a , p \n"))
-        assert src.partitions() == (Partition("p", 1),)
+        assert src.sizes() == {"p": 1}
         assert src.candidates("p", 0, 1) == ("a",)
 
 
@@ -134,3 +133,48 @@ class TestFingerprint:
         os.utime(path, (1, 1))
         with pytest.raises(UnexpectedResponseError, match="changed"):
             src.candidates("2019", 0, 1)
+
+
+DOCUMENT = Target("document", "medic", DocumentIdTemplate("{candidate_id}"))
+
+
+class TestCandidateSourcePort:
+    def test_hands_out_one_partition_at_a_time(self, tmp_path: Path) -> None:
+        src = source(write(tmp_path, ROWS), index_stride=3)
+        first = src.next_pending(DOCUMENT, None, 5)
+        assert first is not None
+        assert (first.partition, first.ids, first.offset) == (
+            "2019",
+            ("id0", "id1", "id2", "id3", "id4"),
+            0,
+        )
+        second = src.next_pending(DOCUMENT, first.cursor, 5)
+        assert second is not None
+        assert (second.partition, second.ids) == ("2019", ("id5", "id6"))
+        third = src.next_pending(DOCUMENT, second.cursor, 5)
+        assert third is not None
+        assert (third.partition, third.ids) == ("2020", ("id7", "id8"))
+        assert src.next_pending(DOCUMENT, third.cursor, 5) is None
+
+    def test_starts_after_executed_batches(self, tmp_path: Path) -> None:
+        records = [
+            record(partition="2019", consumed=7),
+            record(partition="2020", number=2, consumed=1),
+        ]
+        src = source(write(tmp_path, ROWS), records=lambda: records)
+        first = src.next_pending(DOCUMENT, None, 5)
+        assert first is not None
+        assert (first.partition, first.ids, first.offset) == ("2020", ("id8",), 1)
+
+    def test_progress_from_records(self, tmp_path: Path) -> None:
+        records = [record(partition="2019", consumed=2, purged=2)]
+        src = source(write(tmp_path, ROWS), records=lambda: records)
+        p2019, p2020 = src.progress(DOCUMENT)
+        assert (p2019.purged, p2019.pending, p2020.pending) == (2, 5, 2)
+
+    def test_refuses_targets_with_prerequisite(self, tmp_path: Path) -> None:
+        info = Target(
+            "info", "medic", DocumentIdTemplate("{candidate_id}-info"), requires="document"
+        )
+        with pytest.raises(ValueError, match="prerequisite"):
+            source(write(tmp_path, ROWS)).next_pending(info, None, 5)

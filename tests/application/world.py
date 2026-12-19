@@ -30,7 +30,11 @@ from cht_purge.domain.eligibility import EligibilityPolicy, FieldEquals
 from cht_purge.domain.health import HealthThresholds
 from cht_purge.domain.identifiers import DocumentId, DocumentIdTemplate, Revision
 from cht_purge.domain.indexes import CatchUpPolicy, WatchedIndex
+from cht_purge.domain.pace import Pace
+from cht_purge.domain.targets import Target
 
+DOCUMENT = Target("document", "medic", DocumentIdTemplate("{candidate_id}"))
+INFO = Target("info", "medic", DocumentIdTemplate("{candidate_id}-info"), requires="document")
 VIEW = WatchedIndex.view("medic")
 NOUVEAU = WatchedIndex.nouveau("medic", "contacts")
 
@@ -49,11 +53,9 @@ def ineligible(doc_id: str) -> StoredDocument:
 
 def settings(**overrides: Any) -> PurgeSettings:
     base = PurgeSettings(
-        database="medic",
-        document_id_template=DocumentIdTemplate("{candidate_id}"),
+        target=DOCUMENT,
         policy=EligibilityPolicy((FieldEquals("type", "data_record"),)),
-        batch_size=BatchSize(2),
-        pause_seconds=30.0,
+        pace=Pace(BatchSize(2), 30.0, 1),
         indexes=(VIEW, NOUVEAU),
         catch_up=CatchUpPolicy(tolerance=0, compare_purge_seq=True, rebuild_threshold=1000),
         poll_interval_seconds=5.0,
@@ -111,10 +113,11 @@ class World:
             self.plan(),
             self.execute_batch(),
             self.check_health(),
+            self.source,
             self.audit,
             self.clock,
             self.config,
         )
 
     def status(self) -> ReportStatus:
-        return ReportStatus(self.source, self.audit)
+        return ReportStatus(self.source, self.audit, self.config)

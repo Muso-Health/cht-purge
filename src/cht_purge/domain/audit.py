@@ -42,7 +42,7 @@ class BatchRecord:
     mode: RunMode
     partition: str
     batch_number: int
-    offset: int
+    offset: int | None
     consumed: int
     started_at: datetime
     finished_at: datetime
@@ -62,3 +62,18 @@ class BatchRecord:
             raise ValueError("consumed must be between 0 and the number of requested candidates")
         if self.finished_at < self.started_at:
             raise ValueError("a batch cannot finish before it starts")
+
+
+@dataclass(frozen=True)
+class RunRecord:
+    """One invocation of the tool against one target; open until ``finished_at`` is set."""
+
+    run_id: str
+    target: str
+    mode: RunMode
+    max_batches: int | None
+    started_at: datetime
+    source_fingerprint: str
+    finished_at: datetime | None = None
+    stop: Stop | None = None
+    batches: int = 0

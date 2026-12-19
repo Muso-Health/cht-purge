@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 from cht_purge.application.ports import AuditLogBusyError, PurgeResponse, UnexpectedResponseError
-from cht_purge.domain.audit import BatchRecord
+from cht_purge.domain.audit import BatchRecord, RunRecord
 from cht_purge.domain.batch import PurgeRequest
+from cht_purge.domain.candidates import Candidate, CandidateCursor, CandidateSlice
 from cht_purge.domain.documents import StoredDocument
 from cht_purge.domain.health import (
     ApplicationHealth,
@@ -19,27 +21,95 @@ from cht_purge.domain.health import (
 )
 from cht_purge.domain.identifiers import CandidateId, DocumentId, Revision, SequenceNumber
 from cht_purge.domain.indexes import DatabaseInfo, IndexKind, IndexState, WatchedIndex
-from cht_purge.domain.run import Partition
+from cht_purge.domain.outcomes import SATISFIES_PREREQUISITE, Outcome, OutcomeStatus
+from cht_purge.domain.progress import (
+    Alert,
+    PartitionProgress,
+    alerts_of,
+    last_batch_number,
+    latest_run_batches,
+    recorded_fingerprint,
+)
+from cht_purge.domain.targets import Target
 
 
 class InMemoryCandidateSource:
+    """Keeps outcomes per target, as a database-backed source does."""
+
     def __init__(
         self, partitions: Mapping[str, Sequence[str]], fingerprint: str = "memory"
     ) -> None:
         self._partitions = {key: [CandidateId(c) for c in ids] for key, ids in partitions.items()}
+        self._order = list(self._partitions)
         self.fingerprint_value = fingerprint
-        self.truncate_to: int | None = None
+        self.outcomes: dict[str, dict[CandidateId, Outcome]] = {}
+        self.error: UnexpectedResponseError | None = None
+        self.record_error: UnexpectedResponseError | None = None
 
     def fingerprint(self) -> str:
         return self.fingerprint_value
 
-    def partitions(self) -> tuple[Partition, ...]:
-        return tuple(Partition(key, len(ids)) for key, ids in self._partitions.items())
+    def status(self, target: str, candidate: str) -> OutcomeStatus:
+        outcome = self.outcomes.get(target, {}).get(CandidateId(candidate))
+        return outcome.status if outcome else OutcomeStatus.PENDING
 
-    def candidates(self, partition: str, offset: int, limit: int) -> tuple[CandidateId, ...]:
-        if self.truncate_to is not None:
-            limit = min(limit, self.truncate_to)
-        return tuple(self._partitions.get(partition, [])[offset : offset + limit])
+    def next_pending(
+        self, target: Target, after: CandidateCursor | None, limit: int
+    ) -> CandidateSlice | None:
+        if self.error is not None:
+            raise self.error
+        start_partition = self._order.index(after.partition) if after else 0
+        for p_index in range(start_partition, len(self._order)):
+            key = self._order[p_index]
+            first = int(after.position) if after and p_index == start_partition else 0
+            picked: list[Candidate] = []
+            last = first
+            for index in range(first, len(self._partitions[key])):
+                candidate = self._candidate(target, key, self._partitions[key][index])
+                if candidate is None:
+                    continue
+                picked.append(candidate)
+                last = index + 1
+                if len(picked) == limit:
+                    break
+            if picked:
+                return CandidateSlice(tuple(picked), CandidateCursor(key, str(last)))
+        return None
+
+    def _candidate(
+        self, target: Target, partition: str, candidate: CandidateId
+    ) -> Candidate | None:
+        if self.status(target.name, candidate) is not OutcomeStatus.PENDING:
+            return None
+        prerequisite = None
+        if target.requires is not None:
+            prerequisite = self.status(target.requires, candidate)
+            if prerequisite not in SATISFIES_PREREQUISITE:
+                return None
+        return Candidate(candidate, partition, prerequisite=prerequisite)
+
+    def progress(self, target: Target) -> tuple[PartitionProgress, ...]:
+        result = []
+        for key, ids in self._partitions.items():
+            counts = Counter(self.status(target.name, c) for c in ids)
+            result.append(
+                PartitionProgress(
+                    key,
+                    len(ids),
+                    counts[OutcomeStatus.PURGED],
+                    counts[OutcomeStatus.ABSENT],
+                    counts[OutcomeStatus.SKIPPED],
+                    counts[OutcomeStatus.PENDING],
+                )
+            )
+        return tuple(result)
+
+    def record_outcomes(self, target: Target, outcomes: Sequence[Outcome]) -> None:
+        if self.record_error is not None:
+            raise self.record_error
+        recorded = self.outcomes.setdefault(target.name, {})
+        for outcome in outcomes:
+            recorded.setdefault(outcome.candidate_id, outcome)
 
 
 class InMemoryDocumentStore:
@@ -48,6 +118,7 @@ class InMemoryDocumentStore:
         self._update_seq = len(self._documents)
         self._purge_seq = 0
         self.fetch_calls: list[list[DocumentId]] = []
+        self.fetch_concurrency: list[int] = []
         self.purge_calls: list[dict[DocumentId, tuple[Revision, ...]]] = []
         self.before_purge: Callable[[PurgeRequest], None] | None = None
         self.ignore_on_purge: set[DocumentId] = set()
@@ -80,10 +151,13 @@ class InMemoryDocumentStore:
             purge_seq=SequenceNumber(self._purge_seq, f"{self._purge_seq}-memory"),
         )
 
-    def fetch(self, ids: Sequence[DocumentId]) -> Mapping[DocumentId, StoredDocument | None]:
+    def fetch(
+        self, ids: Sequence[DocumentId], concurrency: int = 1
+    ) -> Mapping[DocumentId, StoredDocument | None]:
         if self.fetch_error is not None:
             raise self.fetch_error
         self.fetch_calls.append(list(ids))
+        self.fetch_concurrency.append(concurrency)
         return {doc_id: self._documents.get(doc_id) for doc_id in ids}
 
     def purge(self, request: PurgeRequest) -> PurgeResponse:
@@ -209,15 +283,37 @@ class InMemoryApplicationHealth:
 
 
 class InMemoryAuditLog:
-    def __init__(self, records: Iterable[BatchRecord] = ()) -> None:
-        self._records = list(records)
+    def __init__(self) -> None:
+        self.runs: list[RunRecord] = []
+        self._records: list[BatchRecord] = []
         self.locked = False
 
     def records(self) -> tuple[BatchRecord, ...]:
         return tuple(self._records)
 
+    def start_run(self, run: RunRecord) -> None:
+        self.runs.append(run)
+
+    def finish_run(self, run: RunRecord) -> None:
+        self.runs = [run if r.run_id == run.run_id else r for r in self.runs]
+
     def append(self, record: BatchRecord) -> None:
         self._records.append(record)
+
+    def last_batch_number(self) -> int:
+        return last_batch_number(self._records)
+
+    def recorded_fingerprint(self) -> str | None:
+        return recorded_fingerprint(self._records)
+
+    def latest_run_batches(self) -> tuple[BatchRecord, ...]:
+        return latest_run_batches(self._records)
+
+    def recent_alerts(self, limit: int) -> tuple[Alert, ...]:
+        return alerts_of(self.runs, limit=limit)
+
+    def last_run(self) -> RunRecord | None:
+        return self.runs[-1] if self.runs else None
 
     @contextmanager
     def exclusive(self) -> Iterator[None]:

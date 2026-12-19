@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
 import yaml
@@ -26,6 +26,8 @@ from cht_purge.domain.eligibility import (
 from cht_purge.domain.health import HealthThresholds
 from cht_purge.domain.identifiers import DocumentIdTemplate
 from cht_purge.domain.indexes import CatchUpPolicy, WatchedIndex
+from cht_purge.domain.pace import MAX_FETCH_CONCURRENCY, Pace
+from cht_purge.domain.targets import Target
 
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -57,6 +59,7 @@ class InstanceConfig:
 
 @dataclass(frozen=True)
 class CsvCandidatesConfig:
+    kind: ClassVar[str] = "csv"
     path: Path
     id_column: str
     partition_column: str | None
@@ -349,6 +352,28 @@ def _indexes(section: _Section) -> tuple[WatchedIndex, ...]:
     return tuple(watched)
 
 
+def _target(root: _Section) -> Target | None:
+    section = root.section("target")
+    name = section.text("name", "document", pattern=SAFE_NAME)
+    database = section.text("database")
+    template = section.text("document_id_template", "{candidate_id}")
+    requires = _optional_text(section, "requires")
+    section.finish()
+    return _guard(
+        root.errors,
+        "target",
+        lambda: Target(name, database, DocumentIdTemplate(template), requires),
+    )
+
+
+def _pace(section: _Section, where: str) -> Pace | None:
+    size = section.integer("size", low=1, high=MAX_BATCH_SIZE)
+    pause = section.number("pause_seconds", 30.0)
+    concurrency = section.integer("fetch_concurrency", 1, low=1, high=MAX_FETCH_CONCURRENCY)
+    section.finish()
+    return _guard(section.errors, where, lambda: Pace(BatchSize(size), pause, concurrency))
+
+
 def _candidates(root: _Section, base_dir: Path) -> CsvCandidatesConfig:
     section = root.section("candidates")
     if section.text("type", "csv") != "csv":
@@ -419,22 +444,12 @@ def parse_config(data: object, base_dir: Path) -> Config:
     root = _Section(data, "", errors)
     name = root.text("name", pattern=SAFE_NAME)
     instance = _instance(root)
-    target = root.section("target")
-    database = target.text("database")
-    template = _guard(
-        errors,
-        "target.document_id_template",
-        partial(DocumentIdTemplate, target.text("document_id_template", "{candidate_id}")),
-    )
-    target.finish()
+    target = _target(root)
     policy = _policy(root)
     candidates = _candidates(root, base_dir)
-    batch = root.section("batch")
-    size = _guard(
-        errors, "batch.size", partial(BatchSize, batch.integer("size", low=1, high=MAX_BATCH_SIZE))
-    )
-    pause = batch.number("pause_seconds", 30.0)
-    batch.finish()
+    pace = _pace(root.section("batch"), "batch")
+    if target is not None and target.requires is not None and candidates.kind == "csv":
+        errors.append("target.requires: needs a candidate source that keeps outcomes (postgresql)")
     index_options = _index_options(root)
     thresholds = _thresholds(root)
     probes = _probes(root)
@@ -454,9 +469,9 @@ def parse_config(data: object, base_dir: Path) -> Config:
     )
     if (
         errors
-        or template is None
+        or target is None
         or policy is None
-        or size is None
+        or pace is None
         or thresholds is None
         or catch_up is None
     ):
@@ -466,11 +481,9 @@ def parse_config(data: object, base_dir: Path) -> Config:
         "configuration",
         partial(
             PurgeSettings,
-            database=database,
-            document_id_template=template,
+            target=target,
             policy=policy,
-            batch_size=size,
-            pause_seconds=pause,
+            pace=pace,
             indexes=index_options.indexes,
             catch_up=catch_up,
             poll_interval_seconds=index_options.poll_interval_seconds,

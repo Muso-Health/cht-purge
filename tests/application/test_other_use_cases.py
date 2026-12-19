@@ -5,26 +5,31 @@ from cht_purge.domain.health import ProbeSample
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.stop import StopReason
 
-from .world import VIEW, World
+from .world import VIEW, World, eligible
 
 
 class TestPlanRun:
-    def test_plans_from_checkpoint(self) -> None:
+    def test_numbers_after_the_last_batch(self) -> None:
         world = World()
         world.runner().execute(RunMode.EXECUTE, max_batches=2)
         plan = world.plan().execute(RunMode.DRY_RUN, max_batches=3)
-        position = plan.next_position()
-        assert position is not None
-        assert (position.partition, position.offset, position.batch_number) == ("2020", 0, 3)
+        assert plan.next_batch_number == 3
         assert plan.run_id == world.clock.now().strftime("%Y%m%dT%H%M%S%fZ")
         assert plan.mode is RunMode.DRY_RUN
+        assert plan.target == "document"
 
     def test_preview_lists_next_candidates(self) -> None:
         world = World()
+        world.runner().execute(RunMode.EXECUTE, max_batches=1)
         preview = world.plan().preview()
-        assert preview.position is not None
-        assert preview.candidates == ("a", "b")
-        assert preview.document_ids == ("a", "b")
+        assert preview.batch_number == 2
+        assert preview.candidates is not None
+        assert preview.candidates.ids == ("c",)
+        assert preview.document_ids == ("c",)
+
+    def test_preview_when_nothing_is_left(self) -> None:
+        world = World(partitions={"p": []})
+        assert world.plan().preview().candidates is None
 
 
 class TestCheckHealth:
@@ -64,20 +69,24 @@ class TestCheckHealth:
 
 
 class TestReportStatus:
-    def test_progress_rate_and_alerts(self) -> None:
-        world = World()
+    def test_progress_per_partition(self) -> None:
+        world = World(documents=[eligible("a"), eligible("b")])
         world.runner().execute(RunMode.EXECUTE, max_batches=2)
-        world.store.purge_error = UnexpectedResponseError("HTTP 500")
-        world.runner().execute(RunMode.EXECUTE, max_batches=1)
-
         report = world.status().execute()
         p2019, p2020 = report.summary.partitions
-        assert (p2019.consumed, p2019.purged, p2019.remaining, p2019.percent) == (3, 3, 0, 100.0)
-        assert (p2020.consumed, p2020.remaining) == (0, 2)
-        assert report.summary.last_stop is not None
-        assert report.summary.last_stop.reason is StopReason.PURGE_FAILED
-        assert [a.stop.reason for a in report.summary.last_alerts] == [StopReason.PURGE_FAILED]
+        assert (p2019.purged, p2019.absent, p2019.pending, p2019.percent) == (2, 1, 0, 100.0)
+        assert (p2020.pending, p2020.percent) == (2, 0.0)
+        assert report.summary.total_pending == 2
         assert report.source_matches_checkpoint
+
+    def test_alerts_and_last_stop(self) -> None:
+        world = World()
+        world.store.purge_error = UnexpectedResponseError("HTTP 500")
+        world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        summary = world.status().execute().summary
+        assert summary.last_stop is not None
+        assert summary.last_stop.reason is StopReason.PURGE_FAILED
+        assert [a.stop.reason for a in summary.last_alerts] == [StopReason.PURGE_FAILED]
 
     def test_rate_and_estimate(self) -> None:
         world = World()

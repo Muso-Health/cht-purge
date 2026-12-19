@@ -30,8 +30,13 @@ EXIT_ALERT = 2
 EXIT_INTERRUPTED = 130
 
 
-def _positive(value: str) -> int:
-    number = int(value)
+def _batch_limit(value: str) -> int | None:
+    if value == "unlimited":
+        return None
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a positive integer or 'unlimited'") from None
     if number < 1:
         raise argparse.ArgumentTypeError("must be at least 1")
     return number
@@ -59,7 +64,10 @@ def _parser() -> argparse.ArgumentParser:
         "--confirm-host", help="must equal the configured instance host name with --execute"
     )
     run.add_argument(
-        "--max-batches", type=_positive, default=1, help="stop after this many batches (default 1)"
+        "--max-batches",
+        type=_batch_limit,
+        default=1,
+        help="stop after this many batches, or 'unlimited' (default 1)",
     )
     return parser
 
@@ -113,8 +121,8 @@ def _validate(context: _Context) -> int:
         say(f"credentials: {variable} is set")
     source = composition.candidate_source(config)
     say(f"candidates: {config.candidates.path} ({source.fingerprint()})")
-    for partition in source.partitions():
-        say(f"  {partition.key}: {partition.size} candidates")
+    for key, size in source.sizes().items():
+        say(f"  {key}: {size} candidates")
     say(f"audit log: {config.audit_path}")
     return EXIT_OK
 

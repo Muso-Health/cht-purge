@@ -1,6 +1,7 @@
 """Candidates from a CSV file, read lazily so that lists of tens of millions of ids fit in memory.
 
 One record per line. Rows of a partition must be contiguous; partitions keep file order.
+The file holds no state: what is pending follows from the executed batches in the audit log.
 """
 
 from __future__ import annotations
@@ -8,14 +9,19 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO
 
 from cht_purge.application.ports import UnexpectedResponseError
+from cht_purge.domain.audit import BatchRecord
+from cht_purge.domain.candidates import Candidate, CandidateCursor, CandidateSlice
 from cht_purge.domain.identifiers import CandidateId
-from cht_purge.domain.run import Partition
+from cht_purge.domain.outcomes import Outcome
+from cht_purge.domain.progress import PartitionProgress, file_progress
+from cht_purge.domain.run import Checkpoint
+from cht_purge.domain.targets import Target
 
 DEFAULT_PARTITION = "all"
 
@@ -40,6 +46,7 @@ class CsvCandidateSource:
         partition_column: str | None,
         delimiter: str = ",",
         index_stride: int = 1000,
+        records: Callable[[], Sequence[BatchRecord]] = tuple,
     ) -> None:
         if index_stride < 1:
             raise ValueError("index_stride must be at least 1")
@@ -54,13 +61,47 @@ class CsvCandidateSource:
         self._partition_position: int | None = None
         self._fingerprint = ""
         self._stamp = (0, 0)
+        self._records = records
+        self._run_checkpoint: Checkpoint | None = None
         self._scan()
 
     def fingerprint(self) -> str:
         return self._fingerprint
 
-    def partitions(self) -> tuple[Partition, ...]:
-        return tuple(Partition(p.key, p.size) for p in self._index.values())
+    def sizes(self) -> dict[str, int]:
+        return {p.key: p.size for p in self._index.values()}
+
+    def next_pending(
+        self, target: Target, after: CandidateCursor | None, limit: int
+    ) -> CandidateSlice | None:
+        """Pending means after the checkpoint of executed batches; it cannot track prerequisites."""
+        if target.requires is not None:
+            raise ValueError("a CSV candidate source cannot process a target with a prerequisite")
+        if after is None or self._run_checkpoint is None:
+            self._run_checkpoint = Checkpoint.from_records(self._records())
+        keys = list(self._index)
+        first = keys.index(after.partition) if after else 0
+        for position in range(first, len(keys)):
+            key = keys[position]
+            offset = (
+                int(after.position)
+                if after and position == first
+                else self._run_checkpoint.offset(key)
+            )
+            ids = self.candidates(key, offset, limit)
+            if ids:
+                return CandidateSlice(
+                    tuple(Candidate(c, key) for c in ids),
+                    CandidateCursor(key, str(offset + len(ids))),
+                    offset=offset,
+                )
+        return None
+
+    def progress(self, target: Target) -> tuple[PartitionProgress, ...]:
+        return file_progress(self.sizes(), self._records())
+
+    def record_outcomes(self, target: Target, outcomes: Sequence[Outcome]) -> None:
+        """Progress of a CSV source lives in the audit log; nothing to store here."""
 
     def candidates(self, partition: str, offset: int, limit: int) -> tuple[CandidateId, ...]:
         self._ensure_unchanged()
