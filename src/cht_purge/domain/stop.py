@@ -22,6 +22,8 @@ class StopReason(StrEnum):
     NODE_MISSING = "node_missing"
     UNEXPECTED_RESPONSE = "unexpected_response"
     CANDIDATE_SOURCE_CHANGED = "candidate_source_changed"
+    RECORDS_UNAVAILABLE = "records_unavailable"
+    ABANDONED = "abandoned"
 
     @property
     def is_alert(self) -> bool:
@@ -32,6 +34,13 @@ class StopReason(StrEnum):
 class Stop:
     reason: StopReason
     detail: str
+
+
+def abandoned() -> Stop:
+    return Stop(
+        StopReason.ABANDONED,
+        "the run ended without recording its end (process stopped or database connection lost)",
+    )
 
 
 _NORMAL = frozenset(

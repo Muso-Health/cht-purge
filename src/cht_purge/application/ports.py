@@ -28,6 +28,10 @@ class AuditLogBusyError(Exception):
     """Another run holds the target."""
 
 
+class AuditLogUnavailableError(Exception):
+    """Runs and batches can no longer be recorded, or the hold on the target was lost."""
+
+
 @dataclass(frozen=True)
 class PurgeResponse:
     purged: Mapping[DocumentId, tuple[Revision, ...]]
@@ -98,13 +102,20 @@ class AuditLog(Protocol):
 
     def recorded_fingerprint(self) -> str | None: ...
 
-    def latest_run_batches(self) -> tuple[BatchRecord, ...]:
-        """Executed batches of the most recent run that executed any."""
+    def latest_run_batches(self, limit: int) -> tuple[BatchRecord, ...]:
+        """The last ``limit`` executed batches of the most recent run that executed any."""
         ...
 
     def recent_alerts(self, limit: int) -> tuple[Alert, ...]: ...
 
     def last_run(self) -> RunRecord | None: ...
+
+    def abandon_unfinished(self, at: datetime) -> tuple[str, ...]:
+        """Close every run that never recorded its end, with stop reason ``abandoned``.
+
+        Called while holding the target, so no such run can still be alive.
+        """
+        ...
 
     def exclusive(self) -> AbstractContextManager[None]:
         """Hold the target for one run; raise :class:`AuditLogBusyError` if already held."""

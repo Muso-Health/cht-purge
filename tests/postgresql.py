@@ -19,7 +19,7 @@ try:
     import psycopg
     from psycopg import sql
 
-    from cht_purge.adapters.postgresql import connect, migrate
+    from cht_purge.adapters.postgresql import Database, migrate
 
     HAVE_PSYCOPG = True
 except ImportError:  # pragma: no cover - the postgresql extra is not installed
@@ -51,7 +51,12 @@ def schema(database_url: str) -> Iterator[str]:
 
 
 @pytest.fixture
-def connection(database_url: str, schema: str) -> Iterator[Any]:
-    with connect(database_url, schema) as opened:
-        migrate(opened, schema)
+def database(database_url: str, schema: str) -> Iterator[Any]:
+    with Database(database_url, schema, attempts=3, delay_seconds=0.05) as opened:
+        opened.run(lambda connection: migrate(connection, schema))
         yield opened
+
+
+@pytest.fixture
+def connection(database: Any) -> Any:
+    return database.connection

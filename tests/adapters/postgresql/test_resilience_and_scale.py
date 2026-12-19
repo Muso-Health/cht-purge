@@ -1,0 +1,207 @@
+import re
+import time
+from pathlib import Path
+
+import psycopg
+import pytest
+
+from cht_purge.adapters.memory import FakeClock
+from cht_purge.adapters.postgresql import (
+    Database,
+    DatabaseUnavailableError,
+    LockLostError,
+    PostgresAuditLog,
+    PostgresCandidateSource,
+    import_candidates,
+)
+from cht_purge.application.ports import AuditLogUnavailableError
+from cht_purge.domain.audit import RunRecord
+from cht_purge.domain.identifiers import CandidateId, DocumentIdTemplate
+from cht_purge.domain.outcomes import Outcome, OutcomeStatus
+from cht_purge.domain.run import RunMode
+from cht_purge.domain.stop import StopReason
+from cht_purge.domain.targets import Target
+from tests.adapters.test_jsonl_audit import T0, full_record
+
+LIST = "big"
+DOCUMENT = Target("document", "medic", DocumentIdTemplate("{candidate_id}"))
+INFO = Target("info", "medic-sentinel", DocumentIdTemplate("{candidate_id}-info"), "document")
+SCALE = 200_000
+
+
+def kill_session(database_url: str, database: Database) -> None:
+    pid = database.connection.info.backend_pid
+    with psycopg.connect(database_url, autocommit=True) as admin:
+        admin.execute("SELECT pg_terminate_backend(%s)", (pid,))
+
+
+def outcome(candidate: str, status: OutcomeStatus) -> Outcome:
+    return Outcome(CandidateId(candidate), "document", status, "why", "run", 1, T0)
+
+
+@pytest.fixture
+def source(database: Database, tmp_path: Path) -> PostgresCandidateSource:
+    path = tmp_path / "c.csv"
+    path.write_text("id,partition\na,2019\nb,2019\nc,2020\n", encoding="utf-8")
+    import_candidates(database, LIST, path, FakeClock(T0))
+    source = PostgresCandidateSource(database, LIST)
+    source.register(DOCUMENT)
+    return source
+
+
+class TestReconnection:
+    def test_work_continues_on_a_new_session(
+        self, database: Database, source: PostgresCandidateSource, database_url: str
+    ) -> None:
+        kill_session(database_url, database)
+        source.record_outcomes(DOCUMENT, [outcome("a", OutcomeStatus.PURGED)])
+        assert database.reconnections == 1
+        assert source.progress(DOCUMENT)[0].purged == 1
+
+    def test_the_run_lock_is_taken_back_after_reconnecting(
+        self, database: Database, source: PostgresCandidateSource, database_url: str, schema: str
+    ) -> None:
+        audit = PostgresAuditLog(database, LIST, "document")
+        with audit.exclusive():
+            kill_session(database_url, database)
+            assert audit.last_run() is None
+            with Database(database_url, schema) as rival:
+                busy = PostgresAuditLog(rival, LIST, "document")
+                with pytest.raises(Exception, match="another run"), busy.exclusive():
+                    pass
+
+    def test_a_lock_taken_meanwhile_by_another_session_is_lost(
+        self, database: Database, source: PostgresCandidateSource, database_url: str, schema: str
+    ) -> None:
+        audit = PostgresAuditLog(database, LIST, "document")
+        with Database(database_url, schema) as rival, audit.exclusive():
+            kill_session(database_url, database)
+            assert rival.try_lock(f"cht_purge:run:{LIST}:document")
+            with pytest.raises(LockLostError) as raised:
+                audit.last_run()
+            assert isinstance(raised.value, AuditLogUnavailableError)
+
+    def test_gives_up_after_bounded_attempts(
+        self, database_url: str, schema: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sleeps: list[float] = []
+        database = Database(
+            database_url, schema, attempts=3, delay_seconds=1.0, sleep=sleeps.append
+        )
+        audit = PostgresAuditLog(database, LIST, "document")
+        kill_session(database_url, database)
+        monkeypatch.setattr(database, "_dsn", "postgresql://nobody@127.0.0.1:1/none")
+        with pytest.raises(DatabaseUnavailableError) as raised:
+            audit.last_batch_number()
+        assert isinstance(raised.value, AuditLogUnavailableError)
+        assert sleeps == [1.0, 2.0, 4.0]
+        database.close()
+
+    def test_append_is_safe_to_repeat(
+        self, database: Database, source: PostgresCandidateSource
+    ) -> None:
+        audit = PostgresAuditLog(database, LIST, "document")
+        record = full_record(1)
+        audit.start_run(RunRecord(record.run_id, "document", RunMode.EXECUTE, 1, T0, "x"))
+        audit.start_run(RunRecord(record.run_id, "document", RunMode.EXECUTE, 1, T0, "x"))
+        audit.append(record)
+        audit.append(record)
+        assert audit.latest_run_batches(10) == (record,)
+
+
+class TestAbandonedRuns:
+    def test_unfinished_runs_are_closed_with_a_reason(
+        self, database: Database, source: PostgresCandidateSource
+    ) -> None:
+        audit = PostgresAuditLog(database, LIST, "document")
+        audit.start_run(RunRecord("r1", "document", RunMode.EXECUTE, 1, T0, "x"))
+        assert audit.abandon_unfinished(T0.replace(hour=10)) == ("r1",)
+        run = audit.last_run()
+        assert run is not None
+        assert run.stop is not None
+        assert run.stop.reason is StopReason.ABANDONED
+        assert [a.run_id for a in audit.recent_alerts(5)] == ["r1"]
+        assert audit.abandon_unfinished(T0) == ()
+
+
+class TestCounters:
+    def test_counters_always_match_the_outcomes(
+        self, database: Database, source: PostgresCandidateSource, tmp_path: Path
+    ) -> None:
+        source.record_outcomes(
+            DOCUMENT, [outcome("a", OutcomeStatus.PURGED), outcome("c", OutcomeStatus.SKIPPED)]
+        )
+        source.record_outcomes(DOCUMENT, [outcome("a", OutcomeStatus.ABSENT)])
+        source.register(INFO)
+        more = tmp_path / "more.csv"
+        more.write_text("id,partition\nd,2020\ne,2021\n", encoding="utf-8")
+        import_candidates(database, LIST, more, FakeClock(T0))
+        counted = database.connection.execute(
+            "SELECT target, partition, status, n FROM outcome_count WHERE n > 0 ORDER BY 1, 2, 3"
+        ).fetchall()
+        recounted = database.connection.execute(
+            "SELECT target, partition, status, count(*) FROM outcome GROUP BY 1, 2, 3"
+            " ORDER BY 1, 2, 3"
+        ).fetchall()
+        assert counted == recounted
+        assert [p.total for p in source.progress(INFO)] == [2, 2, 1]
+
+
+class TestScale:
+    def test_registration_is_set_based_and_status_reads_counters(self, database: Database) -> None:
+        with database.connection.transaction():
+            database.connection.execute("INSERT INTO candidate_list (name) VALUES (%s)", (LIST,))
+            database.connection.execute(
+                "INSERT INTO candidate_import (id, list, source, file_sha256, started_at)"
+                " VALUES (1, %s, 'synthetic', '', now())",
+                (LIST,),
+            )
+            database.connection.execute(
+                "INSERT INTO candidate (list, candidate_id, form, partition, import_id)"
+                " SELECT %s, md5(i::text), 'f', (2015 + i %% 8)::text, 1"
+                " FROM generate_series(1, %s) i",
+                (LIST, SCALE),
+            )
+            database.connection.execute(
+                "INSERT INTO partition_size SELECT list, partition, count(*) FROM candidate"
+                " GROUP BY 1, 2"
+            )
+        database.connection.execute("ANALYZE candidate")
+        source = PostgresCandidateSource(database, LIST)
+
+        started = time.perf_counter()
+        source.register(DOCUMENT)
+        registration = time.perf_counter() - started
+
+        started = time.perf_counter()
+        progress = source.progress(DOCUMENT)
+        reading = time.perf_counter() - started
+
+        print(f"register {SCALE}: {registration:.2f} s, progress: {reading * 1000:.1f} ms")
+        assert sum(p.pending for p in progress) == SCALE
+        assert registration < 0.5, f"registering {SCALE} candidates took {registration:.1f} s"
+        assert reading < 0.5, f"reading progress took {reading:.2f} s"
+        plan = database.connection.execute(
+            "EXPLAIN SELECT * FROM progress WHERE list = %s AND target = 'document'", (LIST,)
+        ).fetchall()
+        assert not any(re.search(r"\bon (outcome|candidate)\b(?!_)", row[0]) for row in plan)
+
+        started = time.perf_counter()
+        batch = source.next_pending(DOCUMENT, None, 100)
+        assert batch is not None
+        assert time.perf_counter() - started < 0.5
+
+        settle = SCALE // 2
+        database.connection.execute(
+            "INSERT INTO outcome (list, target, candidate_id, partition, status, recorded_at)"
+            " SELECT list, 'document', candidate_id, partition, 'purged', now() FROM ("
+            " SELECT * FROM candidate WHERE list = %s ORDER BY partition, candidate_id"
+            " LIMIT %s) settled",
+            (LIST, settle),
+        )
+        first = source.next_pending(DOCUMENT, None, 100)
+        assert first is not None
+        started = time.perf_counter()
+        again = source.next_pending(DOCUMENT, None, 100)
+        assert again == first
+        assert time.perf_counter() - started < 0.05, "a run start must not rescan settled ones"

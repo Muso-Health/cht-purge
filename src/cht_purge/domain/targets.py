@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from .candidates import Candidate
 from .identifiers import CandidateId, DocumentIdTemplate
-from .outcomes import SATISFIES_PREREQUISITE
+from .outcomes import SATISFIES_PREREQUISITE, OutcomeStatus
 
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -32,7 +32,15 @@ class Target:
 
 
 def blocked_candidates(target: Target, candidates: Iterable[Candidate]) -> frozenset[CandidateId]:
-    """Candidates whose own document is not yet purged or absent."""
+    """Candidates whose own document has no final outcome yet."""
     if target.requires is None:
         return frozenset()
-    return frozenset(c.id for c in candidates if c.prerequisite not in SATISFIES_PREREQUISITE)
+    final = SATISFIES_PREREQUISITE | {OutcomeStatus.SKIPPED}
+    return frozenset(c.id for c in candidates if c.prerequisite not in final)
+
+
+def prerequisite_skipped(target: Target, candidates: Iterable[Candidate]) -> frozenset[CandidateId]:
+    """Candidates whose own document was skipped: their related document is skipped too."""
+    if target.requires is None:
+        return frozenset()
+    return frozenset(c.id for c in candidates if c.prerequisite is OutcomeStatus.SKIPPED)

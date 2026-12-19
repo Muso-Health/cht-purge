@@ -6,9 +6,24 @@ from functools import wraps
 import psycopg
 
 from cht_purge.adapters.record_keeping import RecordKeepingError
-from cht_purge.application.ports import UnexpectedResponseError
+from cht_purge.application.ports import AuditLogUnavailableError, UnexpectedResponseError
 
-__all__ = ["RecordKeepingError", "describe", "record_keeping", "unexpected"]
+__all__ = [
+    "DatabaseUnavailableError",
+    "LockLostError",
+    "RecordKeepingError",
+    "describe",
+    "record_keeping",
+    "unexpected",
+]
+
+
+class DatabaseUnavailableError(RecordKeepingError, AuditLogUnavailableError):
+    """The database stayed unreachable after every reconnection attempt."""
+
+
+class LockLostError(RecordKeepingError, AuditLogUnavailableError):
+    """A reconnected session could not take back the run lock: another run may hold it."""
 
 
 def describe(error: psycopg.Error) -> str:
@@ -25,6 +40,8 @@ def unexpected[**P, T](function: Callable[P, T]) -> Callable[P, T]:
             return function(*args, **kwargs)
         except psycopg.Error as error:
             raise UnexpectedResponseError(describe(error)) from error
+        except RecordKeepingError as error:
+            raise UnexpectedResponseError(f"postgresql: {error}") from error
 
     return wrapper
 

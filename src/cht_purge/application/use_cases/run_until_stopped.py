@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -7,6 +8,7 @@ from datetime import datetime, timedelta
 
 from cht_purge.application.ports import (
     AuditLog,
+    AuditLogUnavailableError,
     CandidateSource,
     Clock,
     UnexpectedResponseError,
@@ -39,6 +41,7 @@ class RunReport:
     records: tuple[BatchRecord, ...]
     stop: Stop | None
     preflight: HealthReport | None
+    abandoned: tuple[str, ...] = ()
 
 
 class RunUntilStopped:
@@ -73,11 +76,12 @@ class RunUntilStopped:
         on_wait: Callable[[datetime], None] | None = None,
     ) -> RunReport:
         with self._audit.exclusive():
+            abandoned = self._audit.abandon_unfinished(self._clock.now())
             try:
                 run = self._plan.execute(mode, max_batches)
             except CandidateSourceChangedError as error:
                 stop = Stop(StopReason.CANDIDATE_SOURCE_CHANGED, str(error))
-                return RunReport(None, mode, (), stop, None)
+                return RunReport(None, mode, (), stop, None, abandoned)
             started = RunRecord(
                 run_id=run.run_id,
                 target=run.target,
@@ -88,14 +92,17 @@ class RunUntilStopped:
             )
             self._audit.start_run(started)
             records: list[BatchRecord] = []
+            preflight: HealthReport | None = None
             try:
                 preflight = self._loop(run, records, _Hooks(when_closed, on_batch, on_wait))
+            except AuditLogUnavailableError as error:
+                run.halt(Stop(StopReason.RECORDS_UNAVAILABLE, str(error)))
             except KeyboardInterrupt:
                 run.halt(Stop(StopReason.INTERRUPTED, "interrupted by the operator"))
                 self._finish(started, run)
                 raise
             self._finish(started, run)
-            return RunReport(run.run_id, mode, tuple(records), run.stop, preflight)
+            return RunReport(run.run_id, mode, tuple(records), run.stop, preflight, abandoned)
 
     def _loop(
         self, run: PurgeRun, records: list[BatchRecord], hooks: _Hooks
@@ -154,8 +161,9 @@ class RunUntilStopped:
         return candidates
 
     def _finish(self, started: RunRecord, run: PurgeRun) -> None:
-        self._audit.finish_run(
-            dataclasses.replace(
-                started, finished_at=self._clock.now(), stop=run.stop, batches=run.batches_done
-            )
+        """If the end cannot be recorded, the next run of the target records it as abandoned."""
+        finished = dataclasses.replace(
+            started, finished_at=self._clock.now(), stop=run.stop, batches=run.batches_done
         )
+        with contextlib.suppress(AuditLogUnavailableError):
+            self._audit.finish_run(finished)

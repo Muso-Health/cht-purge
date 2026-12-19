@@ -34,11 +34,12 @@ from .config import (
     CsvCandidatesConfig,
     PostgresqlCandidatesConfig,
     read_credentials,
+    read_database_password,
     read_dsn,
 )
 
 if TYPE_CHECKING:
-    from cht_purge.adapters.postgresql import Connection
+    from cht_purge.adapters.postgresql import Database
 
 
 def postgresql_adapters() -> ModuleType:
@@ -53,17 +54,23 @@ def postgresql_adapters() -> ModuleType:
 
 
 @contextmanager
-def postgresql_connection(
+def postgresql_database(
     config: Config, environ: Mapping[str, str], *, check: bool = True
-) -> Iterator[Connection]:
-    if config.postgresql is None:
+) -> Iterator[Database]:
+    options = config.postgresql
+    if options is None:
         raise ConfigError("this command needs a postgresql section in the configuration")
     adapters = postgresql_adapters()
-    schema = config.postgresql.schema
-    with adapters.connect(read_dsn(config, environ), schema) as connection:
+    with adapters.Database(
+        read_dsn(config, environ),
+        options.schema,
+        attempts=options.reconnect_attempts,
+        delay_seconds=options.reconnect_delay_seconds,
+        password=read_database_password(config, environ),
+    ) as database:
         if check:
-            adapters.check_schema(connection, schema)
-        yield connection
+            database.run(lambda connection: adapters.check_schema(connection, options.schema))
+        yield database
 
 
 @dataclass(frozen=True)
@@ -102,11 +109,11 @@ def bookkeeping(
     assert isinstance(options, PostgresqlCandidatesConfig)
     adapters = postgresql_adapters()
     target = config.settings.target
-    with postgresql_connection(config, environ) as connection:
-        source = adapters.PostgresCandidateSource(connection, options.list)
+    with postgresql_database(config, environ) as database:
+        source = adapters.PostgresCandidateSource(database, options.list)
         if register:
             source.register(target)
-        audit = adapters.PostgresAuditLog(connection, options.list, target.name)
+        audit = adapters.PostgresAuditLog(database, options.list, target.name)
         schema = config.postgresql.schema if config.postgresql else ""
         yield Bookkeeping(source, audit, f"postgresql schema {schema}, list {options.list}")
 

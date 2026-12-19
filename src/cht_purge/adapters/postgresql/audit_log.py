@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import datetime
 from typing import Any
 
-import psycopg
 from psycopg.types.json import Jsonb
 
 from cht_purge.adapters.audit_codec import decode, encode
@@ -14,8 +14,10 @@ from cht_purge.application.ports import AuditLogBusyError
 from cht_purge.domain.audit import BatchRecord, RunRecord
 from cht_purge.domain.progress import Alert
 from cht_purge.domain.run import RunMode
-from cht_purge.domain.stop import Stop, StopReason
+from cht_purge.domain.stop import Stop, StopReason, abandoned
 
+from .connection import Connection
+from .database import Database
 from .errors import record_keeping
 
 _RUN_COLUMNS = (
@@ -29,8 +31,8 @@ def _stop(reason: str | None, detail: str | None) -> Stop | None:
 
 
 class PostgresAuditLog:
-    def __init__(self, connection: psycopg.Connection, list_name: str, target: str) -> None:
-        self._connection = connection
+    def __init__(self, database: Database, list_name: str, target: str) -> None:
+        self._database = database
         self._list = list_name
         self._target = target
 
@@ -53,10 +55,10 @@ class PostgresAuditLog:
 
     @record_keeping
     def start_run(self, run: RunRecord) -> None:
-        self._connection.execute(
+        self._execute(
             "INSERT INTO run (list, target, run_id, mode, max_batches, started_at,"
             " source_fingerprint) VALUES (%(list)s, %(target)s, %(run_id)s, %(mode)s,"
-            " %(max_batches)s, %(started_at)s, %(fingerprint)s)",
+            " %(max_batches)s, %(started_at)s, %(fingerprint)s) ON CONFLICT DO NOTHING",
             {
                 **self._key(),
                 "run_id": run.run_id,
@@ -69,7 +71,7 @@ class PostgresAuditLog:
 
     @record_keeping
     def finish_run(self, run: RunRecord) -> None:
-        self._connection.execute(
+        self._execute(
             "UPDATE run SET finished_at = %(finished_at)s, stop_reason = %(reason)s,"
             " stop_detail = %(detail)s, alert = %(alert)s, batches = %(batches)s"
             " WHERE list = %(list)s AND target = %(target)s AND run_id = %(run_id)s",
@@ -86,10 +88,13 @@ class PostgresAuditLog:
 
     @record_keeping
     def append(self, record: BatchRecord) -> None:
+        self._database.run(lambda connection: self._append(connection, record))
+
+    def _append(self, connection: Connection, record: BatchRecord) -> None:
         key = {**self._key(), "run_id": record.run_id, "batch_number": record.batch_number}
         before, after, stop = record.database_before, record.database_after, record.stop
-        with self._connection.transaction():
-            self._connection.execute(
+        with connection.transaction():
+            inserted = connection.execute(
                 "INSERT INTO batch (list, target, run_id, batch_number, mode, partition,"
                 " window_name, started_at, finished_at, requested, purged, discarded, consumed,"
                 " purge_status, purge_http_status, purge_latency_ms, doc_count_before,"
@@ -100,7 +105,7 @@ class PostgresAuditLog:
                 " %(discarded)s, %(consumed)s, %(purge_status)s, %(http_status)s,"
                 " %(latency)s, %(doc_before)s, %(doc_after)s, %(update_before)s,"
                 " %(update_after)s, %(purge_before)s, %(purge_after)s, %(reason)s,"
-                " %(detail)s, %(alert)s, %(record)s)",
+                " %(detail)s, %(alert)s, %(record)s) ON CONFLICT DO NOTHING RETURNING 1",
                 {
                     **key,
                     "mode": record.mode.value,
@@ -126,9 +131,11 @@ class PostgresAuditLog:
                     "alert": bool(stop and stop.reason.is_alert),
                     "record": Jsonb(encode(record)),
                 },
-            )
+            ).fetchone()
+            if inserted is None:
+                return
             for catch_up in record.catch_up:
-                self._connection.execute(
+                connection.execute(
                     "INSERT INTO batch_index_catch_up (list, target, run_id, batch_number,"
                     " index_label, seconds, caught_up) VALUES (%(list)s, %(target)s,"
                     " %(run_id)s, %(batch_number)s, %(label)s, %(seconds)s, %(caught_up)s)",
@@ -140,13 +147,15 @@ class PostgresAuditLog:
                     },
                 )
             if record.health is not None:
-                self._insert_health(key, record)
+                self._insert_health(connection, key, record)
 
-    def _insert_health(self, key: dict[str, Any], record: BatchRecord) -> None:
+    def _insert_health(
+        self, connection: Connection, key: dict[str, Any], record: BatchRecord
+    ) -> None:
         health = record.health
         assert health is not None
         cluster, application = health.cluster, health.application
-        self._connection.execute(
+        connection.execute(
             "INSERT INTO health_snapshot (list, target, run_id, batch_number, taken_at,"
             " median_latency_ms, error_rate, sentinel_backlog, nodes_expected, nodes_missing,"
             " nodes_unreachable, snapshot) VALUES (%(list)s, %(target)s, %(run_id)s,"
@@ -167,43 +176,44 @@ class PostgresAuditLog:
 
     @record_keeping
     def last_batch_number(self) -> int:
-        row = self._connection.execute(
+        row = self._one(
             "SELECT coalesce(max(batch_number), 0) FROM batch"
             " WHERE list = %(list)s AND target = %(target)s AND mode = 'execute'",
             self._key(),
-        ).fetchone()
+        )
         return int(row[0]) if row else 0
 
     @record_keeping
     def recorded_fingerprint(self) -> str | None:
-        row = self._connection.execute(
+        row = self._one(
             "SELECT record->>'source_fingerprint' FROM batch"
             " WHERE list = %(list)s AND target = %(target)s AND mode = 'execute'"
             " ORDER BY batch_number DESC LIMIT 1",
             self._key(),
-        ).fetchone()
+        )
         return str(row[0]) if row else None
 
     @record_keeping
-    def latest_run_batches(self) -> tuple[BatchRecord, ...]:
-        rows = self._connection.execute(
-            "SELECT record FROM batch WHERE list = %(list)s AND target = %(target)s"
+    def latest_run_batches(self, limit: int) -> tuple[BatchRecord, ...]:
+        rows = self._all(
+            "SELECT record FROM (SELECT record, batch_number FROM batch"
+            " WHERE list = %(list)s AND target = %(target)s"
             " AND run_id = (SELECT run_id FROM batch WHERE list = %(list)s"
             " AND target = %(target)s AND mode = 'execute'"
             " ORDER BY batch_number DESC LIMIT 1)"
-            " ORDER BY batch_number",
-            self._key(),
-        ).fetchall()
+            " ORDER BY batch_number DESC LIMIT %(limit)s) latest ORDER BY batch_number",
+            {**self._key(), "limit": limit},
+        )
         return tuple(decode(row[0]) for row in rows)
 
     @record_keeping
     def recent_alerts(self, limit: int) -> tuple[Alert, ...]:
-        rows = self._connection.execute(
+        rows = self._all(
             "SELECT coalesce(finished_at, started_at), run_id, mode, stop_reason, stop_detail"
             " FROM run WHERE list = %(list)s AND target = %(target)s AND alert"
             " ORDER BY coalesce(finished_at, started_at) DESC LIMIT %(limit)s",
             {**self._key(), "limit": limit},
-        ).fetchall()
+        )
         alerts = []
         for at, run_id, mode, reason, detail in rows:
             stop = _stop(reason, detail)
@@ -213,19 +223,43 @@ class PostgresAuditLog:
 
     @record_keeping
     def last_run(self) -> RunRecord | None:
-        row = self._connection.execute(
+        row = self._one(
             f"SELECT {_RUN_COLUMNS} FROM run WHERE list = %(list)s AND target = %(target)s"
             " ORDER BY started_at DESC, run_id DESC LIMIT 1",
             self._key(),
-        ).fetchone()
+        )
         return self._run(row) if row else None
+
+    @record_keeping
+    def abandon_unfinished(self, at: datetime) -> tuple[str, ...]:
+        stop = abandoned()
+        rows = self._all(
+            "UPDATE run SET finished_at = %(at)s, stop_reason = %(reason)s, alert = true,"
+            " stop_detail = %(detail)s"
+            " WHERE list = %(list)s AND target = %(target)s AND finished_at IS NULL"
+            " RETURNING run_id",
+            {**self._key(), "at": at, "reason": stop.reason.value, "detail": stop.detail},
+        )
+        return tuple(str(row[0]) for row in rows)
+
+    def _execute(self, query: str, parameters: dict[str, Any]) -> None:
+        self._database.run(lambda connection: connection.execute(query.encode(), parameters))
+
+    def _one(self, query: str, parameters: dict[str, Any]) -> tuple[Any, ...] | None:
+        return self._database.run(
+            lambda connection: connection.execute(query.encode(), parameters).fetchone()
+        )
+
+    def _all(self, query: str, parameters: dict[str, Any]) -> list[tuple[Any, ...]]:
+        return self._database.run(
+            lambda connection: connection.execute(query.encode(), parameters).fetchall()
+        )
 
     @contextmanager
     def exclusive(self) -> Iterator[None]:
         """A session lock: it is released when the process ends, however it ends."""
         lock = f"cht_purge:run:{self._list}:{self._target}"
-        row = self._take(lock)
-        if not row:
+        if not self._take(lock):
             raise AuditLogBusyError(
                 f"another run holds target {self._target!r} of list {self._list!r}"
             )
@@ -236,12 +270,8 @@ class PostgresAuditLog:
 
     @record_keeping
     def _take(self, lock: str) -> bool:
-        row = self._connection.execute(
-            "SELECT pg_try_advisory_lock(hashtextextended(%s, 0))", (lock,)
-        ).fetchone()
-        return bool(row and row[0])
+        return self._database.try_lock(lock)
 
     @record_keeping
     def _release(self, lock: str) -> None:
-        if not self._connection.closed:
-            self._connection.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (lock,))
+        self._database.unlock(lock)

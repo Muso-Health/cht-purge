@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from cht_purge.application.ports import AuditLog, CandidateSource, Clock
 from cht_purge.application.settings import PurgeSettings
-from cht_purge.domain.progress import StatusSummary, summarize
+from cht_purge.domain.progress import RATE_WINDOW_BATCHES, StatusSummary, summarize
 from cht_purge.domain.schedule import WindowState
 
 
@@ -29,7 +29,7 @@ class ReportStatus:
         schedule = self._settings.schedule
         summary = summarize(
             self._source.progress(self._settings.target),
-            self._audit.latest_run_batches(),
+            self._audit.latest_run_batches(RATE_WINDOW_BATCHES),
             alerts=self._audit.recent_alerts(alert_limit),
             last_run=self._audit.last_run(),
         )

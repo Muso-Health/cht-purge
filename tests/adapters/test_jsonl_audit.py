@@ -174,7 +174,7 @@ def test_queries_over_batches(tmp_path: Path) -> None:
     log.append(full_record(2))
     assert log.last_batch_number() == 2
     assert log.recorded_fingerprint() == "sha256:abc"
-    assert [r.batch_number for r in log.latest_run_batches()] == [1, 2]
+    assert [r.batch_number for r in log.latest_run_batches(100)] == [1, 2]
 
 
 def test_reads_schema_version_1_batches_and_null_offsets(tmp_path: Path) -> None:

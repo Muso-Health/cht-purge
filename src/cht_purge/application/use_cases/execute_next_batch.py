@@ -24,7 +24,7 @@ from cht_purge.domain.outcomes import outcomes_for
 from cht_purge.domain.pace import Pace
 from cht_purge.domain.run import PurgeRun, RunMode
 from cht_purge.domain.stop import Stop, StopReason
-from cht_purge.domain.targets import blocked_candidates
+from cht_purge.domain.targets import blocked_candidates, prerequisite_skipped
 
 
 @dataclass
@@ -131,10 +131,19 @@ class ExecuteNextBatch:
 
         template = target.document_id_template
         blocked = blocked_candidates(target, candidates.candidates)
-        rendered = (template.render(c) for c in ids if c not in blocked)
+        settled = prerequisite_skipped(target, candidates.candidates)
+        rendered = (template.render(c) for c in ids if c not in blocked | settled)
         document_ids = list(dict.fromkeys(d for d in rendered if not is_reserved(d)))
         fetched = self._store.fetch(document_ids, pace.fetch_concurrency)
-        selection = select_for_purge(ids, template, fetched, self._settings.policy, blocked)
+        selection = select_for_purge(
+            ids,
+            template,
+            fetched,
+            self._settings.policy,
+            blocked,
+            skipped_by=target.requires,
+            prerequisite_skipped=settled,
+        )
         progress.discarded = selection.discarded
         request = selection.purge_request()
 

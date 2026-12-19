@@ -6,7 +6,7 @@ from cht_purge.domain.batch import Discarded, DiscardKind
 from cht_purge.domain.candidates import Candidate, CandidateCursor, CandidateSlice
 from cht_purge.domain.identifiers import CandidateId, DocumentId, DocumentIdTemplate
 from cht_purge.domain.outcomes import Outcome, OutcomeStatus, outcomes_for
-from cht_purge.domain.targets import Target, blocked_candidates
+from cht_purge.domain.targets import Target, blocked_candidates, prerequisite_skipped
 
 NOW = datetime(2026, 3, 1, tzinfo=UTC)
 DOCUMENT = Target("document", "medic", DocumentIdTemplate("{candidate_id}"))
@@ -38,7 +38,7 @@ class TestOrderingRule:
         [
             (OutcomeStatus.PURGED, False),
             (OutcomeStatus.ABSENT, False),
-            (OutcomeStatus.SKIPPED, True),
+            (OutcomeStatus.SKIPPED, False),
             (OutcomeStatus.PENDING, True),
             (None, True),
         ],
@@ -48,6 +48,12 @@ class TestOrderingRule:
     ) -> None:
         candidate = Candidate(CandidateId("a"), "p", prerequisite=prerequisite)
         assert (CandidateId("a") in blocked_candidates(INFO, [candidate])) is blocked
+
+    def test_own_document_skipped_settles_the_related_one(self) -> None:
+        skipped = Candidate(CandidateId("a"), "p", prerequisite=OutcomeStatus.SKIPPED)
+        purged = Candidate(CandidateId("b"), "p", prerequisite=OutcomeStatus.PURGED)
+        assert prerequisite_skipped(INFO, [skipped, purged]) == frozenset({CandidateId("a")})
+        assert prerequisite_skipped(DOCUMENT, [skipped]) == frozenset()
 
 
 class TestCandidateSlice:
@@ -76,7 +82,7 @@ class TestOutcomesFor:
     def test_maps_every_result_to_a_status(self) -> None:
         outcomes = outcomes_for(
             target=INFO,
-            requested=[CandidateId(c) for c in ("p", "m", "d", "i", "r", "b", "dup")],
+            requested=[CandidateId(c) for c in ("p", "m", "d", "i", "r", "s", "b", "dup")],
             purged=[DocumentId("p-info")],
             discarded=[
                 Discarded(CandidateId("m"), DocumentId("m-info"), DiscardKind.MISSING),
@@ -84,6 +90,12 @@ class TestOutcomesFor:
                 Discarded(CandidateId("i"), DocumentId("i-info"), DiscardKind.INELIGIBLE, "why"),
                 Discarded(
                     CandidateId("r"), DocumentId("_r"), DiscardKind.RESERVED, "reserved document id"
+                ),
+                Discarded(
+                    CandidateId("s"),
+                    DocumentId("s-info"),
+                    DiscardKind.PREREQUISITE_SKIPPED,
+                    "document skipped by target 'document'",
                 ),
                 Discarded(CandidateId("b"), DocumentId("b-info"), DiscardKind.BLOCKED),
                 Discarded(CandidateId("dup"), DocumentId("dup-info"), DiscardKind.DUPLICATE),
@@ -98,6 +110,7 @@ class TestOutcomesFor:
             ("d", OutcomeStatus.ABSENT, "deleted"),
             ("i", OutcomeStatus.SKIPPED, "why"),
             ("r", OutcomeStatus.SKIPPED, "reserved document id"),
+            ("s", OutcomeStatus.SKIPPED, "document skipped by target 'document'"),
         ]
         assert all(
             o.target == "info" and o.batch_number == 7 and o.run_id == "run" for o in outcomes

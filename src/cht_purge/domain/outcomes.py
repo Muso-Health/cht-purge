@@ -23,6 +23,7 @@ _STATUS_OF_DISCARD = {
     DiscardKind.DELETED: OutcomeStatus.ABSENT,
     DiscardKind.INELIGIBLE: OutcomeStatus.SKIPPED,
     DiscardKind.RESERVED: OutcomeStatus.SKIPPED,
+    DiscardKind.PREREQUISITE_SKIPPED: OutcomeStatus.SKIPPED,
 }
 
 

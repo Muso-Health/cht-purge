@@ -109,12 +109,17 @@ def recorded_fingerprint(records: Iterable[BatchRecord]) -> str | None:
     return executed[-1].source_fingerprint if executed else None
 
 
-def latest_run_batches(records: Iterable[BatchRecord]) -> tuple[BatchRecord, ...]:
+RATE_WINDOW_BATCHES = 100
+
+
+def latest_run_batches(
+    records: Iterable[BatchRecord], limit: int = RATE_WINDOW_BATCHES
+) -> tuple[BatchRecord, ...]:
     executed = _executed(records)
     if not executed:
         return ()
     latest = executed[-1].run_id
-    return tuple(r for r in executed if r.run_id == latest)
+    return tuple(r for r in executed if r.run_id == latest)[-limit:]
 
 
 def alerts_of(runs: Iterable[RunRecord], *, limit: int) -> tuple[Alert, ...]:

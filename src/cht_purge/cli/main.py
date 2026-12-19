@@ -163,10 +163,8 @@ def _validate(context: _Context) -> int:
 def _migrate(context: _Context) -> int:
     adapters = composition.postgresql_adapters()
     schema = context.config.postgresql.schema if context.config.postgresql else ""
-    with composition.postgresql_connection(
-        context.config, context.environ, check=False
-    ) as connection:
-        applied = adapters.migrate(connection, schema)
+    with composition.postgresql_database(context.config, context.environ, check=False) as database:
+        applied = database.run(lambda connection: adapters.migrate(connection, schema))
     for migration in applied:
         context.say(f"applied migration {migration.version:04d} {migration.name}")
     context.say(f"schema {schema} is up to date")
@@ -178,9 +176,9 @@ def _import_candidates(context: _Context) -> int:
     if not isinstance(config.candidates, PostgresqlCandidatesConfig):
         raise ConfigError("import-candidates needs candidates of type postgresql")
     adapters = composition.postgresql_adapters()
-    with composition.postgresql_connection(config, context.environ) as connection:
+    with composition.postgresql_database(config, context.environ) as database:
         report = adapters.import_candidates(
-            connection, config.candidates.list, context.args.file, context.clock
+            database, config.candidates.list, context.args.file, context.clock
         )
     for line in render.import_report(report, config.candidates.list):
         context.say(line)

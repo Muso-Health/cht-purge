@@ -13,6 +13,8 @@ from psycopg import sql
 
 from cht_purge.application.ports import Clock
 
+from .connection import Connection
+from .database import Database
 from .errors import RecordKeepingError, record_keeping
 
 COLUMNS = {"id": "candidate_id", "form": "form", "partition": "partition"}
@@ -58,15 +60,19 @@ def _sample(rows: list[tuple[object, ...]]) -> str:
 
 
 @record_keeping
-def import_candidates(
-    connection: psycopg.Connection, list_name: str, path: Path, clock: Clock
-) -> ImportReport:
+def import_candidates(database: Database, list_name: str, path: Path, clock: Clock) -> ImportReport:
     """Add the file's candidates to the list in one transaction.
 
     Known candidates with the same form and partition are left as they are; a known candidate
-    with a different form or partition makes the whole import fail.
+    with a different form or partition makes the whole import fail. Safe to run again.
     """
     names = _header(path)
+    return database.run(lambda connection: _import(connection, list_name, path, names, clock))
+
+
+def _import(
+    connection: Connection, list_name: str, path: Path, names: list[str], clock: Clock
+) -> ImportReport:
     digest = hashlib.sha256()
     with connection.transaction(), connection.cursor() as cursor:
         cursor.execute(
@@ -100,11 +106,22 @@ def import_candidates(
         )
         inserted = cursor.rowcount
         cursor.execute(
-            "INSERT INTO outcome (list, target, candidate_id, partition)"
-            " SELECT t.list, t.name, c.candidate_id, c.partition"
-            " FROM candidate c JOIN target t ON t.list = c.list"
-            " WHERE c.list = %s AND c.import_id = %s",
+            "INSERT INTO partition_size (list, partition, candidates)"
+            " SELECT list, partition, count(*) FROM candidate"
+            " WHERE list = %s AND import_id = %s GROUP BY list, partition"
+            " ON CONFLICT (list, partition)"
+            " DO UPDATE SET candidates = partition_size.candidates + excluded.candidates",
             (list_name, import_id),
+        )
+        cursor.execute(
+            "UPDATE target t SET frontier_partition = f.partition,"
+            " frontier_candidate = f.candidate_id"
+            " FROM (SELECT partition, candidate_id FROM candidate"
+            "       WHERE list = %(list)s AND import_id = %(import)s"
+            "       ORDER BY partition, candidate_id LIMIT 1) f"
+            " WHERE t.list = %(list)s AND t.frontier_partition IS NOT NULL"
+            " AND (f.partition, f.candidate_id) < (t.frontier_partition, t.frontier_candidate)",
+            {"list": list_name, "import": import_id},
         )
         counts = cursor.execute(
             "SELECT count(*), count(DISTINCT candidate_id) FROM staged"
@@ -116,6 +133,7 @@ def import_candidates(
             " finished_at = %s WHERE id = %s",
             (read, inserted, distinct - inserted, clock.now(), import_id),
         )
+    connection.execute("ANALYZE candidate")
     return ImportReport(import_id, read, inserted, distinct - inserted, digest.hexdigest())
 
 

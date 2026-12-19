@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import dataclasses
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 
-from cht_purge.application.ports import AuditLogBusyError, PurgeResponse, UnexpectedResponseError
+from cht_purge.application.ports import (
+    AuditLogBusyError,
+    AuditLogUnavailableError,
+    PurgeResponse,
+    UnexpectedResponseError,
+)
 from cht_purge.domain.audit import BatchRecord, RunRecord
 from cht_purge.domain.batch import PurgeRequest
 from cht_purge.domain.candidates import Candidate, CandidateCursor, CandidateSlice
@@ -30,6 +36,7 @@ from cht_purge.domain.progress import (
     latest_run_batches,
     recorded_fingerprint,
 )
+from cht_purge.domain.stop import abandoned
 from cht_purge.domain.targets import Target
 
 
@@ -84,7 +91,7 @@ class InMemoryCandidateSource:
         prerequisite = None
         if target.requires is not None:
             prerequisite = self.status(target.requires, candidate)
-            if prerequisite not in SATISFIES_PREREQUISITE:
+            if prerequisite not in SATISFIES_PREREQUISITE | {OutcomeStatus.SKIPPED}:
                 return None
         return Candidate(candidate, partition, prerequisite=prerequisite)
 
@@ -291,6 +298,7 @@ class InMemoryAuditLog:
         self.runs: list[RunRecord] = []
         self._records: list[BatchRecord] = []
         self.locked = False
+        self.unavailable: AuditLogUnavailableError | None = None
 
     def records(self) -> tuple[BatchRecord, ...]:
         return tuple(self._records)
@@ -299,9 +307,13 @@ class InMemoryAuditLog:
         self.runs.append(run)
 
     def finish_run(self, run: RunRecord) -> None:
+        if self.unavailable is not None:
+            raise self.unavailable
         self.runs = [run if r.run_id == run.run_id else r for r in self.runs]
 
     def append(self, record: BatchRecord) -> None:
+        if self.unavailable is not None:
+            raise self.unavailable
         self._records.append(record)
 
     def last_batch_number(self) -> int:
@@ -310,8 +322,18 @@ class InMemoryAuditLog:
     def recorded_fingerprint(self) -> str | None:
         return recorded_fingerprint(self._records)
 
-    def latest_run_batches(self) -> tuple[BatchRecord, ...]:
-        return latest_run_batches(self._records)
+    def latest_run_batches(self, limit: int) -> tuple[BatchRecord, ...]:
+        return latest_run_batches(self._records, limit)
+
+    def abandon_unfinished(self, at: datetime) -> tuple[str, ...]:
+        closed = tuple(run.run_id for run in self.runs if run.finished_at is None)
+        self.runs = [
+            dataclasses.replace(run, finished_at=at, stop=abandoned())
+            if run.finished_at is None
+            else run
+            for run in self.runs
+        ]
+        return closed
 
     def recent_alerts(self, limit: int) -> tuple[Alert, ...]:
         return alerts_of(self.runs, limit=limit)

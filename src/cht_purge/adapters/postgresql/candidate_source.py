@@ -1,67 +1,92 @@
-"""Candidates and their outcome per target, kept in PostgreSQL."""
+"""Candidates and their outcome per target, kept in PostgreSQL.
+
+Only final outcomes are stored: a candidate without an outcome row for a target is pending for it.
+"""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-
-import psycopg
+from typing import Any, LiteralString
 
 from cht_purge.domain.candidates import Candidate, CandidateCursor, CandidateSlice
 from cht_purge.domain.identifiers import CandidateId
-from cht_purge.domain.outcomes import SATISFIES_PREREQUISITE, Outcome, OutcomeStatus
+from cht_purge.domain.outcomes import Outcome, OutcomeStatus
 from cht_purge.domain.progress import PartitionProgress
 from cht_purge.domain.targets import Target
 
+from .connection import Connection
+from .database import Database
 from .errors import RecordKeepingError, record_keeping, unexpected
 
-_SATISFYING = [status.value for status in SATISFIES_PREREQUISITE]
+# A window of rows is read in index order (the inner LIMIT makes that the plan whatever the
+# statistics say), then each row is checked for an outcome with one primary-key probe.
+_OWN_OUTCOME: LiteralString = (
+    " LEFT JOIN LATERAL (SELECT 1 AS done FROM outcome o"
+    " WHERE o.list = %(list)s AND o.target = %(target)s"
+    " AND o.partition = w.partition AND o.candidate_id = w.candidate_id"
+    " LIMIT 1) own ON true"
+)
 
-_PENDING_OF_REGISTERED = """
-    SELECT o.candidate_id, o.partition, c.form, p.status
-    FROM outcome o
-    JOIN candidate c ON c.list = o.list AND c.candidate_id = o.candidate_id
-    LEFT JOIN outcome p
-        ON p.list = o.list AND p.target = %(requires)s AND p.candidate_id = o.candidate_id
-    WHERE o.list = %(list)s AND o.target = %(target)s AND o.status = 'pending'
-      AND (o.partition, o.candidate_id) > (%(partition)s, %(position)s)
-      AND (%(requires)s::text IS NULL OR p.status = ANY(%(satisfying)s))
-    ORDER BY o.partition, o.candidate_id
-    LIMIT %(limit)s
+_WINDOW: LiteralString = (
+    "SELECT w.candidate_id, w.partition, w.form, w.prerequisite, own.done IS NULL FROM ("
+    "SELECT c.candidate_id, c.partition, c.form, NULL::text AS prerequisite FROM candidate c"
+    " WHERE c.list = %(list)s"
+    " AND (c.partition, c.candidate_id) {op} (%(partition)s, %(position)s)"
+    " ORDER BY c.partition, c.candidate_id LIMIT %(window)s) w"
+    + _OWN_OUTCOME
+    + " ORDER BY w.partition, w.candidate_id"
+)
+
+_WINDOW_AFTER_PREREQUISITE: LiteralString = (
+    "SELECT w.candidate_id, w.partition, k.form, w.prerequisite, own.done IS NULL FROM ("
+    "SELECT p.candidate_id, p.partition, p.status AS prerequisite FROM outcome p"
+    " WHERE p.list = %(list)s AND p.target = %(requires)s"
+    " AND (p.partition, p.candidate_id) {op} (%(partition)s, %(position)s)"
+    " ORDER BY p.partition, p.candidate_id LIMIT %(window)s) w"
+    " CROSS JOIN LATERAL (SELECT form FROM candidate c"
+    " WHERE c.list = %(list)s AND c.candidate_id = w.candidate_id LIMIT 1) k"
+    + _OWN_OUTCOME
+    + " ORDER BY w.partition, w.candidate_id"
+)
+
+_MIN_WINDOW = 500
+
+_RECORD: LiteralString = """
+    WITH settled AS (
+        INSERT INTO outcome (list, target, candidate_id, partition, status, reason, run_id,
+                             batch_number, recorded_at)
+        SELECT %(list)s, %(target)s, u.candidate_id, c.partition, u.status, u.reason, u.run_id,
+               u.batch_number, u.recorded_at
+        FROM unnest(%(ids)s::text[], %(statuses)s::text[], %(reasons)s::text[],
+                    %(runs)s::text[], %(batches)s::integer[], %(times)s::timestamptz[])
+             AS u(candidate_id, status, reason, run_id, batch_number, recorded_at)
+        JOIN candidate c ON c.list = %(list)s AND c.candidate_id = u.candidate_id
+        ON CONFLICT (list, target, candidate_id) DO NOTHING
+        RETURNING partition, status
+    )
+    INSERT INTO outcome_count (list, target, partition, status, n)
+    SELECT %(list)s, %(target)s, partition, status, count(*) FROM settled
+    GROUP BY partition, status
+    ON CONFLICT (list, target, partition, status)
+    DO UPDATE SET n = outcome_count.n + excluded.n
 """
 
-_PENDING_OF_UNREGISTERED = """
-    SELECT c.candidate_id, c.partition, c.form, p.status
-    FROM candidate c
-    LEFT JOIN outcome p
-        ON p.list = c.list AND p.target = %(requires)s AND p.candidate_id = c.candidate_id
-    WHERE c.list = %(list)s
-      AND (c.partition, c.candidate_id) > (%(partition)s, %(position)s)
-      AND (%(requires)s::text IS NULL OR p.status = ANY(%(satisfying)s))
-    ORDER BY c.partition, c.candidate_id
-    LIMIT %(limit)s
-"""
 
-_RECORD = """
-    UPDATE outcome o
-    SET status = u.status, reason = u.reason, run_id = u.run_id,
-        batch_number = u.batch_number, recorded_at = u.recorded_at
-    FROM unnest(%(ids)s::text[], %(statuses)s::text[], %(reasons)s::text[], %(runs)s::text[],
-                %(batches)s::integer[], %(times)s::timestamptz[])
-         AS u(candidate_id, status, reason, run_id, batch_number, recorded_at)
-    WHERE o.list = %(list)s AND o.target = %(target)s
-      AND o.candidate_id = u.candidate_id AND o.status = 'pending'
-"""
+def _query(template: LiteralString, strict: bool) -> bytes:
+    return template.replace("{op}", ">" if strict else ">=").encode()
 
 
 class PostgresCandidateSource:
     """Hands out pending candidates in ascending (partition, candidate id) order.
 
-    One run per target at a time is enforced by the audit log's lock; recording an outcome only
-    ever moves a candidate out of pending, so a repeated or late record never counts twice.
+    A run starts at the target's frontier, before which every candidate has an outcome, and
+    moves it forward; a related target walks the outcomes of its prerequisite. One run per target
+    at a time is enforced by the audit log's lock. An outcome is only ever inserted once, so a
+    repeated or late record never counts twice.
     """
 
-    def __init__(self, connection: psycopg.Connection, list_name: str) -> None:
-        self._connection = connection
+    def __init__(self, database: Database, list_name: str) -> None:
+        self._database = database
         self._list = list_name
 
     def fingerprint(self) -> str:
@@ -69,15 +94,18 @@ class PostgresCandidateSource:
 
     @record_keeping
     def register(self, target: Target) -> bool:
-        """Record the target and make every candidate pending for it; ``False`` if known."""
-        with self._connection.transaction():
-            self._connection.execute(
+        """Record the target; every candidate is then pending for it. ``False`` if known."""
+        return self._database.run(lambda connection: self._register(connection, target))
+
+    def _register(self, connection: Connection, target: Target) -> bool:
+        with connection.transaction():
+            connection.execute(
                 "INSERT INTO candidate_list (name) VALUES (%s) ON CONFLICT DO NOTHING",
                 (self._list,),
             )
-            known = self._connection.execute(
+            known = connection.execute(
                 "SELECT database, document_id_template, requires FROM target"
-                " WHERE list = %s AND name = %s FOR UPDATE",
+                " WHERE list = %s AND name = %s",
                 (self._list, target.name),
             ).fetchone()
             wanted = (target.database, target.document_id_template.template, target.requires)
@@ -88,48 +116,27 @@ class PostgresCandidateSource:
                         f"database, template and prerequisite {tuple(known)}, not {wanted}"
                     )
                 return False
-            if target.requires is not None and not self._registered(target.requires):
+            if target.requires is not None and not _frontier_row(
+                connection, self._list, target.requires
+            ):
                 raise RecordKeepingError(
                     f"target {target.name!r} requires target {target.requires!r}, which has "
                     f"never run on list {self._list!r}; run it first"
                 )
-            self._connection.execute(
+            connection.execute(
                 "INSERT INTO target (list, name, database, document_id_template, requires)"
                 " VALUES (%s, %s, %s, %s, %s)",
                 (self._list, target.name, *wanted),
             )
-            self._connection.execute(
-                "INSERT INTO outcome (list, target, candidate_id, partition)"
-                " SELECT list, %s, candidate_id, partition FROM candidate WHERE list = %s",
-                (target.name, self._list),
-            )
         return True
-
-    def _registered(self, name: str) -> bool:
-        row = self._connection.execute(
-            "SELECT 1 FROM target WHERE list = %s AND name = %s", (self._list, name)
-        ).fetchone()
-        return row is not None
 
     @unexpected
     def next_pending(
         self, target: Target, after: CandidateCursor | None, limit: int
     ) -> CandidateSlice | None:
-        query = (
-            _PENDING_OF_REGISTERED if self._registered(target.name) else _PENDING_OF_UNREGISTERED
+        rows = self._database.run(
+            lambda connection: self._pending(connection, target, after, limit)
         )
-        rows = self._connection.execute(
-            query,
-            {
-                "list": self._list,
-                "target": target.name,
-                "requires": target.requires,
-                "satisfying": _SATISFYING,
-                "partition": after.partition if after else "",
-                "position": after.position if after else "",
-                "limit": limit,
-            },
-        ).fetchall()
         if not rows:
             return None
         partition = rows[0][1]
@@ -145,36 +152,113 @@ class PostgresCandidateSource:
         )
         return CandidateSlice(candidates, CandidateCursor(partition, candidates[-1].id))
 
+    def _pending(
+        self,
+        connection: Connection,
+        target: Target,
+        after: CandidateCursor | None,
+        limit: int,
+    ) -> list[tuple[Any, ...]]:
+        if after is not None:
+            start, strict = (after.partition, after.position), True
+        else:
+            start, strict = self._advance_frontier(connection, target), False
+        rows, _ = self._scan(connection, target, start, strict, limit)
+        return rows
+
+    def _scan(
+        self,
+        connection: Connection,
+        target: Target,
+        start: tuple[str, str],
+        strict: bool,
+        limit: int,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, str] | None]:
+        """Up to ``limit`` pending rows from ``start`` on, and the last row read, if any."""
+        template = _WINDOW if target.requires is None else _WINDOW_AFTER_PREREQUISITE
+        parameters: dict[str, Any] = {
+            "list": self._list,
+            "target": target.name,
+            "requires": target.requires,
+            "window": max(limit * 4, _MIN_WINDOW),
+        }
+        pending: list[tuple[Any, ...]] = []
+        last: tuple[str, str] | None = None
+        while len(pending) < limit:
+            parameters["partition"], parameters["position"] = start
+            rows = connection.execute(_query(template, strict), parameters).fetchall()
+            if not rows:
+                break
+            pending.extend(row[:4] for row in rows if row[4])
+            last = start = (str(rows[-1][1]), str(rows[-1][0]))
+            strict = True
+            if len(rows) < parameters["window"]:
+                break
+        return pending[:limit], last
+
+    def _advance_frontier(self, connection: Connection, target: Target) -> tuple[str, str]:
+        """Move the target's frontier to its first candidate without an outcome."""
+        row = _frontier_row(connection, self._list, target.name)
+        frontier = (row[0], row[1] or "") if row and row[0] is not None else ("", "")
+        first, last = self._scan(connection, target, frontier, False, 1)
+        if first:
+            moved = (str(first[0][1]), str(first[0][0]))
+        elif last is not None:
+            moved = last
+        else:
+            return frontier
+        if row is not None and moved != frontier:
+            connection.execute(
+                "UPDATE target SET frontier_partition = %s, frontier_candidate = %s"
+                " WHERE list = %s AND name = %s",
+                (*moved, self._list, target.name),
+            )
+        return moved
+
     @unexpected
     def progress(self, target: Target) -> tuple[PartitionProgress, ...]:
-        if not self._registered(target.name):
-            rows = self._connection.execute(
-                "SELECT partition, count(*) FROM candidate WHERE list = %s"
-                " GROUP BY partition ORDER BY partition",
-                (self._list,),
+        """Read from counters kept with every write: no scan of candidates or outcomes."""
+
+        def work(connection: Connection) -> tuple[PartitionProgress, ...]:
+            if _frontier_row(connection, self._list, target.name) is None:
+                sizes = connection.execute(
+                    "SELECT partition, candidates FROM partition_size WHERE list = %s"
+                    " ORDER BY partition",
+                    (self._list,),
+                ).fetchall()
+                return tuple(PartitionProgress(key, n, 0, 0, 0, n) for key, n in sizes)
+            rows = connection.execute(
+                "SELECT partition, total, purged, absent, skipped, pending FROM progress"
+                " WHERE list = %s AND target = %s ORDER BY partition",
+                (self._list, target.name),
             ).fetchall()
-            return tuple(PartitionProgress(key, n, 0, 0, 0, n) for key, n in rows)
-        rows = self._connection.execute(
-            "SELECT partition, total, purged, absent, skipped, pending FROM progress"
-            " WHERE list = %s AND target = %s ORDER BY partition",
-            (self._list, target.name),
-        ).fetchall()
-        return tuple(PartitionProgress(*row) for row in rows)
+            return tuple(PartitionProgress(*row) for row in rows)
+
+        return self._database.run(work)
 
     @unexpected
     def record_outcomes(self, target: Target, outcomes: Sequence[Outcome]) -> None:
         if not outcomes:
             return
-        self._connection.execute(
-            _RECORD,
-            {
-                "list": self._list,
-                "target": target.name,
-                "ids": [o.candidate_id for o in outcomes],
-                "statuses": [o.status.value for o in outcomes],
-                "reasons": [o.reason or None for o in outcomes],
-                "runs": [o.run_id for o in outcomes],
-                "batches": [o.batch_number for o in outcomes],
-                "times": [o.recorded_at for o in outcomes],
-            },
-        )
+        parameters = {
+            "list": self._list,
+            "target": target.name,
+            "ids": [o.candidate_id for o in outcomes],
+            "statuses": [o.status.value for o in outcomes],
+            "reasons": [o.reason or None for o in outcomes],
+            "runs": [o.run_id for o in outcomes],
+            "batches": [o.batch_number for o in outcomes],
+            "times": [o.recorded_at for o in outcomes],
+        }
+        self._database.run(lambda connection: connection.execute(_RECORD, parameters))
+
+
+def _frontier_row(
+    connection: Connection, list_name: str, name: str
+) -> tuple[str | None, str | None] | None:
+    """The target's frontier, ``(None, None)`` at the start; ``None`` if not registered."""
+    row = connection.execute(
+        "SELECT frontier_partition, frontier_candidate FROM target WHERE list = %s AND name = %s",
+        (list_name, name),
+    ).fetchone()
+    return None if row is None else (row[0], row[1])

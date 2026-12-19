@@ -4,8 +4,9 @@ from typing import Any
 
 import pytest
 
-from cht_purge.application.ports import UnexpectedResponseError
+from cht_purge.application.ports import AuditLogUnavailableError, UnexpectedResponseError
 from cht_purge.application.settings import PurgeSettings
+from cht_purge.domain.audit import RunRecord
 from cht_purge.domain.batch import BatchSize, DiscardKind, PurgeStatus
 from cht_purge.domain.health import ProbeSample
 from cht_purge.domain.identifiers import CandidateId, DocumentId, Revision
@@ -310,7 +311,10 @@ class TestOutcomes:
         world.runner().execute(RunMode.EXECUTE, max_batches=10)
         purged = [d for call in world.store.purge_calls for d in call if d.endswith("-info")]
         assert purged == ["a-info", "c-info", "d-info", "e-info"]
-        assert world.source.status("info", "b") is OutcomeStatus.PENDING
+        assert world.source.status("info", "b") is OutcomeStatus.SKIPPED
+        reason = world.source.outcomes["info"][CandidateId("b")].reason
+        assert reason == "document skipped by target 'document'"
+        assert all("b-info" not in call for call in world.store.purge_calls)
 
     def test_related_target_never_processes_a_blocked_candidate(self) -> None:
         world = World(documents=[eligible("a-info")], config=settings(target=INFO))
@@ -450,3 +454,33 @@ class TestOperatingWindows:
         assert report.stop is not None
         assert report.stop.reason is StopReason.MAX_DURATION_REACHED
         assert world.clock.sleeps == []
+
+
+class TestLostRecords:
+    def test_unfinished_runs_are_closed_as_abandoned_by_the_next_run(self) -> None:
+        world = World()
+        world.audit.start_run(
+            RunRecord("old", "document", RunMode.EXECUTE, 1, world.clock.now(), "memory")
+        )
+        report = world.runner().execute(RunMode.DRY_RUN, max_batches=1)
+        assert report.abandoned == ("old",)
+        old = world.audit.runs[0]
+        assert old.finished_at is not None
+        assert old.stop is not None
+        assert old.stop.reason is StopReason.ABANDONED
+        assert old.stop.reason.is_alert
+
+    def test_records_lost_mid_run_stop_the_run_cleanly(self) -> None:
+        world = World()
+        world.audit.unavailable = AuditLogUnavailableError("database unreachable")
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=3)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.RECORDS_UNAVAILABLE
+        assert report.stop.reason.is_alert
+        assert len(world.store.purge_calls) == 1
+        assert not world.audit.locked
+
+        world.audit.unavailable = None
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.abandoned == (world.audit.runs[0].run_id,)
+        assert len(world.store.purge_calls) == 2

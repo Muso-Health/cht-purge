@@ -31,6 +31,7 @@ class DiscardKind(StrEnum):
     DUPLICATE = "duplicate"
     RESERVED = "reserved"
     BLOCKED = "blocked"
+    PREREQUISITE_SKIPPED = "prerequisite_skipped"
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,8 @@ def select_for_purge(
     fetched: Mapping[DocumentId, StoredDocument | None],
     policy: EligibilityPolicy,
     blocked: Collection[CandidateId] = frozenset(),
+    skipped_by: str | None = None,
+    prerequisite_skipped: Collection[CandidateId] = frozenset(),
 ) -> Selection:
     kept: list[StoredDocument] = []
     discarded: list[Discarded] = []
@@ -66,6 +69,12 @@ def select_for_purge(
             discarded.append(Discarded(candidate, document_id, DiscardKind.DUPLICATE))
             continue
         seen.add(document_id)
+        if candidate in prerequisite_skipped:
+            detail = f"document skipped by target {skipped_by!r}"
+            discarded.append(
+                Discarded(candidate, document_id, DiscardKind.PREREQUISITE_SKIPPED, detail)
+            )
+            continue
         if candidate in blocked:
             discarded.append(
                 Discarded(candidate, document_id, DiscardKind.BLOCKED, "required target not done")

@@ -73,6 +73,9 @@ class InstanceConfig:
 class PostgresqlConfig:
     dsn_env: str
     schema: str
+    password_env: str | None = None
+    reconnect_attempts: int = 5
+    reconnect_delay_seconds: float = 2.0
 
 
 @dataclass(frozen=True)
@@ -132,6 +135,16 @@ def read_credentials(instance: InstanceConfig, environ: Mapping[str, str]) -> tu
             raise ConfigError(f"environment variable {variable} is not set")
         values.append(value)
     return values[0], values[1]
+
+
+def read_database_password(config: Config, environ: Mapping[str, str]) -> str | None:
+    if config.postgresql is None or config.postgresql.password_env is None:
+        return None
+    variable = config.postgresql.password_env
+    value = environ.get(variable)
+    if not value:
+        raise ConfigError(f"environment variable {variable} is not set")
+    return value
 
 
 def read_dsn(config: Config, environ: Mapping[str, str]) -> str:
@@ -535,9 +548,15 @@ def _postgresql(root: _Section) -> PostgresqlConfig | None:
     if root.raw("postgresql", None) is None:
         return None
     section = root.section("postgresql")
+    password_env = _optional_text(section, "password_env")
+    if password_env is not None and not ENV_NAME.match(password_env):
+        section.error("password_env", f"must match {ENV_NAME.pattern}")
     config = PostgresqlConfig(
         dsn_env=section.text("dsn_env", pattern=ENV_NAME),
         schema=section.text("schema", "cht_purge", pattern=SQL_NAME),
+        password_env=password_env,
+        reconnect_attempts=section.integer("reconnect_attempts", 5, low=0, high=20),
+        reconnect_delay_seconds=section.number("reconnect_delay_seconds", 2.0),
     )
     section.finish()
     return config

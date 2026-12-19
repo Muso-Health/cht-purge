@@ -13,6 +13,7 @@ from cht_purge.cli.config import (
     PostgresqlConfig,
     load_config,
     read_credentials,
+    read_database_password,
     read_dsn,
 )
 from cht_purge.domain.batch import BatchSize
@@ -326,6 +327,29 @@ class TestPostgresql:
         assert config.postgresql == PostgresqlConfig("PURGE_DATABASE_URL", "cht_purge")
         assert config.candidates == PostgresqlCandidatesConfig("old-reports")
         assert config.audit == PostgresqlAuditConfig()
+
+    def test_password_and_reconnection(self, tmp_path: Path) -> None:
+        data = postgresql_data()
+        data["postgresql"].update(
+            password_env="PURGE_DATABASE_PASSWORD",
+            reconnect_attempts=8,
+            reconnect_delay_seconds=0.5,
+        )
+        config = load(tmp_path, data)
+        assert config.postgresql == PostgresqlConfig(
+            "PURGE_DATABASE_URL", "cht_purge", "PURGE_DATABASE_PASSWORD", 8, 0.5
+        )
+        environ = {"PURGE_DATABASE_PASSWORD": "s3cret"}
+        assert read_database_password(config, environ) == "s3cret"
+        with pytest.raises(ConfigError, match="PURGE_DATABASE_PASSWORD is not set"):
+            read_database_password(config, {})
+        assert read_database_password(load(tmp_path, postgresql_data()), {}) is None
+
+    def test_password_variable_name_is_checked(self, tmp_path: Path) -> None:
+        data = postgresql_data()
+        data["postgresql"]["password_env"] = "not a name"
+        with pytest.raises(ConfigError, match="password_env"):
+            load(tmp_path, data)
 
     def test_audit_follows_the_candidates_by_default(self, tmp_path: Path) -> None:
         data = postgresql_data()

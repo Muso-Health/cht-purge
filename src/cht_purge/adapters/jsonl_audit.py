@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import dataclasses
 import fcntl
 import json
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +21,7 @@ from cht_purge.domain.progress import (
     latest_run_batches,
     recorded_fingerprint,
 )
+from cht_purge.domain.stop import abandoned
 
 from .audit_codec import decode, decode_run, encode, encode_run, is_run
 
@@ -75,8 +78,16 @@ class JsonlAuditLog:
     def recorded_fingerprint(self) -> str | None:
         return recorded_fingerprint(self.records())
 
-    def latest_run_batches(self) -> tuple[BatchRecord, ...]:
-        return latest_run_batches(self.records())
+    def latest_run_batches(self, limit: int) -> tuple[BatchRecord, ...]:
+        return latest_run_batches(self.records(), limit)
+
+    def abandon_unfinished(self, at: datetime) -> tuple[str, ...]:
+        closed = []
+        for run in self.runs():
+            if run.finished_at is None:
+                self.finish_run(dataclasses.replace(run, finished_at=at, stop=abandoned()))
+                closed.append(run.run_id)
+        return tuple(closed)
 
     def recent_alerts(self, limit: int) -> tuple[Alert, ...]:
         return alerts_of(self.runs(), limit=limit)
