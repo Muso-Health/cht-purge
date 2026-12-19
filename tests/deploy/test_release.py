@@ -29,8 +29,8 @@ esac
 """
 
 
-def constants(**overrides: str) -> str:
-    text = (ROOT / "config" / "example.env").read_text(encoding="utf-8")
+def constants(example: str = "example.env", **overrides: str) -> str:
+    text = (ROOT / "config" / example).read_text(encoding="utf-8")
     lines = []
     for line in text.splitlines():
         key = line.split("=", 1)[0]
@@ -184,6 +184,7 @@ class TestRelease:
             "run jobs deploy",
             "scheduler jobs describe",
             "scheduler jobs create",
+            "scheduler jobs resume",
             "run jobs execute",
             "run jobs execute",
             "run jobs execute",
@@ -458,3 +459,132 @@ class TestImagePromotion:
         assert record["action"] == "config"
         assert record["image"] == f"{REPOSITORY}@sha256:" + "a" * 64
         assert record["config_version"] == "7"
+
+
+def elsewhere(**overrides: str) -> str:
+    """Constants of another environment sharing nothing with the default ones."""
+    return constants(
+        **{
+            "JOB_NAME": "cht-purge-other",
+            "SCHEDULER_JOB_NAME": "cht-purge-other",
+            "TARGET_CONFIG_SECRET": "other-config",
+            "COUCH_USERNAME_SECRET": "other-couch-username",
+            "COUCH_PASSWORD_SECRET": "other-couch-password",
+            "DATABASE_PASSWORD_SECRET": "other-database-password",
+            "DATABASE_NAME": "cht_purge_other",
+            **overrides,
+        }
+    )
+
+
+class TestSchedulerState:
+    @pytest.mark.parametrize(("state", "verb"), [("enabled", "resume"), ("paused", "pause")])
+    def test_the_schedule_is_left_in_the_configured_state(
+        self, release: Release, state: str, verb: str
+    ) -> None:
+        release.write(constants(SCHEDULER_STATE=state))
+        assert release("test").returncode == 0
+        assert release.call("scheduler", "jobs", verb)[3] == "cht-purge-example"
+
+    def test_the_state_must_be_enabled_or_paused(self, release: Release) -> None:
+        release.write(constants(SCHEDULER_STATE="off"))
+        result = release("test")
+        assert "SCHEDULER_STATE must be enabled or paused" in result.stderr
+        assert release.calls() == []
+
+
+class TestConfirmedHost:
+    @pytest.mark.parametrize("option", [(), ("--config-only",)])
+    def test_a_host_other_than_the_configured_one_is_refused(
+        self, release: Release, option: tuple[str, ...]
+    ) -> None:
+        release.write(constants(PURGE_MODE="execute", CONFIRM_HOST="cht.other.org"))
+        result = release("test", *option)
+        assert result.returncode != 0
+        assert "cht.other.org" in result.stderr
+        assert "cht.example.org" in result.stderr
+        assert release.calls() == []
+
+    def test_host_names_compare_without_case(self, release: Release) -> None:
+        release.write(constants(PURGE_MODE="execute", CONFIRM_HOST="CHT.Example.org"))
+        assert release("test").returncode == 0
+
+    def test_a_wrong_host_is_refused_even_in_dry_run(self, release: Release) -> None:
+        release.write(constants(CONFIRM_HOST="cht.other.org"))
+        assert release("test").returncode != 0
+        assert release.calls() == []
+
+
+class TestSharedResources:
+    def test_environments_sharing_nothing_are_accepted(self, release: Release) -> None:
+        release.write(constants())
+        release.write(elsewhere(), name="prod")
+        assert release("test").returncode == 0
+
+    @pytest.mark.parametrize(
+        ("overrides", "what"),
+        [
+            ({"JOB_NAME": "cht-purge-example"}, "job"),
+            ({"SCHEDULER_JOB_NAME": "cht-purge-example"}, "scheduler job"),
+            ({"COUCH_PASSWORD_SECRET": "cht-purge-example-couch-password"}, "secret"),
+            ({"TARGET_CONFIG_SECRET": "cht-purge-example-database-password"}, "secret"),
+            ({"DATABASE_NAME": "cht_purge"}, "database"),
+        ],
+    )
+    def test_a_shared_job_secret_or_database_is_refused(
+        self, release: Release, overrides: dict[str, str], what: str
+    ) -> None:
+        release.write(constants())
+        release.write(elsewhere(**overrides), name="prod")
+        result = release("test")
+        assert result.returncode != 0
+        assert f"shares the {what}" in result.stderr
+        assert "prod.env" in result.stderr
+        assert release.calls() == []
+
+    def test_the_same_names_in_another_project_are_distinct(self, release: Release) -> None:
+        release.write(constants())
+        release.write(
+            constants(
+                PROJECT_ID="other-project",
+                CLOUD_SQL_CONNECTION_NAME="other-project:europe-west1:cht-purge",
+            ),
+            name="prod",
+        )
+        assert release("test").returncode == 0
+
+    def test_example_files_are_not_environments(self, release: Release) -> None:
+        release.write(constants())
+        release.write(constants(), name="example")
+        release.write(constants(), name="example-production")
+        assert release("test").returncode == 0
+
+
+class TestProductionExample:
+    def test_ships_paused_in_dry_run_and_never_builds(self) -> None:
+        text = (ROOT / "config" / "example-production.env").read_text(encoding="utf-8")
+        values = dict(
+            line.split("=", 1) for line in text.splitlines() if line and not line.startswith("#")
+        )
+        assert values["PRODUCTION"] == "true"
+        assert values["SCHEDULER_STATE"] == "paused"
+        assert values["PURGE_MODE"] == "dry-run"
+
+    def test_has_the_same_constants_as_the_example(self) -> None:
+        def keys(name: str) -> set[str]:
+            text = (ROOT / "config" / name).read_text(encoding="utf-8")
+            return {
+                line.split("=", 1)[0]
+                for line in text.splitlines()
+                if line and not line.startswith("#")
+            }
+
+        assert keys("example-production.env") == keys("example.env")
+
+    def test_releases_a_promoted_image(self, release: Release) -> None:
+        release.write(constants("example-production.env"), name="prod")
+        result = release("prod", "--image", BUILT)
+        assert result.returncode == 0, result.stderr
+        assert release.call("scheduler", "jobs", "pause")
+        args = flag(release.call("run", "jobs", "deploy"), "--args")
+        assert "--execute" not in args

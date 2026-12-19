@@ -9,6 +9,9 @@
 #                                       upload it, point the existing job at it, smoke check
 #
 # An environment with PRODUCTION=true only accepts --image (or --config-only): it never builds.
+# Before any cloud call, a release refuses a CONFIRM_HOST other than the host of the target
+# configuration, and another config/<env>.env sharing its job, scheduler job, a secret or its
+# database (example*.env files are not environments).
 # Every release deploys by digest, prints it and appends it to releases/<env>.log.
 #
 # Every constant comes from config/<env>.env (see config/example.env). The target configuration
@@ -28,7 +31,7 @@ REQUIRED=(
   ARTIFACT_REPOSITORY IMAGE_NAME BASE_IMAGE
   JOB_NAME JOB_SERVICE_ACCOUNT TASK_TIMEOUT JOB_CPU JOB_MEMORY
   PURGE_MODE MAX_BATCHES WHEN_CLOSED
-  SCHEDULER_JOB_NAME SCHEDULER_SERVICE_ACCOUNT SCHEDULE SCHEDULE_TIME_ZONE
+  SCHEDULER_JOB_NAME SCHEDULER_SERVICE_ACCOUNT SCHEDULE SCHEDULE_TIME_ZONE SCHEDULER_STATE
   CLOUD_SQL_CONNECTION_NAME DATABASE_NAME DATABASE_USER
   TARGET_CONFIG_FILE TARGET_CONFIG_SECRET
   COUCH_USERNAME_SECRET COUCH_PASSWORD_SECRET DATABASE_PASSWORD_SECRET
@@ -74,6 +77,8 @@ check_constants() {
     execute) [[ -n "${CONFIRM_HOST:-}" ]] || fail "PURGE_MODE=execute requires CONFIRM_HOST" ;;
     *) fail "PURGE_MODE must be dry-run or execute, not '$PURGE_MODE'" ;;
   esac
+  [[ "$SCHEDULER_STATE" == enabled || "$SCHEDULER_STATE" == paused ]] ||
+    fail "SCHEDULER_STATE must be enabled or paused, not '$SCHEDULER_STATE'"
   [[ "$WHEN_CLOSED" == stop || "$WHEN_CLOSED" == wait ]] ||
     fail "WHEN_CLOSED must be stop or wait, not '$WHEN_CLOSED'"
   [[ "$MAX_BATCHES" == unlimited || "$MAX_BATCHES" =~ ^[1-9][0-9]*$ ]] ||
@@ -188,8 +193,47 @@ cht_purge() {
 }
 
 check_target_config() {
-  cht_purge check-config --config "$TARGET_CONFIG_PATH" >/dev/null ||
+  local facts
+  facts="$(cht_purge check-config --config "$TARGET_CONFIG_PATH")" ||
     fail "the target configuration $TARGET_CONFIG_FILE is invalid (see above)"
+  CONFIG_HOST="$(sed -n 's/^host=//p' <<<"$facts")"
+  [[ -n "$CONFIG_HOST" ]] || fail "no instance host in $TARGET_CONFIG_FILE"
+}
+
+check_confirmed_host() {
+  [[ -n "${CONFIRM_HOST:-}" ]] || return 0
+  [[ "${CONFIRM_HOST,,}" == "${CONFIG_HOST,,}" ]] ||
+    fail "CONFIRM_HOST $CONFIRM_HOST does not match host $CONFIG_HOST of $TARGET_CONFIG_FILE"
+}
+
+constant_of() {
+  sed -n "s/^$2=//p" "$1" | tail -n 1 | sed 's/[[:space:]]*$//'
+}
+
+check_shared_resources() {
+  local other name project other_region mine theirs secret
+  mine=" $PROJECT_ID/$TARGET_CONFIG_SECRET $PROJECT_ID/$COUCH_USERNAME_SECRET"
+  mine+=" $PROJECT_ID/$COUCH_PASSWORD_SECRET $PROJECT_ID/$DATABASE_PASSWORD_SECRET "
+  for other in "$(dirname "$CONSTANTS")"/*.env; do
+    name="$(basename "$other")"
+    [[ -f "$other" && "$other" != "$CONSTANTS" && "$name" != example*.env ]] || continue
+    project="$(constant_of "$other" PROJECT_ID)"
+    other_region="$(constant_of "$other" REGION)"
+    [[ "$project/$other_region/$(constant_of "$other" JOB_NAME)" != "$PROJECT_ID/$REGION/$JOB_NAME" ]] ||
+      fail "$name shares the job $JOB_NAME with $(basename "$CONSTANTS")"
+    [[ "$project/$other_region/$(constant_of "$other" SCHEDULER_JOB_NAME)" != \
+      "$PROJECT_ID/$REGION/$SCHEDULER_JOB_NAME" ]] ||
+      fail "$name shares the scheduler job $SCHEDULER_JOB_NAME with $(basename "$CONSTANTS")"
+    for secret in TARGET_CONFIG_SECRET COUCH_USERNAME_SECRET COUCH_PASSWORD_SECRET \
+      DATABASE_PASSWORD_SECRET; do
+      theirs="$project/$(constant_of "$other" "$secret")"
+      [[ "$mine" != *" $theirs "* ]] ||
+        fail "$name shares the secret ${theirs#*/} with $(basename "$CONSTANTS")"
+    done
+    [[ "$(constant_of "$other" CLOUD_SQL_CONNECTION_NAME)/$(constant_of "$other" DATABASE_NAME)" != \
+      "$CLOUD_SQL_CONNECTION_NAME/$DATABASE_NAME" ]] ||
+      fail "$name shares the database $DATABASE_NAME on $CLOUD_SQL_CONNECTION_NAME with $(basename "$CONSTANTS")"
+  done
 }
 
 require_secrets() {
@@ -277,6 +321,13 @@ full_release() {
     --location "$REGION" --schedule "$SCHEDULE" --time-zone "$SCHEDULE_TIME_ZONE" \
     --uri "$uri" --http-method POST \
     --oauth-service-account-email "$SCHEDULER_SERVICE_ACCOUNT"
+  if [[ "$SCHEDULER_STATE" == paused ]]; then
+    step "schedule $SCHEDULER_JOB_NAME: paused"
+    gcloud scheduler jobs pause "$SCHEDULER_JOB_NAME" --project "$PROJECT_ID" --location "$REGION"
+  else
+    step "schedule $SCHEDULER_JOB_NAME: enabled"
+    gcloud scheduler jobs resume "$SCHEDULER_JOB_NAME" --project "$PROJECT_ID" --location "$REGION"
+  fi
 
   step "applying schema migrations"
   gcloud run jobs execute "$JOB_NAME" --project "$PROJECT_ID" --region "$REGION" --wait \
@@ -311,8 +362,10 @@ main() {
   CONSTANTS="${RELEASE_CONFIG_DIR:-$ROOT/config}/$ENVIRONMENT.env"
   load_constants "$CONSTANTS"
   check_constants
-  [[ "$mode" == config ]] || check_image_option
+  check_shared_resources
   check_target_config
+  check_confirmed_host
+  [[ "$mode" == config ]] || check_image_option
   command -v gcloud >/dev/null || fail "gcloud is not installed"
 
   case "$mode" in

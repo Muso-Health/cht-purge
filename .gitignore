@@ -2,7 +2,7 @@
 *.env
 .env*
 !.env.example
-!config/example.env
+!config/example*.env
 analyse/ML/
 
 # Release records written by release.sh
