@@ -11,6 +11,7 @@ from cht_purge.application.ports import (
     ClusterHealthProbe,
     DocumentStore,
     IndexMonitor,
+    RetryCounter,
     UnexpectedResponseError,
 )
 from cht_purge.application.settings import PurgeSettings
@@ -59,7 +60,10 @@ class ExecuteNextBatch:
         audit: AuditLog,
         clock: Clock,
         settings: PurgeSettings,
+        *,
+        retries: RetryCounter | None = None,
     ) -> None:
+        self._retries = retries
         self._source = source
         self._store = store
         self._monitor = monitor
@@ -108,6 +112,7 @@ class ExecuteNextBatch:
                 stop=progress.stop,
                 window=window,
                 fetch_seconds=progress.fetch_seconds,
+                retries=self._retries.drain() if self._retries is not None else (),
             )
         )
         self._audit.append(record)

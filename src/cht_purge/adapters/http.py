@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 
 import httpx
@@ -11,8 +11,13 @@ import httpx
 from cht_purge import __version__
 from cht_purge.application.ports import UnexpectedResponseError
 from cht_purge.domain.pace import MAX_FETCH_CONCURRENCY
+from cht_purge.domain.retry import NO_RETRY, Retry, RetryPolicy
+
+from .retries import RetryRecorder
 
 USER_AGENT = f"cht-purge/{__version__}"
+
+TRANSIENT_STATUSES = frozenset({502, 503, 504})
 
 
 @dataclass(frozen=True)
@@ -55,19 +60,38 @@ class ProbeResult:
     detail: str
 
 
+class _TransientError(Exception):
+    def __init__(self, reason: str, response: httpx.Response | None, latency_ms: float) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.response = response
+        self.latency_ms = latency_ms
+
+
 class JsonHttp:
-    def __init__(self, client: httpx.Client) -> None:
+    """Read-only requests are retried after a transient failure (connection error, timeout,
+    HTTP 502, 503 or 504) as ``retry`` allows; a request that writes is sent once."""
+
+    def __init__(
+        self,
+        client: httpx.Client,
+        *,
+        retry: RetryPolicy = NO_RETRY,
+        retries: RetryRecorder | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
         self._client = client
+        self._retry = retry
+        self._retries = retries
+        self._sleep = sleep
 
     def probe(self, path: str) -> ProbeResult:
         """GET a path for its status and latency only; any 2xx counts as success."""
-        started = time.perf_counter()
         try:
-            response = self._client.get(path)
-        except httpx.HTTPError as error:
-            latency_ms = (time.perf_counter() - started) * 1000
-            return ProbeResult(False, None, latency_ms, f"GET {path}: {error}")
-        latency_ms = (time.perf_counter() - started) * 1000
+            response, latency_ms = self._exchange("GET", path, None, None, (), read_only=True)
+        except _TransientError as failure:
+            status = failure.response.status_code if failure.response is not None else None
+            return ProbeResult(False, status, failure.latency_ms, f"GET {path}: {failure.reason}")
         ok = response.is_success
         detail = f"HTTP {response.status_code}" + ("" if ok else f" {_excerpt(response)}")
         return ProbeResult(ok, response.status_code, latency_ms, detail)
@@ -79,7 +103,7 @@ class JsonHttp:
         params: Mapping[str, str] | None = None,
         expected: Collection[int] = (200,),
     ) -> JsonResponse:
-        return self._send("GET", path, params=params, body=None, expected=expected)
+        return self._send("GET", path, params=params, body=None, expected=expected, read_only=True)
 
     def post(
         self,
@@ -87,8 +111,12 @@ class JsonHttp:
         body: object,
         *,
         expected: Collection[int] = (200, 201, 202),
+        read_only: bool = False,
     ) -> JsonResponse:
-        return self._send("POST", path, params=None, body=body, expected=expected)
+        """``read_only`` marks a POST that changes nothing, such as a bulk read."""
+        return self._send(
+            "POST", path, params=None, body=body, expected=expected, read_only=read_only
+        )
 
     def _send(
         self,
@@ -98,19 +126,14 @@ class JsonHttp:
         params: Mapping[str, str] | None,
         body: object,
         expected: Collection[int],
+        read_only: bool,
     ) -> JsonResponse:
-        started = time.perf_counter()
         try:
-            response = self._client.request(
-                method,
-                path,
-                params=params,
-                json=body,
-                headers={"Accept": "application/json"},
+            response, latency_ms = self._exchange(
+                method, path, params, body, expected, read_only=read_only
             )
-        except httpx.HTTPError as error:
-            raise UnexpectedResponseError(f"{method} {path}: {error}") from error
-        latency_ms = (time.perf_counter() - started) * 1000
+        except _TransientError as failure:
+            raise UnexpectedResponseError(f"{method} {path}: {failure.reason}") from failure
         if response.status_code not in expected:
             raise UnexpectedResponseError(
                 f"{method} {path}: HTTP {response.status_code} {_excerpt(response)}"
@@ -122,6 +145,62 @@ class JsonHttp:
                 f"{method} {path}: response is not JSON ({response.headers.get('content-type')})"
             ) from error
         return JsonResponse(response.status_code, parsed, latency_ms)
+
+    def _exchange(
+        self,
+        method: str,
+        path: str,
+        params: Mapping[str, str] | None,
+        body: object,
+        expected: Collection[int],
+        *,
+        read_only: bool,
+    ) -> tuple[httpx.Response, float]:
+        """The response and the latency of the attempt that gave it; raises ``_TransientError`` when
+        the last attempt allowed failed transiently."""
+        attempt, waited = 1, 0.0
+        while True:
+            try:
+                return self._attempt(method, path, params, body, expected)
+            except _TransientError as failure:
+                wait = self._retry.delay_before(attempt + 1, waited) if read_only else None
+                if wait is None:
+                    if attempt > 1:
+                        failure.reason += f" ({attempt} attempts)"
+                    raise
+                if self._retries is not None:
+                    self._retries.record(Retry(f"{method} {path}", attempt, failure.reason, wait))
+                self._sleep(wait)
+                waited += wait
+                attempt += 1
+
+    def _attempt(
+        self,
+        method: str,
+        path: str,
+        params: Mapping[str, str] | None,
+        body: object,
+        expected: Collection[int],
+    ) -> tuple[httpx.Response, float]:
+        started = time.perf_counter()
+        try:
+            response = self._client.request(
+                method,
+                path,
+                params=params,
+                json=body,
+                headers={"Accept": "application/json"},
+            )
+        except httpx.TransportError as error:
+            latency_ms = (time.perf_counter() - started) * 1000
+            raise _TransientError(str(error) or type(error).__name__, None, latency_ms) from error
+        except httpx.HTTPError as error:
+            raise UnexpectedResponseError(f"{method} {path}: {error}") from error
+        latency_ms = (time.perf_counter() - started) * 1000
+        if response.status_code in TRANSIENT_STATUSES and response.status_code not in expected:
+            reason = f"HTTP {response.status_code} {_excerpt(response)}".rstrip()
+            raise _TransientError(reason, response, latency_ms)
+        return response, latency_ms
 
 
 def _excerpt(response: httpx.Response, limit: int = 200) -> str:

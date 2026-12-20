@@ -20,6 +20,7 @@ from cht_purge.domain.health import (
 )
 from cht_purge.domain.identifiers import CandidateId, DocumentId, SequenceNumber
 from cht_purge.domain.indexes import DatabaseInfo, WatchedIndex
+from cht_purge.domain.retry import Retry
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WindowSpan
 from cht_purge.domain.stop import Stop, StopReason
@@ -67,6 +68,7 @@ def full_record(number: int = 1) -> BatchRecord:
         stop=Stop(StopReason.MAX_BATCHES_REACHED, "1 batch(es) done"),
         window="weekday nights",
         fetch_seconds=1.25,
+        retries=(Retry("GET /medic/a", 1, "HTTP 503 no server available", 0.5),),
     )
 
 
@@ -167,7 +169,12 @@ def test_runs_are_recorded_and_the_latest_state_wins(tmp_path: Path) -> None:
     alert = Stop(StopReason.NODE_MISSING, "node2")
     outlook = WindowSpan("night", T0.replace(minute=5), T0.replace(hour=23))
     finished = dataclasses.replace(
-        started, finished_at=T0.replace(minute=5), stop=alert, batches=0, window_outlook=outlook
+        started,
+        finished_at=T0.replace(minute=5),
+        stop=alert,
+        batches=0,
+        window_outlook=outlook,
+        retries=3,
     )
     log.finish_run(finished)
     assert JsonlAuditLog(log.path).runs() == (finished,)

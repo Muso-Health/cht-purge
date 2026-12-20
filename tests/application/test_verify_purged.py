@@ -10,6 +10,7 @@ from cht_purge.domain.documents import Leaf, StoredDocument
 from cht_purge.domain.health import ProbeSample
 from cht_purge.domain.identifiers import CandidateId, DocumentId, Revision
 from cht_purge.domain.pace import Pace
+from cht_purge.domain.retry import Retry
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import Schedule, TimeRange, Weekday, Window
 from cht_purge.domain.stop import StopReason
@@ -398,3 +399,12 @@ class TestRepairOfEarlierFindings:
         assert not report.already_complete
         assert report.stop is not None
         assert report.stop.reason is StopReason.CANDIDATES_EXHAUSTED
+
+
+def test_retries_during_a_check_are_kept_with_it() -> None:
+    world = World()
+    world.mark_purged(["a", "b"])
+    retry = Retry("POST /medic/_all_docs", 1, "HTTP 503", 0.5)
+    world.store.before_presence = lambda _: world.retries.record(retry)
+    report = world.verifier().execute(VerificationScope())
+    assert [b.retries for b in report.batches] == [(retry,)]

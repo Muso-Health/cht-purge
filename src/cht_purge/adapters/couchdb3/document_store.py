@@ -48,7 +48,9 @@ class CouchDB3DocumentStore:
         self._bulk_worked = False
 
     def database_info(self) -> DatabaseInfo:
-        response = self._http.post("/_dbs_info", {"keys": [self._database]}, expected=(200,))
+        response = self._http.post(
+            "/_dbs_info", {"keys": [self._database]}, expected=(200,), read_only=True
+        )
         rows = as_list(response.body, "_dbs_info")
         if len(rows) != 1:
             raise UnexpectedResponseError(f"_dbs_info: expected 1 row, got {len(rows)}")
@@ -120,7 +122,9 @@ class CouchDB3DocumentStore:
         return PER_DOCUMENT if self._presence_mode is PresenceCheckMode.PER_DOCUMENT else BULK
 
     def _all_docs(self, ids: Sequence[DocumentId]) -> dict[DocumentId, Presence | None]:
-        response = self._http.post(f"{self._root}/_all_docs", {"keys": list(ids)}, expected=(200,))
+        response = self._http.post(
+            f"{self._root}/_all_docs", {"keys": list(ids)}, expected=(200,), read_only=True
+        )
         payload = as_object(response.body, "_all_docs")
         rows = as_list(field(payload, "rows", "_all_docs"), "_all_docs rows")
         if len(rows) != len(ids):

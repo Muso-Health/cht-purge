@@ -30,6 +30,7 @@ from cht_purge.domain.health import HealthThresholds
 from cht_purge.domain.identifiers import DocumentIdTemplate
 from cht_purge.domain.indexes import CatchUpPolicy, WatchedIndex
 from cht_purge.domain.pace import MAX_FETCH_CONCURRENCY, Pace
+from cht_purge.domain.retry import RetryPolicy
 from cht_purge.domain.schedule import (
     DateExclusion,
     DateRangeExclusion,
@@ -66,6 +67,7 @@ class InstanceConfig:
     credentials: Credentials
     request_timeout_seconds: float
     allow_insecure_http: bool
+    retries: RetryPolicy = field(default_factory=RetryPolicy)
 
     @property
     def hostname(self) -> str:
@@ -366,6 +368,7 @@ def _instance(root: _Section) -> InstanceConfig:
     username_env = credentials.text("username_env", pattern=ENV_NAME)
     password_env = credentials.text("password_env", pattern=ENV_NAME)
     credentials.finish()
+    retries = _retries(section)
     section.finish()
     if base_url:
         parts = urlsplit(base_url)
@@ -382,7 +385,21 @@ def _instance(root: _Section) -> InstanceConfig:
         Credentials(username_env, password_env),
         timeout,
         allow_insecure,
+        retries,
     )
+
+
+def _retries(instance: _Section) -> RetryPolicy:
+    section = instance.section("retries", required=False)
+    default = RetryPolicy()
+    attempts = section.integer("max_attempts", default.max_attempts, low=1, high=20)
+    max_wait = section.number("max_wait_seconds", default.max_wait_seconds)
+    first_delay = section.number("first_delay_seconds", default.first_delay_seconds)
+    section.finish()
+    policy = _guard(
+        section.errors, section.path, partial(RetryPolicy, attempts, max_wait, first_delay)
+    )
+    return policy or default
 
 
 def _boundary(section: _Section) -> datetime | None:

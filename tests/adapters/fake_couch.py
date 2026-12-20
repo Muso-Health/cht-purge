@@ -56,6 +56,9 @@ class FakeCouch:
     overrides: dict[tuple[str, str], httpx.Response] = field(default_factory=dict)
     purge_ignores: set[str] = field(default_factory=set)
     all_docs_refused: httpx.Response | None = None
+    failures: dict[tuple[str, str], list[httpx.Response | type[httpx.TransportError]]] = field(
+        default_factory=dict
+    )
     requests: list[httpx.Request] = field(default_factory=list)
 
     def purge_requests(self) -> list[httpx.Request]:
@@ -78,6 +81,12 @@ class FakeCouch:
         if request.headers.get("authorization") != expected:
             return httpx.Response(401, json={"error": "unauthorized"})
         path = request.url.raw_path.decode().split("?")[0]
+        failing = self.failures.get((request.method, path))
+        if failing:
+            failure = failing.pop(0)
+            if isinstance(failure, httpx.Response):
+                return failure
+            raise failure("simulated failure", request=request)
         override = self.overrides.get((request.method, path))
         if override is not None:
             return override

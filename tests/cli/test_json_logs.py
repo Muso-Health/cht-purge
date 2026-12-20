@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from cht_purge.cli.main import EXIT_ALERT, EXIT_ERROR, EXIT_OK
@@ -85,3 +86,18 @@ class TestExitCodes:
     def test_alarm_and_error_are_distinct_non_zero_codes(self) -> None:
         assert EXIT_OK == 0
         assert len({EXIT_OK, EXIT_ALERT, EXIT_ERROR}) == 3
+
+
+def test_each_retry_is_one_warning_event_and_the_stop_counts_them(cli: Cli) -> None:
+    cli.data["instance"]["retries"] = {"max_attempts": 2, "first_delay_seconds": 0}
+    cli.couch.failures[("GET", "/_membership")] = [httpx.Response(502)]
+    assert cli("run", "--log-format", "json") == EXIT_OK
+    (retry,) = of_kind(cli, "retry")
+    assert retry["severity"] == "WARNING"
+    assert (retry["operation"], retry["attempt"], retry["reason"]) == (
+        "GET /_membership",
+        1,
+        "HTTP 502",
+    )
+    (stop,) = of_kind(cli, "run_stopped")
+    assert stop["retries"] == 1

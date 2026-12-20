@@ -9,10 +9,11 @@ from cht_purge.application.settings import PurgeSettings
 from cht_purge.domain.audit import RunRecord
 from cht_purge.domain.batch import BatchSize, DiscardKind, PurgeStatus
 from cht_purge.domain.candidates import PartitionLimit
-from cht_purge.domain.health import ProbeSample
+from cht_purge.domain.health import ClusterHealth, ProbeSample
 from cht_purge.domain.identifiers import CandidateId, DocumentId, Revision
 from cht_purge.domain.outcomes import OutcomeStatus
 from cht_purge.domain.pace import Pace
+from cht_purge.domain.retry import Retry
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import (
     Schedule,
@@ -584,3 +585,49 @@ class TestWindowOutlook:
         world = World()
         world.runner().execute(RunMode.DRY_RUN, max_batches=1)
         assert world.audit.runs[-1].window_outlook is None
+
+
+RETRY = Retry("GET /medic/a", 1, "HTTP 503 no server available", 0.5)
+
+
+class TestRetries:
+    def test_retries_during_a_batch_are_kept_in_its_record(self) -> None:
+        world = World()
+        world.store.before_fetch = lambda _: world.retries.record(RETRY)
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=2)
+        assert [r.retries for r in report.records] == [(RETRY,), (RETRY,)]
+        assert report.retries == 2
+
+    def test_retries_before_the_first_batch_count_for_the_run(self) -> None:
+        world = World()
+        probe = world.cluster.cluster_health
+
+        def flaky() -> ClusterHealth:
+            if world.cluster.calls == 0:
+                world.retries.record(RETRY)
+            return probe()
+
+        world.cluster.cluster_health = flaky  # type: ignore[method-assign]
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.records[0].retries == ()
+        assert report.retries == 1
+
+    def test_the_run_record_keeps_the_count(self) -> None:
+        world = World()
+        world.store.before_fetch = lambda _: world.retries.record(RETRY)
+        world.runner().execute(RunMode.DRY_RUN, max_batches=2)
+        (run,) = world.audit.runs
+        assert run.retries == 2
+
+    def test_a_failure_that_persists_still_stops_the_run(self) -> None:
+        world = World()
+
+        def give_up(_: object) -> None:
+            world.retries.record(RETRY)
+            raise UnexpectedResponseError("GET /medic/a: HTTP 503 (4 attempts)")
+
+        world.store.before_fetch = give_up
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.UNEXPECTED_RESPONSE
+        assert report.records[0].retries == (RETRY,)

@@ -24,7 +24,7 @@ from .errors import record_keeping
 _RUN_COLUMNS = (
     "run_id, mode, max_batches, started_at, source_fingerprint,"
     " finished_at, stop_reason, stop_detail, batches,"
-    " outlook_window, outlook_opens_at, outlook_closes_at"
+    " outlook_window, outlook_opens_at, outlook_closes_at, retries"
 )
 
 
@@ -51,7 +51,7 @@ class PostgresAuditLog:
 
     def _run(self, row: tuple[Any, ...]) -> RunRecord:
         run_id, mode, max_batches, started, fingerprint, finished, reason, detail, batches = row[:9]
-        window, opens_at, closes_at = row[9:]
+        window, opens_at, closes_at, retries = row[9:]
         return RunRecord(
             run_id=run_id,
             target=self._target,
@@ -63,6 +63,7 @@ class PostgresAuditLog:
             stop=_stop(reason, detail),
             batches=batches,
             window_outlook=WindowSpan(window, opens_at, closes_at) if window else None,
+            retries=retries,
         )
 
     @record_keeping
@@ -90,7 +91,7 @@ class PostgresAuditLog:
             "UPDATE run SET finished_at = %(finished_at)s, stop_reason = %(reason)s,"
             " stop_detail = %(detail)s, alert = %(alert)s, batches = %(batches)s,"
             " outlook_window = %(window)s, outlook_opens_at = %(opens_at)s,"
-            " outlook_closes_at = %(closes_at)s"
+            " outlook_closes_at = %(closes_at)s, retries = %(retries)s"
             " WHERE list = %(list)s AND target = %(target)s AND run_id = %(run_id)s",
             {
                 **self._key(),
@@ -101,6 +102,7 @@ class PostgresAuditLog:
                 "detail": run.stop.detail if run.stop else None,
                 "alert": bool(run.stop and run.stop.reason.is_alert),
                 "batches": run.batches,
+                "retries": run.retries,
             },
         )
 
@@ -117,14 +119,16 @@ class PostgresAuditLog:
                 " window_name, started_at, finished_at, requested, purged, discarded, consumed,"
                 " purge_status, purge_http_status, purge_latency_ms, fetch_seconds,"
                 " doc_count_before, doc_count_after, update_seq_before, update_seq_after,"
-                " purge_seq_before, purge_seq_after, stop_reason, stop_detail, alert, record)"
+                " purge_seq_before, purge_seq_after, stop_reason, stop_detail, alert, retries,"
+                " record)"
                 " VALUES ("
                 " %(list)s, %(target)s, %(run_id)s, %(batch_number)s, %(mode)s, %(partition)s,"
                 " %(window)s, %(started_at)s, %(finished_at)s, %(requested)s, %(purged)s,"
                 " %(discarded)s, %(consumed)s, %(purge_status)s, %(http_status)s,"
                 " %(latency)s, %(fetch_seconds)s, %(doc_before)s, %(doc_after)s, %(update_before)s,"
                 " %(update_after)s, %(purge_before)s, %(purge_after)s, %(reason)s,"
-                " %(detail)s, %(alert)s, %(record)s) ON CONFLICT DO NOTHING RETURNING 1",
+                " %(detail)s, %(alert)s, %(retries)s, %(record)s)"
+                " ON CONFLICT DO NOTHING RETURNING 1",
                 {
                     **key,
                     "mode": record.mode.value,
@@ -149,6 +153,7 @@ class PostgresAuditLog:
                     "reason": stop.reason.value if stop else None,
                     "detail": stop.detail if stop else None,
                     "alert": bool(stop and stop.reason.is_alert),
+                    "retries": len(record.retries),
                     "record": Jsonb(encode(record)),
                 },
             ).fetchone()

@@ -15,6 +15,7 @@ from cht_purge.application.ports import (
     Clock,
     ClusterHealthProbe,
     DocumentPresence,
+    RetryCounter,
     UnexpectedResponseError,
     VerificationLog,
     VerificationSource,
@@ -110,7 +111,9 @@ class VerifyPurged:
         *,
         plan: PlanRun | None = None,
         execute_batch: ExecuteNextBatch | None = None,
+        retries: RetryCounter | None = None,
     ) -> None:
+        self._retries = retries
         self._plan = plan
         self._execute_batch = execute_batch
         self._source = source
@@ -332,6 +335,7 @@ class VerifyPurged:
             check_method=checked.method,
             health=health,
             stop=stop,
+            retries=self._retries.drain() if self._retries is not None else (),
         )
         state.verification = state.verification.advance(findings, candidates.cursor, checked.method)
         self._log.record_batch(state.verification, batch)

@@ -12,6 +12,7 @@ from cht_purge.application.ports import (
     AuditLogUnavailableError,
     CandidateSource,
     Clock,
+    RetryCounter,
     UnexpectedResponseError,
 )
 from cht_purge.application.settings import PurgeSettings
@@ -42,6 +43,7 @@ class RunReport:
     stop: Stop | None
     preflight: HealthReport | None
     abandoned: tuple[str, ...] = ()
+    retries: int = 0
 
 
 class RunUntilStopped:
@@ -58,7 +60,10 @@ class RunUntilStopped:
         audit: AuditLog,
         clock: Clock,
         settings: PurgeSettings,
+        *,
+        retries: RetryCounter | None = None,
     ) -> None:
+        self._retries = retries
         self._plan = plan
         self._execute_batch = execute_batch
         self._check_health = check_health
@@ -106,7 +111,9 @@ class RunUntilStopped:
                 self._finish(started, run)
                 raise
             self._finish(started, run)
-            return RunReport(run.run_id, mode, tuple(records), run.stop, preflight, abandoned)
+            return RunReport(
+                run.run_id, mode, tuple(records), run.stop, preflight, abandoned, run.retries
+            )
 
     def _loop(
         self, run: PurgeRun, records: list[BatchRecord], hooks: _Hooks
@@ -139,6 +146,7 @@ class RunUntilStopped:
                 break
             if preflight is None:
                 preflight = last_preflight = self._check_health.execute()
+                self._count_retries(run)
                 if not preflight.healthy:
                     run.halt(preflight.stops[0])
                     break
@@ -169,6 +177,10 @@ class RunUntilStopped:
             return None
         return candidates
 
+    def _count_retries(self, run: PurgeRun) -> None:
+        if self._retries is not None:
+            run.count_retries(len(self._retries.drain()))
+
     def _outlook(self, moment: datetime) -> WindowSpan | None:
         schedule = self._settings.schedule
         return schedule.outlook(moment) if schedule is not None else None
@@ -176,11 +188,13 @@ class RunUntilStopped:
     def _finish(self, started: RunRecord, run: PurgeRun) -> None:
         """If the end cannot be recorded, the next run of the target records it as abandoned."""
         now = self._clock.now()
+        self._count_retries(run)
         finished = dataclasses.replace(
             started,
             finished_at=now,
             stop=run.stop,
             batches=run.batches_done,
+            retries=run.retries,
             window_outlook=self._outlook(now),
         )
         with contextlib.suppress(AuditLogUnavailableError):

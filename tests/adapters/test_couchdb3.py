@@ -12,10 +12,12 @@ from cht_purge.adapters.couchdb3 import (
     PresenceCheckMode,
 )
 from cht_purge.adapters.http import POOL_LIMITS, JsonHttp, make_client
+from cht_purge.adapters.retries import RetryRecorder
 from cht_purge.application.ports import UnexpectedResponseError
 from cht_purge.domain.identifiers import DocumentId, Revision
 from cht_purge.domain.indexes import WatchedIndex
 from cht_purge.domain.pace import MAX_FETCH_CONCURRENCY
+from cht_purge.domain.retry import RetryPolicy
 from cht_purge.domain.verification import MAX_CHECK_SIZE, Presence
 
 from .fake_couch import FakeCouch, FakeLeaf
@@ -400,3 +402,57 @@ def test_per_document_presence_reports_the_winning_revision(couch: FakeCouch) ->
     assert store.presence([DocumentId("w")]).presence == {
         "w": Presence(Revision("10-abd"), deleted=False)
     }
+
+
+class TestTransientFailures:
+    """Read-only calls are retried after a transient failure; the purge request never is."""
+
+    @staticmethod
+    def retrying(couch: FakeCouch) -> tuple[JsonHttp, RetryRecorder]:
+        recorder = RetryRecorder()
+        policy = RetryPolicy(max_attempts=3, max_wait_seconds=5, first_delay_seconds=0)
+        return JsonHttp(couch.client(), retry=policy, retries=recorder, sleep=lambda _: None), (
+            recorder
+        )
+
+    def test_fetching_revisions_is_retried(self, couch: FakeCouch) -> None:
+        couch.failures[("GET", "/medic/a")] = [httpx.Response(503, text="no server available")]
+        http, recorder = self.retrying(couch)
+        fetched = CouchDB3DocumentStore(http, "medic").fetch([DocumentId("a"), DocumentId("b")], 2)
+        assert fetched[DocumentId("a")] is not None
+        assert [r.operation for r in recorder.drain()] == ["GET /medic/a"]
+
+    def test_database_info_is_retried(self, couch: FakeCouch) -> None:
+        couch.failures[("POST", "/_dbs_info")] = [httpx.ConnectError]
+        http, recorder = self.retrying(couch)
+        assert CouchDB3DocumentStore(http, "medic").database_info().doc_count == 2
+        assert len(recorder.drain()) == 1
+
+    def test_existence_checks_are_retried(self, couch: FakeCouch) -> None:
+        couch.failures[("POST", "/medic/_all_docs")] = [httpx.Response(504)]
+        http, recorder = self.retrying(couch)
+        check = CouchDB3DocumentStore(http, "medic").presence([DocumentId("a")])
+        assert check.method == "bulk"
+        assert len(recorder.drain()) == 1
+
+    def test_index_state_is_retried(self, couch: FakeCouch) -> None:
+        couch.failures[("GET", "/medic/_design/medic/_info")] = [httpx.ReadTimeout]
+        http, recorder = self.retrying(couch)
+        (state,) = CouchDB3IndexMonitor(http, "medic").observe([WatchedIndex.view("medic")])
+        assert state.updates_pending == 4
+        assert len(recorder.drain()) == 1
+
+    def test_node_state_is_retried(self, couch: FakeCouch) -> None:
+        couch.failures[("GET", "/_node/couchdb%40node1/_system")] = [httpx.Response(502)]
+        http, recorder = self.retrying(couch)
+        health = CouchDB3ClusterHealth(http).cluster_health()
+        assert all(node.reachable for node in health.nodes)
+        assert len(recorder.drain()) == 1
+
+    def test_the_purge_request_is_never_retried(self, couch: FakeCouch) -> None:
+        couch.failures[("POST", "/medic/_purge")] = [httpx.Response(503)]
+        http, recorder = self.retrying(couch)
+        with pytest.raises(UnexpectedResponseError, match="HTTP 503"):
+            CouchDB3DocumentStore(http, "medic").purge({DocumentId("a"): (Revision("2-a"),)})
+        assert len(couch.purge_requests()) == 1
+        assert recorder.drain() == ()

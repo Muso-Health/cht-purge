@@ -18,6 +18,7 @@ from .audit import BatchRecord
 from .candidates import Candidate, CandidateCursor
 from .health import HealthSnapshot
 from .identifiers import CandidateId, DocumentId, DocumentIdTemplate, Revision
+from .retry import Retry
 from .run_mode import RunMode
 from .stop import Stop
 
@@ -325,6 +326,7 @@ class VerificationBatch:
     health: HealthSnapshot | None
     stop: Stop | None
     repairs: tuple[Repair, ...] = ()
+    retries: tuple[Retry, ...] = ()
 
     @property
     def reappeared(self) -> tuple[Finding, ...]:

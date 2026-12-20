@@ -50,7 +50,11 @@ def test_runs_round_trip(audit: PostgresAuditLog) -> None:
     audit.start_run(run)
     assert audit.last_run() == run
     finished = dataclasses.replace(
-        run, finished_at=T0.replace(minute=9), stop=Stop(StopReason.NODE_MISSING, "n2"), batches=0
+        run,
+        finished_at=T0.replace(minute=9),
+        stop=Stop(StopReason.NODE_MISSING, "n2"),
+        batches=0,
+        retries=2,
     )
     audit.finish_run(finished)
     assert audit.last_run() == finished
@@ -80,7 +84,7 @@ def test_batch_details_are_queryable(audit: PostgresAuditLog, database: Database
     audit.append(full_record(1))
     batch = database.connection.execute(
         "SELECT requested, purged, discarded, purge_status, purge_latency_ms, fetch_seconds,"
-        " update_seq_before, purge_seq_after, stop_reason, alert, window_name FROM batch"
+        " update_seq_before, purge_seq_after, stop_reason, alert, window_name, retries FROM batch"
     ).fetchone()
     assert batch == (
         3,
@@ -94,6 +98,7 @@ def test_batch_details_are_queryable(audit: PostgresAuditLog, database: Database
         "max_batches_reached",
         False,
         "weekday nights",
+        1,
     )
     catch_up = database.connection.execute(
         "SELECT index_label, seconds, caught_up FROM batch_index_catch_up ORDER BY index_label"

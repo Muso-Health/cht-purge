@@ -17,6 +17,7 @@ from cht_purge.adapters.memory import (
     InMemoryIndexMonitor,
     InMemoryVerificationLog,
 )
+from cht_purge.adapters.retries import RetryRecorder
 from cht_purge.application.settings import PurgeSettings, VerificationSettings
 from cht_purge.application.use_cases import (
     CheckHealth,
@@ -92,6 +93,7 @@ class World:
         self.audit = InMemoryAuditLog()
         self.verification_log = InMemoryVerificationLog()
         self.verification_settings = VerificationSettings(check_size=100, pause_seconds=2.0)
+        self.retries = RetryRecorder()
 
     def plan(self) -> PlanRun:
         return PlanRun(self.source, self.audit, self.clock, self.config)
@@ -111,6 +113,7 @@ class World:
             self.audit,
             self.clock,
             self.config,
+            retries=self.retries,
         )
 
     def runner(self) -> RunUntilStopped:
@@ -122,6 +125,7 @@ class World:
             self.audit,
             self.clock,
             self.config,
+            retries=self.retries,
         )
 
     def status(self) -> ReportStatus:
@@ -141,6 +145,7 @@ class World:
             self.verification_settings,
             plan=self.plan(),
             execute_batch=self.execute_batch(),
+            retries=self.retries,
         )
 
     def mark_purged(self, ids: list[str], target: Target = DOCUMENT) -> None:

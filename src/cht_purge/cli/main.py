@@ -6,6 +6,7 @@ import argparse
 import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -245,6 +246,9 @@ class _Context:
     def say(self, line: str) -> None:
         self.output.line(line)
 
+    def remote(self) -> AbstractContextManager[composition.Remote]:
+        return composition.remote(self.config, self.environ, self.transport, self.output.retry)
+
 
 def run_cli(
     argv: Sequence[str],
@@ -371,7 +375,7 @@ def _status(context: _Context) -> int:
 
 def _health(context: _Context) -> int:
     config = context.config
-    with composition.remote(config, context.environ, context.transport) as ports:
+    with context.remote() as ports:
         report = composition.check_health(config, ports, context.clock).execute()
     context.output.health(report)
     return EXIT_OK if report.healthy else EXIT_ALERT
@@ -402,7 +406,7 @@ def _run(context: _Context) -> int:
         say(f"only partitions up to {up_to.last}")
     with (
         composition.bookkeeping(config, context.environ, register=True) as books,
-        composition.remote(config, context.environ, context.transport) as ports,
+        context.remote() as ports,
     ):
         runner = composition.run_until_stopped(config, books, ports, context.clock)
         report = runner.execute(
@@ -452,7 +456,7 @@ def _verify(context: _Context) -> int:
     say(render.verification_banner(scope, repair))
     with (
         composition.bookkeeping(config, context.environ) as books,
-        composition.remote(config, context.environ, context.transport) as ports,
+        context.remote() as ports,
     ):
         verifier = composition.verify_purged(config, books, ports, context.clock)
         report = verifier.execute(

@@ -73,6 +73,7 @@ class PurgeRun:
         self.max_batches = max_batches
         self.source_fingerprint = source_fingerprint
         self.batches_done = 0
+        self.retries = 0
         self._next_batch_number = next_batch_number
         self._cursor: CandidateCursor | None = None
         self._open: tuple[int, CandidateSlice] | None = None
@@ -116,6 +117,10 @@ class PurgeRun:
     def cursor(self) -> CandidateCursor | None:
         return self._cursor
 
+    def count_retries(self, count: int) -> None:
+        """Retries made outside any batch, such as during a health check before one."""
+        self.retries += count
+
     def halt(self, stop: Stop) -> None:
         if self._stop is None:
             self._stop = stop
@@ -140,6 +145,7 @@ class PurgeRun:
         self._cursor = candidates.cursor
         self._next_batch_number += 1
         self.batches_done += 1
+        self.retries += len(record.retries)
         if record.stop is not None:
             self.halt(record.stop)
         elif self.max_batches is not None and self.batches_done >= self.max_batches:

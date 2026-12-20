@@ -18,6 +18,7 @@ from cht_purge.domain.identifiers import CandidateId, DocumentId, Revision
 from cht_purge.domain.indexes import DatabaseInfo, IndexState, WatchedIndex
 from cht_purge.domain.outcomes import Outcome
 from cht_purge.domain.progress import Alert, PartitionProgress
+from cht_purge.domain.retry import Retry
 from cht_purge.domain.targets import Target
 from cht_purge.domain.verification import (
     CheckSlice,
@@ -269,6 +270,14 @@ class AuditLog(Protocol):
 
     def exclusive(self) -> AbstractContextManager[None]:
         """Hold the target for one run; raise :class:`AuditLogBusyError` if already held."""
+        ...
+
+
+class RetryCounter(Protocol):
+    """Retries of read-only requests made by adapters, each reported once."""
+
+    def drain(self) -> tuple[Retry, ...]:
+        """The retries made since the last call."""
         ...
 
 

@@ -26,6 +26,7 @@ from cht_purge.domain.eligibility import DateBefore, DateFormat, FieldEquals, Fi
 from cht_purge.domain.identifiers import DocumentIdTemplate
 from cht_purge.domain.indexes import WatchedIndex
 from cht_purge.domain.pace import Pace
+from cht_purge.domain.retry import RetryPolicy
 from cht_purge.domain.schedule import (
     DateExclusion,
     DateRangeExclusion,
@@ -84,6 +85,7 @@ class TestValidConfig:
         assert config.settings.health.max_sentinel_backlog is None
         assert config.probes.probe_paths == ("/api/info",)
         assert config.instance.request_timeout_seconds == 30.0
+        assert config.instance.retries == RetryPolicy()
 
     def test_yaml_dates_are_accepted(self, tmp_path: Path) -> None:
         data = config_data()
@@ -562,3 +564,29 @@ def errors_of_file(tmp_path: Path, data: dict[str, Any]) -> str:
     with pytest.raises(ConfigError) as caught:
         load_config_file(write_config(tmp_path, data))
     return str(caught.value)
+
+
+class TestRetries:
+    def test_read_from_the_instance_section(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["instance"]["retries"] = {
+            "max_attempts": 6,
+            "max_wait_seconds": 30,
+            "first_delay_seconds": 1,
+        }
+        assert load(tmp_path, data).instance.retries == RetryPolicy(6, 30.0, 1.0)
+
+    def test_one_attempt_turns_retries_off(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["instance"]["retries"] = {"max_attempts": 1}
+        assert load(tmp_path, data).instance.retries.delay_before(2, 0) is None
+
+    def test_invalid_values(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["instance"]["retries"] = {"max_attempts": 0, "max_wait_seconds": -1, "x": 1}
+        with pytest.raises(ConfigError) as error:
+            load(tmp_path, data)
+        message = str(error.value)
+        assert "instance.retries.max_attempts" in message
+        assert "instance.retries.max_wait_seconds" in message
+        assert "instance.retries.x" in message

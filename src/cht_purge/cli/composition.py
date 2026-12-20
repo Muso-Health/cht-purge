@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from types import ModuleType
@@ -21,6 +21,7 @@ from cht_purge.adapters.csv_source import CsvCandidateSource
 from cht_purge.adapters.http import JsonHttp, make_client
 from cht_purge.adapters.jsonl_audit import JsonlAuditLog
 from cht_purge.adapters.local_files import LocalCandidateFiles
+from cht_purge.adapters.retries import RetryRecorder
 from cht_purge.application.ports import (
     AuditLog,
     CandidateFiles,
@@ -38,6 +39,7 @@ from cht_purge.application.use_cases import (
     RunUntilStopped,
     VerifyPurged,
 )
+from cht_purge.domain.retry import Retry
 
 from .config import (
     Config,
@@ -168,6 +170,7 @@ class Remote:
     monitor: CouchDB3IndexMonitor
     cluster: CouchDB3ClusterHealth
     application: CHTApplicationHealth
+    retries: RetryRecorder
 
 
 @contextmanager
@@ -175,6 +178,7 @@ def remote(
     config: Config,
     environ: Mapping[str, str],
     transport: httpx.BaseTransport | None = None,
+    on_retry: Callable[[Retry], None] | None = None,
 ) -> Iterator[Remote]:
     username, password = read_credentials(config.instance, environ)
     client = make_client(
@@ -184,8 +188,9 @@ def remote(
         config.instance.request_timeout_seconds,
         transport,
     )
+    retries = RetryRecorder(on_retry)
     with client:
-        http = JsonHttp(client)
+        http = JsonHttp(client, retry=config.instance.retries, retries=retries)
         database = config.settings.database
         yield Remote(
             store=CouchDB3DocumentStore(
@@ -196,6 +201,7 @@ def remote(
             application=CHTApplicationHealth(
                 http, config.probes.probe_paths, config.probes.probes_per_path
             ),
+            retries=retries,
         )
 
 
@@ -220,12 +226,14 @@ def run_until_stopped(
             books.audit,
             clock,
             settings,
+            retries=ports.retries,
         ),
         check_health(config, ports, clock),
         books.source,
         books.audit,
         clock,
         settings,
+        retries=ports.retries,
     )
 
 
@@ -253,5 +261,7 @@ def verify_purged(config: Config, books: Bookkeeping, ports: Remote, clock: Cloc
             books.audit,
             clock,
             config.settings,
+            retries=ports.retries,
         ),
+        retries=ports.retries,
     )

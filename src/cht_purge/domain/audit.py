@@ -9,6 +9,7 @@ from .batch import Discarded, PurgeStatus
 from .health import HealthSnapshot
 from .identifiers import CandidateId, DocumentId
 from .indexes import DatabaseInfo, WatchedIndex
+from .retry import Retry
 from .run_mode import RunMode
 from .schedule import WindowSpan
 from .stop import Stop
@@ -59,6 +60,7 @@ class BatchRecord:
     stop: Stop | None
     window: str | None = None
     fetch_seconds: float | None = None
+    retries: tuple[Retry, ...] = ()
 
     def __post_init__(self) -> None:
         if not 0 <= self.consumed <= len(self.requested):
@@ -82,3 +84,4 @@ class RunRecord:
     batches: int = 0
     window_outlook: WindowSpan | None = None
     """The operating window open when this was recorded, or else the next one."""
+    retries: int = 0

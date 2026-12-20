@@ -26,6 +26,15 @@ instance:
   request_timeout_seconds: 30
   # Plain http is refused unless this is true (local test instances only).
   allow_insecure_http: false
+  # Read-only requests (revisions, index and health probes, database info, existence checks)
+  # are retried after a connection error, a timeout or HTTP 502, 503 or 504. The purge request
+  # itself is never retried. Waits double from first_delay_seconds; max_attempts counts the
+  # first attempt (1 turns retries off) and max_wait_seconds bounds the waits of one request.
+  # A failure that outlasts them stops the run with unexpected_response.
+  retries:
+    max_attempts: 4
+    max_wait_seconds: 10
+    first_delay_seconds: 0.5
 
 target:
   # Name under which outcomes of this target are recorded. A configuration for

@@ -17,6 +17,7 @@ from cht_purge.domain.audit import BatchRecord
 from cht_purge.domain.candidate_files import FileImport, ImportResult, ImportSummary
 from cht_purge.domain.candidates import PartitionLimit
 from cht_purge.domain.health import HealthSnapshot
+from cht_purge.domain.retry import Retry
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WindowState
 from cht_purge.domain.stop import Stop
@@ -106,10 +107,18 @@ def batch_line(record: BatchRecord) -> str:
         for c in record.catch_up
     )
     window = f" [window {record.window}]" if record.window else ""
+    retries = f" | retries {len(record.retries)}" if record.retries else ""
     return (
         f"batch {record.batch_number} [{_span(record)}]{window} "
         f"requested {len(record.requested)}, purged {len(record.purged)}, {discarded}{fetch} | "
-        f"{purge} | catch-up {catch_up or 'n/a'} | {_health_brief(record.health)}"
+        f"{purge} | catch-up {catch_up or 'n/a'} | {_health_brief(record.health)}{retries}"
+    )
+
+
+def retry_line(retry: Retry) -> str:
+    return (
+        f"retry {retry.operation}: {retry.reason}; "
+        f"attempt {retry.attempt + 1} after {retry.wait_seconds:.1f}s"
     )
 
 
@@ -182,6 +191,7 @@ def run_summary(report: RunReport) -> list[str]:
         lines.extend(f"  {s.reason}: {s.detail}" for s in report.preflight.stops)
     purged = sum(len(r.purged) for r in report.records)
     lines.append(f"{len(report.records)} batch(es), {purged} document(s) purged")
+    lines.append(f"retries: {report.retries}")
     lines.append(stop_line(report.stop))
     return lines
 
@@ -227,6 +237,8 @@ def verification_batch_line(batch: VerificationBatch) -> str:
         f"check {batch.partition}: {len(batch.findings)} checked, {len(reappeared)} reappeared "
         f"in {batch.check_seconds:.1f}s ({batch.check_method}) | {_health_brief(batch.health)}"
     )
+    if batch.retries:
+        line += f" | retries {len(batch.retries)}"
     if batch.stop is not None:
         line += f" | stop {batch.stop.reason}"
     return line

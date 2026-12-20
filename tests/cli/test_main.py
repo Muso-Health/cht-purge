@@ -332,3 +332,30 @@ class TestSeveralTargets:
     def test_a_single_target_file_accepts_its_own_name(self, cli: Cli) -> None:
         assert cli("plan", "--target", "document") == EXIT_OK
         assert cli("plan", "--target", "info") == EXIT_ERROR
+
+
+NO_WAIT = {"max_attempts": 3, "max_wait_seconds": 1, "first_delay_seconds": 0}
+EXECUTE = ("--execute", "--confirm-host", "cht.example.org")
+
+
+class TestTransientFailures:
+    def test_a_transient_failure_is_retried_logged_and_counted(self, cli: Cli) -> None:
+        cli.data["instance"]["retries"] = NO_WAIT
+        cli.couch.failures[("GET", "/medic/a")] = [httpx.Response(503, text="no server available")]
+        assert cli("run", *EXECUTE) == EXIT_OK
+        assert "retry GET /medic/a: HTTP 503 no server available; attempt 2 after 0.0s" in (
+            cli.output
+        )
+        assert "retries 1" in cli.output
+        (batch,) = cli.audit()
+        assert batch["purged"] == ["a", "b"]
+        assert [r["operation"] for r in batch["retries"]] == ["GET /medic/a"]
+        assert cli.runs()[-1]["retries"] == 1
+
+    def test_a_persistent_failure_stops_the_run_as_before(self, cli: Cli) -> None:
+        cli.data["instance"]["retries"] = NO_WAIT
+        cli.couch.failures[("GET", "/medic/a")] = [httpx.Response(503)] * 3
+        assert cli("run", *EXECUTE) == EXIT_ALERT
+        assert "unexpected_response" in cli.output
+        assert "(3 attempts)" in cli.output
+        assert cli.couch.purge_requests() == []
