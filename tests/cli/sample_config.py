@@ -79,6 +79,6 @@ def several_targets_data(**sections: Any) -> dict[str, Any]:
     ]
     del data["target"]
     data["candidates"] = {"type": "postgresql", "list": "old-reports"}
-    data["postgresql"] = {"dsn_env": "PURGE_DATABASE_URL"}
+    data.setdefault("postgresql", {"dsn_env": "PURGE_DATABASE_URL"})
     data["audit"] = {"type": "postgresql"}
     return data
