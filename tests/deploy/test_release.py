@@ -351,7 +351,7 @@ class TestConfigOnly:
         self, release: Release, option: tuple[str, ...]
     ) -> None:
         broken = (ROOT / "config" / "example.yaml").read_text(encoding="utf-8")
-        broken = broken.replace("size: 50", "size: 500", 1)
+        broken = broken.replace("size: 50", "size: 5000", 1)
         release.write(constants(TARGET_CONFIG_FILE=release.target_config(broken)))
         result = release("test", *option)
         assert result.returncode != 0

@@ -48,8 +48,9 @@ and the reason it has to be done carefully:
   itself, which is reported as skipped.
 - **Explicit target.** A real purge needs `--execute` and `--confirm-host`
   equal to the host name of the configured instance.
-- **Short runs.** `--max-batches` defaults to 1. A batch holds at most 100
-  documents.
+- **Short runs.** `--max-batches` defaults to 1. A batch holds at most 1000
+  documents, and a run refuses to start if its batch size exceeds what the server
+  accepts in one purge request (100 by default).
 - **Strict eligibility.** A document is purged only if every rule holds for every
   live leaf revision, conflicts included. Missing, deleted, ineligible, duplicate
   and reserved (`_design/`, `_local/`) ids are skipped and recorded with the reason.

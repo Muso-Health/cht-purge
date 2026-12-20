@@ -65,11 +65,11 @@ class TestCandidateSlice:
             )
 
     def test_not_empty_and_capped(self) -> None:
-        with pytest.raises(ValueError, match="between 1 and 100"):
+        with pytest.raises(ValueError, match="between 1 and 1000"):
             CandidateSlice((), CandidateCursor("p", "0"))
-        many = tuple(Candidate(CandidateId(str(i)), "p") for i in range(101))
-        with pytest.raises(ValueError, match="between 1 and 100"):
-            CandidateSlice(many, CandidateCursor("p", "101"))
+        many = tuple(Candidate(CandidateId(str(i)), "p") for i in range(1001))
+        with pytest.raises(ValueError, match="between 1 and 1000"):
+            CandidateSlice(many, CandidateCursor("p", "1001"))
 
     def test_exposes_partition_and_ids(self) -> None:
         candidates = (Candidate(CandidateId("a"), "p"), Candidate(CandidateId("b"), "p"))

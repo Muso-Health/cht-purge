@@ -35,6 +35,12 @@ instance:
     max_attempts: 4
     max_wait_seconds: 10
     first_delay_seconds: 0.5
+  # How the leaf revisions of a batch are fetched. auto: POST /{db}/_bulk_get,
+  # 100 documents per request, falling back to one GET /{db}/{id}?open_revs=all
+  # per document if the very first bulk request is refused (an outage that
+  # outlasts the retries is not a refusal); bulk: never fall back; per_document:
+  # never try bulk.
+  fetch_revisions: auto
 
 target:
   # Name under which outcomes of this target are recorded. A configuration for
@@ -117,9 +123,12 @@ candidates:
 batch:
   # Default pace, used when no schedule is configured and by windows that do
   # not set their own.
-  # Documents per batch, between 1 and 100 (the default _purge limit).
+  # Documents per batch, between 1 and 1000. CouchDB accepts at most 100 ids per
+  # _purge request unless its [purge] max_document_id_number is raised; a run
+  # reads that setting on every node and refuses to start if this size, or the
+  # size of any window, exceeds it.
   size: 50
-  # Pause after each batch, in seconds.
+  # Pause after each batch, in seconds; 0 runs batches back to back.
   pause_seconds: 30
   # Documents fetched in parallel while checking eligibility (1 to 32).
   fetch_concurrency: 1

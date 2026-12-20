@@ -55,7 +55,9 @@ PostgreSQL driver inside its adapter package.
 
 ### Invariants
 
-1. A batch holds between 1 and 100 candidates, all from one partition.
+1. A batch holds between 1 and 1000 candidates, all from one partition, and no
+   more than the server accepts in one purge request; a purge request beyond the
+   server's revision limit is sent as consecutive parts.
 2. An eligibility policy has at least one rule.
 3. A document is purged only if it exists, is not deleted, has a non-reserved id,
    and every rule holds for every live leaf revision.

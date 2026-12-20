@@ -7,7 +7,7 @@ import pytest
 from cht_purge.application.ports import AuditLogUnavailableError, UnexpectedResponseError
 from cht_purge.application.settings import PurgeSettings
 from cht_purge.domain.audit import BatchRecord, RunRecord
-from cht_purge.domain.batch import BatchSize, DiscardKind, PurgeStatus
+from cht_purge.domain.batch import BatchSize, DiscardKind, PurgeLimits, PurgeRequest, PurgeStatus
 from cht_purge.domain.candidates import PartitionLimit
 from cht_purge.domain.health import ClusterHealth, ProbeSample
 from cht_purge.domain.identifiers import CandidateId, DocumentId, Revision
@@ -761,3 +761,69 @@ class TestPolling:
         world.monitor.polls_to_catch_up = 2
         world.runner().execute(RunMode.EXECUTE, max_batches=2)
         assert world.clock.sleeps == [0.5, 1.0, 30.0, 0.5, 1.0]
+
+
+class TestServerPurgeLimits:
+    def test_refuses_to_start_a_batch_larger_than_the_server_accepts(self) -> None:
+        world = World(config=settings(pace=Pace(BatchSize(3), 0.0, 1)))
+        world.store.limits = PurgeLimits(2, 1000)
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=5)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.BATCH_SIZE_OVER_SERVER_LIMIT
+        assert "batch size 3 exceeds the 2 document ids" in report.stop.detail
+        assert report.records == ()
+        assert world.store.fetch_calls == []
+        assert world.store.purge_calls == []
+
+    def test_a_dry_run_refuses_too(self) -> None:
+        world = World(config=settings(pace=Pace(BatchSize(3), 0.0, 1)))
+        world.store.limits = PurgeLimits(2, 1000)
+        report = world.runner().execute(RunMode.DRY_RUN, max_batches=1)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.BATCH_SIZE_OVER_SERVER_LIMIT
+
+    def test_every_window_pace_is_checked(self) -> None:
+        world = World(config=windowed(window("00:00-23:59", Pace(BatchSize(5), 0, 1))))
+        world.store.limits = PurgeLimits(4, 1000)
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.BATCH_SIZE_OVER_SERVER_LIMIT
+
+    def test_unknown_limits_do_not_stop_a_run(self) -> None:
+        world = World(config=settings(pace=Pace(BatchSize(3), 0.0, 1)))
+        world.store.limits = PurgeLimits()
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.batches == 1
+        assert report.server_limits == PurgeLimits()
+
+    def test_a_purge_over_the_revision_limit_is_sent_in_parts_in_order(self) -> None:
+        world = World(config=settings(pace=Pace(BatchSize(3), 0.0, 1)))
+        world.store.limits = PurgeLimits(100, 4)
+        (record,) = world.execute_batch_once()
+        assert [list(call) for call in world.store.purge_calls] == [["a", "b"], ["c"]]
+        assert record.purged == ("a", "b", "c")
+        assert record.purge.status is PurgeStatus.COMPLETED
+
+    def test_a_failed_part_stops_and_records_only_what_was_purged(self) -> None:
+        world = World(config=settings(pace=Pace(BatchSize(3), 0.0, 1)))
+        world.store.limits = PurgeLimits(100, 4)
+
+        def fail_second(request: PurgeRequest) -> None:
+            if world.store.purge_calls:
+                world.store.purge_error = UnexpectedResponseError("HTTP 500")
+
+        world.store.before_purge = fail_second
+        (record,) = world.execute_batch_once()
+        assert record.purged == ("a", "b")
+        assert record.stop is not None
+        assert record.stop.reason is StopReason.PURGE_FAILED
+        assert world.source.status("document", "a") is OutcomeStatus.PURGED
+        assert world.source.status("document", "c") is OutcomeStatus.PENDING
+
+
+class TestNoPause:
+    def test_a_pause_of_zero_runs_batches_back_to_back(self) -> None:
+        world = World(config=settings(pace=Pace(BatchSize(2), 0.0, 1)))
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=2)
+        assert report.batches == 2
+        assert 0.0 in world.clock.sleeps

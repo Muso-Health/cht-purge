@@ -132,7 +132,7 @@ class TestValidConfig:
 class TestInvalidConfig:
     def test_reports_every_problem_with_its_path(self, tmp_path: Path) -> None:
         data = config_data()
-        data["batch"] = {"size": 500, "pause_seconds": -1}
+        data["batch"] = {"size": 1001, "pause_seconds": -1}
         data["instance"]["base_url"] = "ftp://x"
         message = errors_of(tmp_path, data)
         assert "batch.size" in message
@@ -294,7 +294,7 @@ class TestSchedule:
             ({"name": "w", "days": ["someday"], "hours": "01:00-02:00"}, "windows[0].days"),
             ({"name": "w", "days": ["mon"], "hours": "1h-2h"}, "windows[0].hours"),
             (
-                {"name": "w", "days": ["mon"], "hours": "01:00-02:00", "batch": {"size": 101}},
+                {"name": "w", "days": ["mon"], "hours": "01:00-02:00", "batch": {"size": 1001}},
                 "windows[0].batch.size",
             ),
         ],
@@ -620,4 +620,27 @@ class TestPolling:
             load(tmp_path, data)
         data["indexes"].update(first_poll_interval_seconds=1, poll_backoff=0.5)
         with pytest.raises(ConfigError, match=r"indexes.poll_backoff: must be at least 1"):
+            load(tmp_path, data)
+
+
+class TestLargeBatches:
+    def test_up_to_one_thousand_documents_and_no_pause(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["batch"].update(size=1000, pause_seconds=0)
+        pace = load(tmp_path, data).settings.pace
+        assert (pace.batch_size.value, pace.pause_seconds) == (1000, 0.0)
+
+    def test_revisions_are_fetched_in_bulk_by_default(self, tmp_path: Path) -> None:
+        assert load(tmp_path, config_data()).instance.fetch_revisions == "auto"
+
+    @pytest.mark.parametrize("method", ["bulk", "per_document"])
+    def test_how_revisions_are_fetched(self, tmp_path: Path, method: str) -> None:
+        data = config_data()
+        data["instance"]["fetch_revisions"] = method
+        assert load(tmp_path, data).instance.fetch_revisions == method
+
+    def test_an_unknown_fetch_method(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["instance"]["fetch_revisions"] = "magic"
+        with pytest.raises(ConfigError, match=r"instance\.fetch_revisions: must be one of"):
             load(tmp_path, data)

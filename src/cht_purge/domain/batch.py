@@ -10,9 +10,57 @@ from .documents import StoredDocument
 from .eligibility import EligibilityPolicy
 from .identifiers import CandidateId, DocumentId, DocumentIdTemplate, Revision, is_reserved
 
-MAX_BATCH_SIZE = 100
+MAX_BATCH_SIZE = 1000
 
 PurgeRequest = Mapping[DocumentId, tuple[Revision, ...]]
+
+
+@dataclass(frozen=True)
+class PurgeLimits:
+    """What the server accepts in one purge request ([purge] max_document_id_number and
+    max_revisions_number in CouchDB); ``None`` where it could not be read."""
+
+    max_document_ids: int | None = None
+    max_revisions: int | None = None
+
+    def __post_init__(self) -> None:
+        if any(v is not None and v < 1 for v in (self.max_document_ids, self.max_revisions)):
+            raise ValueError("purge limits must be positive")
+
+    def refuses(self, batch_size: int) -> str | None:
+        """Why a batch of this size cannot be purged in one request, if it cannot."""
+        if self.max_document_ids is None or batch_size <= self.max_document_ids:
+            return None
+        return (
+            f"batch size {batch_size} exceeds the {self.max_document_ids} document ids the server "
+            "accepts in one purge request ([purge] max_document_id_number); lower the batch size "
+            "or raise the server limit"
+        )
+
+    def split(self, request: PurgeRequest) -> tuple[PurgeRequest, ...]:
+        """The request in order, cut into the fewest consecutive parts within the limits."""
+        parts: list[dict[DocumentId, tuple[Revision, ...]]] = []
+        part: dict[DocumentId, tuple[Revision, ...]] = {}
+        revisions = 0
+        for document_id, leaves in request.items():
+            full_ids = self.max_document_ids is not None and len(part) >= self.max_document_ids
+            full_revisions = (
+                self.max_revisions is not None
+                and bool(part)
+                and revisions + len(leaves) > self.max_revisions
+            )
+            if full_ids or full_revisions:
+                parts.append(part)
+                part, revisions = {}, 0
+            part[document_id] = leaves
+            revisions += len(leaves)
+        if part:
+            parts.append(part)
+        return tuple(parts)
+
+
+COUCHDB_PURGE_DEFAULTS = PurgeLimits(max_document_ids=100, max_revisions=1000)
+UNKNOWN_PURGE_LIMITS = PurgeLimits()
 
 
 @dataclass(frozen=True)

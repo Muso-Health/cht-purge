@@ -92,7 +92,7 @@ class TestOfflineCommands:
         assert cli.couch.requests == []
 
     def test_invalid_config(self, cli: Cli) -> None:
-        cli.data["batch"]["size"] = 1000
+        cli.data["batch"]["size"] = 1001
         assert cli("plan") == EXIT_ERROR
         assert "batch.size" in cli.output
 
@@ -291,7 +291,7 @@ class TestCheckConfig:
         assert cli.couch.requests == []
 
     def test_an_invalid_configuration_fails(self, cli: Cli) -> None:
-        cli.data["batch"]["size"] = 500
+        cli.data["batch"]["size"] = 1001
         assert cli("check-config", environ={}) == EXIT_ERROR
         assert "batch.size" in cli.err.getvalue()
 
@@ -341,20 +341,22 @@ EXECUTE = ("--execute", "--confirm-host", "cht.example.org")
 class TestTransientFailures:
     def test_a_transient_failure_is_retried_logged_and_counted(self, cli: Cli) -> None:
         cli.data["instance"]["retries"] = NO_WAIT
-        cli.couch.failures[("GET", "/medic/a")] = [httpx.Response(503, text="no server available")]
+        failure = httpx.Response(503, text="no server available")
+        cli.couch.failures[("POST", "/medic/_bulk_get")] = [failure]
         assert cli("run", *EXECUTE) == EXIT_OK
-        assert "retry GET /medic/a: HTTP 503 no server available; attempt 2 after 0.0s" in (
-            cli.output
+        assert (
+            "retry POST /medic/_bulk_get: HTTP 503 no server available; attempt 2 after 0.0s"
+            in (cli.output)
         )
         assert "retries 1" in cli.output
         (batch,) = cli.audit()
         assert batch["purged"] == ["a", "b"]
-        assert [r["operation"] for r in batch["retries"]] == ["GET /medic/a"]
+        assert [r["operation"] for r in batch["retries"]] == ["POST /medic/_bulk_get"]
         assert cli.runs()[-1]["retries"] == 1
 
     def test_a_persistent_failure_stops_the_run_as_before(self, cli: Cli) -> None:
         cli.data["instance"]["retries"] = NO_WAIT
-        cli.couch.failures[("GET", "/medic/a")] = [httpx.Response(503)] * 3
+        cli.couch.failures[("POST", "/medic/_bulk_get")] = [httpx.Response(503)] * 3
         assert cli("run", *EXECUTE) == EXIT_ALERT
         assert "unexpected_response" in cli.output
         assert "(3 attempts)" in cli.output
@@ -396,3 +398,30 @@ class TestTimes:
         assert run["purged"] == 2
         assert run["timing"]["wall_seconds"] == 30.0
         assert run["timing"]["phases"]["pause"] == 30.0
+
+
+class TestServerPurgeLimit:
+    def test_a_batch_larger_than_the_server_accepts_is_refused_before_any_batch(
+        self, cli: Cli
+    ) -> None:
+        limited = {"max_document_id_number": "1"}
+        cli.couch.purge_config = {node: limited for node in cli.couch.cluster_nodes}
+        assert cli("run", *EXECUTE) == EXIT_ALERT
+        assert "batch_size_over_server_limit" in cli.output
+        assert "batch size 2 exceeds the 1 document ids" in cli.output
+        assert cli.couch.purge_requests() == []
+
+    def test_the_summary_shows_the_server_limits(self, cli: Cli) -> None:
+        assert cli("run") == EXIT_OK
+        assert "server purge limits: 100 document ids, 1000 revisions per request" in cli.output
+
+    def test_unreadable_limits_are_said_and_do_not_stop_the_run(self, cli: Cli) -> None:
+        cli.couch.config_refused = httpx.Response(403, json={"error": "forbidden"})
+        assert cli("run", *EXECUTE) == EXIT_OK
+        assert "server purge limits: unknown document ids, unknown revisions" in cli.output
+
+    def test_the_json_event_carries_the_limits(self, cli: Cli) -> None:
+        assert cli("run", "--log-format", "json") == EXIT_OK
+        lines = [json.loads(line) for line in cli.out.getvalue().splitlines()]
+        (stopped,) = [e for e in lines if e["event"] == "run_stopped"]
+        assert stopped["server_purge_limits"] == {"document_ids": 100, "revisions": 1000}

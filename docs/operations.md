@@ -282,6 +282,68 @@ handful of batches, and only then at larger scale.
 7. **Steady state.** Configure operating windows (below), then run with
    `--max-batches unlimited` and follow with `cht-purge status`.
 
+### Batches larger than 100
+
+Index catch-up barely depends on the batch size, so larger batches spread its
+cost over more documents. CouchDB accepts at most 100 document ids and 1000
+revisions per `_purge` request by default (`[purge] max_document_id_number`
+and `max_revisions_number`). The tool never changes a server setting.
+
+At the start of every run, dry runs included, the tool reads both settings on
+every cluster node through `GET /_node/{node}/_config/purge/{key}` and keeps the
+lowest values. A key that is not set has CouchDB's default. If the largest batch
+size configured (the default pace or any window) exceeds the id limit, the run
+stops before any batch with `batch_size_over_server_limit`. A batch whose
+revisions exceed the revision limit is sent as several consecutive purge
+requests, never at once. The limits found are printed in the run summary
+(`server purge limits: ...`) and in the `server_purge_limits` field of the
+`run_stopped` event. If they cannot be read, typically because the account is
+not a server administrator, they show as `unknown` and the run goes on: a
+request the server refuses then stops the run with `purge_failed`, purging
+nothing of that batch.
+
+To raise the limit, a server administrator sets it on **every node**, for
+example to 500:
+
+```sh
+for node in $(curl -s -u "$ADMIN" "$COUCH/_membership" | jq -r '.cluster_nodes[]'); do
+  curl -s -u "$ADMIN" -X PUT "$COUCH/_node/$node/_config/purge/max_document_id_number" -d '"500"'
+done
+```
+
+On CHT deployments, `_node/.../_config` is reached through the CHT API with an
+administrator account; on Kubernetes the value is better set in the CouchDB
+configuration (`local.ini` or the chart's values) so it survives a restart.
+Keep `max_revisions_number` at least twice the batch size, or batches are split.
+
+What to watch when raising it:
+
+- **Request time.** One request does more work. Purge latency is in each batch
+  line; it must stay well below the request timeout
+  (`instance.request_timeout_seconds`), or a purge that completed may be
+  reported as failed (it is then recorded as absent on the next run).
+- **Index catch-up** per batch, and whether it grows with the size.
+- **Application response time and the Sentinel backlog** during batches.
+- **Purge history.** Every purged document adds one entry to the database's
+  purge history, which keeps `_purged_infos_limit` entries (1000 by default).
+  An index that falls further behind than that must be rebuilt from scratch.
+  Indexes are caught up before each purge, so one batch is the most they fall
+  behind: keep the batch size well below `_purged_infos_limit`, and watch for
+  `index_rebuild_alarm`. The tool does not read `_purged_infos_limit`.
+
+Increase in steps (100, 200, 500), with a few batches at each step.
+
+Fetching the revisions of a large batch one document per request would
+dominate a batch. By default (`instance.fetch_revisions: auto`) they are fetched
+with `POST /{db}/_bulk_get`, 100 documents per request, several requests in
+parallel up to the window's `fetch_concurrency`. **This call has not been tried
+through the CHT proxy on a real instance.** If the first bulk request of a run is
+refused (an HTTP error other than an outage, or a body outside the CouchDB
+contract), the run falls back to one `GET /{db}/{id}?open_revs=all` per
+document, the method already tried on a real instance. An outage that outlasts
+the retries never causes the fallback. Set `fetch_revisions: per_document` to
+skip the attempt, or `bulk` to make a refusal stop the run.
+
 ### Limiting a run to some partitions
 
 `--up-to-partition P` keeps `run` and `plan` within the partitions up to and
@@ -787,6 +849,7 @@ Progress counts only `execute` records. Dry-run records are kept for reference.
 | `node_missing` | A cluster node is absent from membership, unreachable, or fewer nodes than `expected_nodes` are up. | Do not resume until every node is back. With one copy per shard, a missing node means missing data. |
 | `unexpected_response` | A response did not match the expected API: HTTP error, authentication failure, non-JSON body, missing field, or a candidate file that changed during the run. | Read the detail. Check credentials, URL, proxy and versions. |
 | `candidate_source_changed` | The candidate file differs from the one the progress refers to. | Restore the original file, or start a new job `name` for the new list. |
+| `batch_size_over_server_limit` | Found at the start of a run: a configured batch size exceeds the document ids the server accepts in one purge request. Nothing was fetched or purged. | Lower `batch.size` (and window sizes), or have the limit raised on every node (see batches larger than 100). |
 | `records_unavailable` | The records could not be written: PostgreSQL stayed unreachable after every reconnection attempt, or another session took the run lock while the connection was down. No batch started after that. | Check the database (Cloud SQL status, connections, credentials). Rerun once it is reachable: the run is closed as `abandoned` and an unrecorded batch is redone, its purged documents recorded as absent. |
 | `abandoned` | Found at the start of a run: an earlier run of the target never recorded its end (process killed, task timeout, machine or connection lost). | Find out why from the earlier run's logs. Nothing needs repairing: recorded outcomes stand, and an unrecorded batch is redone without purging twice. If it was the task timeout, raise `TASK_TIMEOUT` or lower `max_run_minutes`. |
 

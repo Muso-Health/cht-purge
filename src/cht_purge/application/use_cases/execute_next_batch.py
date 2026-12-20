@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 from cht_purge.application.monitoring import health_after, wait_for_indexes
 from cht_purge.application.ports import (
@@ -17,10 +18,18 @@ from cht_purge.application.ports import (
 from cht_purge.application.settings import PurgeSettings
 from cht_purge.application.timing import PhaseTimer
 from cht_purge.domain.audit import BatchRecord, IndexCatchUp, PurgeOutcome
-from cht_purge.domain.batch import Discarded, PurgeStatus, select_for_purge, verify_purge
+from cht_purge.domain.batch import (
+    UNKNOWN_PURGE_LIMITS,
+    Discarded,
+    PurgeLimits,
+    PurgeRequest,
+    PurgeStatus,
+    select_for_purge,
+    verify_purge,
+)
 from cht_purge.domain.candidates import CandidateSlice
 from cht_purge.domain.health import HealthSnapshot
-from cht_purge.domain.identifiers import CandidateId, DocumentId, is_reserved
+from cht_purge.domain.identifiers import CandidateId, DocumentId, Revision, is_reserved
 from cht_purge.domain.indexes import DatabaseInfo
 from cht_purge.domain.outcomes import outcomes_for
 from cht_purge.domain.pace import Pace
@@ -51,6 +60,14 @@ class _Progress:
     fetch_seconds: float | None = None
 
 
+class _Purged(NamedTuple):
+    sent: PurgeRequest
+    confirmed: PurgeRequest
+    http_status: int | None
+    latency_ms: float
+    failure: str | None
+
+
 class ExecuteNextBatch:
     """Run one batch on the given candidates, record their outcomes, append the batch record."""
 
@@ -76,6 +93,12 @@ class ExecuteNextBatch:
         self._audit = audit
         self._clock = clock
         self._settings = settings
+        self._limits = UNKNOWN_PURGE_LIMITS
+
+    def read_server_limits(self) -> PurgeLimits:
+        """Read what the server accepts in one purge request; later purges keep within it."""
+        self._limits = self._store.purge_limits()
+        return self._limits
 
     def execute(
         self,
@@ -179,22 +202,19 @@ class ExecuteNextBatch:
             progress.consumed = len(ids)
             return
 
-        sent = self._clock.monotonic()
-        try:
-            with timer.measure(Phase.PURGE):
-                response = self._store.purge(request)
-        except UnexpectedResponseError as error:
-            latency = (self._clock.monotonic() - sent) * 1000
-            progress.purge = PurgeOutcome(PurgeStatus.FAILED, None, latency, str(error))
-            progress.stop = Stop(StopReason.PURGE_FAILED, str(error))
-            return
-        verification = verify_purge(request, response.purged)
+        sent_requests, confirmed, http_status, latency, failure = self._purge(request, timer)
+        verification = verify_purge(sent_requests, confirmed)
         progress.purged = verification.purged
-        progress.purge = PurgeOutcome(
-            verification.status, response.http_status, response.latency_ms, ""
-        )
-        with timer.measure(Phase.STATE):
-            self._record_outcomes(run, number, ids, verification.purged, selection.discarded)
+        if failure is not None:
+            progress.purge = PurgeOutcome(PurgeStatus.FAILED, http_status, latency, failure)
+            progress.stop = Stop(StopReason.PURGE_FAILED, failure)
+        else:
+            progress.purge = PurgeOutcome(verification.status, http_status, latency, "")
+        if verification.purged or failure is None:
+            with timer.measure(Phase.STATE):
+                self._record_outcomes(run, number, ids, verification.purged, selection.discarded)
+        if failure is not None:
+            return
         if verification.not_purged:
             progress.stop = Stop(
                 StopReason.PARTIAL_PURGE,
@@ -208,6 +228,29 @@ class ExecuteNextBatch:
         progress.database_after = caught_up.database
         progress.catch_up = caught_up.catch_up
         progress.stop = caught_up.stop
+
+    def _purge(self, request: PurgeRequest, timer: PhaseTimer) -> _Purged:
+        """Send the request in the fewest parts the server accepts, one after another, stopping
+        at the first part that fails or comes back incomplete."""
+        sent: dict[DocumentId, tuple[Revision, ...]] = {}
+        confirmed: dict[DocumentId, tuple[Revision, ...]] = {}
+        latency = 0.0
+        http_status: int | None = None
+        for part in self._limits.split(request):
+            started = self._clock.monotonic()
+            try:
+                with timer.measure(Phase.PURGE):
+                    response = self._store.purge(part)
+            except UnexpectedResponseError as error:
+                latency += (self._clock.monotonic() - started) * 1000
+                return _Purged(sent, confirmed, http_status, latency, str(error))
+            sent.update(part)
+            confirmed.update(response.purged)
+            latency += response.latency_ms
+            http_status = response.http_status
+            if verify_purge(part, response.purged).not_purged:
+                break
+        return _Purged(sent, confirmed, http_status, latency, None)
 
     def _record_outcomes(
         self,

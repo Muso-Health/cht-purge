@@ -15,6 +15,7 @@ from cht_purge.adapters.couchdb3 import (
     CouchDB3ClusterHealth,
     CouchDB3DocumentStore,
     CouchDB3IndexMonitor,
+    FetchMethod,
     PresenceCheckMode,
 )
 from cht_purge.adapters.csv_source import CsvCandidateSource
@@ -194,7 +195,10 @@ def remote(
         database = config.settings.database
         yield Remote(
             store=CouchDB3DocumentStore(
-                http, database, PresenceCheckMode(config.verification.presence_check)
+                http,
+                database,
+                PresenceCheckMode(config.verification.presence_check),
+                FetchMethod(config.instance.fetch_revisions),
             ),
             monitor=CouchDB3IndexMonitor(http, database),
             cluster=CouchDB3ClusterHealth(http),

@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Protocol
 
 from cht_purge.domain.audit import BatchRecord, RunRecord
-from cht_purge.domain.batch import PurgeRequest
+from cht_purge.domain.batch import PurgeLimits, PurgeRequest
 from cht_purge.domain.candidate_files import CandidateFile, FileImport, ImportSummary
 from cht_purge.domain.candidates import Candidate, CandidateCursor, CandidateSlice
 from cht_purge.domain.documents import StoredDocument
@@ -148,6 +148,10 @@ class DocumentStore(Protocol):
         ...
 
     def purge(self, request: PurgeRequest) -> PurgeResponse: ...
+
+    def purge_limits(self) -> PurgeLimits:
+        """What the server accepts in one purge request, as far as it can be read."""
+        ...
 
 
 @dataclass(frozen=True)

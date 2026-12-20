@@ -68,6 +68,10 @@ class _TransientError(Exception):
         self.latency_ms = latency_ms
 
 
+class UnavailableError(UnexpectedResponseError):
+    """A connection failure, timeout or HTTP 502, 503 or 504 that outlasted every retry."""
+
+
 class JsonHttp:
     """Read-only requests are retried after a transient failure (connection error, timeout,
     HTTP 502, 503 or 504) as ``retry`` allows; a request that writes is sent once."""
@@ -133,7 +137,7 @@ class JsonHttp:
                 method, path, params, body, expected, read_only=read_only
             )
         except _TransientError as failure:
-            raise UnexpectedResponseError(f"{method} {path}: {failure.reason}") from failure
+            raise UnavailableError(f"{method} {path}: {failure.reason}") from failure
         if response.status_code not in expected:
             raise UnexpectedResponseError(
                 f"{method} {path}: HTTP {response.status_code} {_excerpt(response)}"

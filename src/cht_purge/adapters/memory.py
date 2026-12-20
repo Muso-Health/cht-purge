@@ -21,7 +21,7 @@ from cht_purge.application.ports import (
     UnexpectedResponseError,
 )
 from cht_purge.domain.audit import BatchRecord, RunRecord
-from cht_purge.domain.batch import PurgeRequest
+from cht_purge.domain.batch import COUCHDB_PURGE_DEFAULTS, PurgeLimits, PurgeRequest
 from cht_purge.domain.candidate_files import (
     CandidateFile,
     FileImport,
@@ -342,6 +342,7 @@ class InMemoryDocumentStore:
         self.presence_error: UnexpectedResponseError | None = None
         self.before_presence: Callable[[Sequence[DocumentId]], None] | None = None
         self.info_calls = 0
+        self.limits = COUCHDB_PURGE_DEFAULTS
 
     @property
     def update_seq(self) -> int:
@@ -399,7 +400,12 @@ class InMemoryDocumentStore:
                 found[doc_id] = Presence(leaf.revision, document.is_deleted)
         return PresenceCheck(found, "memory")
 
+    def purge_limits(self) -> PurgeLimits:
+        return self.limits
+
     def purge(self, request: PurgeRequest) -> PurgeResponse:
+        if self.limits.split(request) != (request,):
+            raise UnexpectedResponseError(f"HTTP 400: {len(request)} documents exceed the limits")
         if self.before_purge is not None:
             self.before_purge(request)
         if self.purge_error is not None:

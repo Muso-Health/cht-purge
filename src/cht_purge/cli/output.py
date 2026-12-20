@@ -152,6 +152,14 @@ class JsonOutput:
             documents_per_hour=timing.per_hour(report.purged) if timing else None,
             batches_per_hour=timing.per_hour(report.batches) if timing else None,
             records_error=report.records_error,
+            server_purge_limits=(
+                {
+                    "document_ids": report.server_limits.max_document_ids,
+                    "revisions": report.server_limits.max_revisions,
+                }
+                if report.server_limits
+                else None
+            ),
             preflight_stops=[
                 {"reason": s.reason.value, "detail": s.detail}
                 for s in (preflight.stops if preflight else ())

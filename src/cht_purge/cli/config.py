@@ -73,6 +73,7 @@ class InstanceConfig:
     request_timeout_seconds: float
     allow_insecure_http: bool
     retries: RetryPolicy = field(default_factory=RetryPolicy)
+    fetch_revisions: str = "auto"
 
     @property
     def hostname(self) -> str:
@@ -130,6 +131,7 @@ class ProbeConfig:
 
 
 PRESENCE_CHECKS = ("auto", "bulk", "per_document")
+FETCH_METHODS = ("auto", "bulk", "per_document")
 
 
 @dataclass(frozen=True)
@@ -374,6 +376,9 @@ def _instance(root: _Section) -> InstanceConfig:
     password_env = credentials.text("password_env", pattern=ENV_NAME)
     credentials.finish()
     retries = _retries(section)
+    fetch_revisions = section.text("fetch_revisions", "auto")
+    if fetch_revisions not in FETCH_METHODS:
+        section.error("fetch_revisions", f"must be one of {', '.join(FETCH_METHODS)}")
     section.finish()
     if base_url:
         parts = urlsplit(base_url)
@@ -391,6 +396,7 @@ def _instance(root: _Section) -> InstanceConfig:
         timeout,
         allow_insecure,
         retries,
+        fetch_revisions,
     )
 
 

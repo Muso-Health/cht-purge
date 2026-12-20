@@ -14,6 +14,7 @@ from cht_purge.application.use_cases import (
     VerificationReport,
 )
 from cht_purge.domain.audit import BatchRecord, RunRecord
+from cht_purge.domain.batch import PurgeLimits
 from cht_purge.domain.candidate_files import FileImport, ImportResult, ImportSummary
 from cht_purge.domain.candidates import PartitionLimit
 from cht_purge.domain.health import HealthSnapshot
@@ -228,6 +229,16 @@ def times_lines(
     return lines
 
 
+def limits_line(limits: PurgeLimits) -> str:
+    def known(value: int | None) -> str:
+        return "unknown" if value is None else str(value)
+
+    return (
+        f"server purge limits: {known(limits.max_document_ids)} document ids, "
+        f"{known(limits.max_revisions)} revisions per request"
+    )
+
+
 def run_summary(report: RunReport) -> list[str]:
     lines = []
     if report.preflight is not None and not report.preflight.healthy:
@@ -236,6 +247,8 @@ def run_summary(report: RunReport) -> list[str]:
     if report.records_error is not None:
         lines.append(f"WARNING records unavailable: {report.records_error}")
     lines.append(counts_line(report.batches, report.purged, report.retries))
+    if report.server_limits is not None:
+        lines.append(limits_line(report.server_limits))
     lines.extend(
         times_lines(
             report.started_at, report.finished_at, report.timing, report.batches, report.purged

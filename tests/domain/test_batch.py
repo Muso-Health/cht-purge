@@ -3,9 +3,11 @@ from typing import ClassVar
 import pytest
 
 from cht_purge.domain.batch import (
+    COUCHDB_PURGE_DEFAULTS,
     MAX_BATCH_SIZE,
     BatchSize,
     DiscardKind,
+    PurgeLimits,
     PurgeStatus,
     select_for_purge,
     verify_purge,
@@ -26,14 +28,59 @@ def doc(doc_id: str, body: dict[str, object], *, deleted: bool = False) -> Store
 
 
 class TestBatchSize:
-    def test_hard_cap_is_one_hundred(self) -> None:
-        assert MAX_BATCH_SIZE == 100
-        assert BatchSize(100).value == 100
+    def test_hard_cap_is_one_thousand(self) -> None:
+        assert MAX_BATCH_SIZE == 1000
+        assert BatchSize(1000).value == 1000
 
-    @pytest.mark.parametrize("value", [0, -1, 101, 1000])
+    @pytest.mark.parametrize("value", [0, -1, 1001])
     def test_rejects_out_of_range(self, value: int) -> None:
-        with pytest.raises(ValueError, match="between 1 and 100"):
+        with pytest.raises(ValueError, match="between 1 and 1000"):
             BatchSize(value)
+
+
+def request(*revisions: int) -> dict[DocumentId, tuple[Revision, ...]]:
+    return {
+        DocumentId(f"d{i}"): tuple(Revision(f"{r}-{i}") for r in range(1, count + 1))
+        for i, count in enumerate(revisions)
+    }
+
+
+class TestPurgeLimits:
+    def test_couchdb_defaults(self) -> None:
+        assert PurgeLimits(100, 1000) == COUCHDB_PURGE_DEFAULTS
+
+    def test_refuses_a_batch_larger_than_the_server_accepts(self) -> None:
+        refusal = PurgeLimits(100, 1000).refuses(250)
+        assert refusal is not None
+        assert "250" in refusal
+        assert "max_document_id_number" in refusal
+        assert PurgeLimits(500, 1000).refuses(250) is None
+
+    def test_an_unknown_limit_refuses_nothing(self) -> None:
+        assert PurgeLimits().refuses(1000) is None
+
+    def test_a_request_within_the_limits_is_sent_whole(self) -> None:
+        whole = request(1, 2, 1)
+        assert PurgeLimits(100, 1000).split(whole) == (whole,)
+        assert PurgeLimits().split(whole) == (whole,)
+
+    def test_a_request_over_the_revision_limit_is_split_in_order(self) -> None:
+        whole = request(2, 2, 2, 1)
+        parts = PurgeLimits(100, 4).split(whole)
+        assert [list(part) for part in parts] == [["d0", "d1"], ["d2", "d3"]]
+        assert {k: v for part in parts for k, v in part.items()} == whole
+
+    def test_a_request_over_the_id_limit_is_split(self) -> None:
+        parts = PurgeLimits(2, None).split(request(1, 1, 1, 1, 1))
+        assert [len(part) for part in parts] == [2, 2, 1]
+
+    def test_a_document_over_the_revision_limit_goes_alone(self) -> None:
+        parts = PurgeLimits(100, 3).split(request(1, 5, 1))
+        assert [list(part) for part in parts] == [["d0"], ["d1"], ["d2"]]
+
+    def test_limits_must_be_positive(self) -> None:
+        with pytest.raises(ValueError, match="positive"):
+            PurgeLimits(0, 10)
 
 
 class TestSelectForPurge:

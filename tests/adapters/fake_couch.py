@@ -8,7 +8,12 @@ Facts encoded here:
 - GET /{db}/_design/{ddoc}/_info and GET /{db}/_design/{ddoc}/_nouveau_info/{index};
 - GET /_active_tasks, /_membership, /_node/{node}/_system, /api/v2/monitoring.
 
-Not verified on the target, taken from the CouchDB 3 documentation:
+Not verified on the target, taken from the CouchDB 3 documentation and source:
+- GET /_node/{node}/_config/purge/{key} answers the value as a JSON string, or 404
+  {"error": "not_found", "reason": "unknown_config_value"} for a key left at its default;
+- POST /{db}/_bulk_get {"docs": [{"id": ...}]} without a rev answers every leaf revision of each
+  document, like open_revs=all: {"results": [{"id", "docs": [{"ok": doc} or {"error": {...}}]}]},
+  in request order;
 - POST /{db}/_all_docs {"keys": [...]} answers one row per key, in order: {"id", "key", "value":
   {"rev"}} for a document, with "deleted": true in value for a deleted one, and
   {"key", "error": "not_found"} for one that does not exist (purged documents included).
@@ -60,6 +65,9 @@ class FakeCouch:
         default_factory=dict
     )
     requests: list[httpx.Request] = field(default_factory=list)
+    purge_config: dict[str, dict[str, str]] = field(default_factory=dict)
+    config_refused: httpx.Response | None = None
+    bulk_get_refused: httpx.Response | None = None
 
     def purge_requests(self) -> list[httpx.Request]:
         return [r for r in self.requests if r.url.path.endswith("/_purge")]
@@ -103,6 +111,17 @@ class FakeCouch:
             )
         if method == "GET" and len(parts) == 3 and parts[0] == "_node" and parts[2] == "_system":
             return self._system(parts[1])
+        if (
+            method == "GET"
+            and len(parts) == 5
+            and parts[0] == "_node"
+            and parts[2:4]
+            == [
+                "_config",
+                "purge",
+            ]
+        ):
+            return self._purge_config(parts[1], parts[4])
         if method == "GET" and parts == ["_active_tasks"]:
             return httpx.Response(200, json=self.active_tasks)
         if method == "GET" and parts == ["api", "v2", "monitoring"]:
@@ -123,6 +142,8 @@ class FakeCouch:
             )
         if method == "POST" and parts[1:] == ["_all_docs"]:
             return self.all_docs_refused or self._all_docs(json.loads(request.content))
+        if method == "POST" and parts[1:] == ["_bulk_get"]:
+            return self.bulk_get_refused or self._bulk_get(json.loads(request.content))
         if method == "POST" and parts[1:] == ["_purge"]:
             return self._purge(json.loads(request.content))
         if method == "GET" and len(parts) == 4 and parts[1] == "_design" and parts[3] == "_info":
@@ -195,8 +216,45 @@ class FakeCouch:
             rows.append({"ok": doc})
         return httpx.Response(200, json=rows)
 
+    def _purge_config(self, node: str, key: str) -> httpx.Response:
+        if self.config_refused is not None:
+            return self.config_refused
+        value = self.purge_config.get(node, {}).get(key)
+        if value is None:
+            return httpx.Response(
+                404, json={"error": "not_found", "reason": "unknown_config_value"}
+            )
+        return httpx.Response(200, json=value)
+
+    def max_document_ids(self) -> int:
+        values = [int(c["max_document_id_number"]) for c in self.purge_config.values() if c]
+        return min(values) if values else 100
+
+    def _bulk_get(self, body: dict[str, Any]) -> httpx.Response:
+        results = []
+        for item in body["docs"]:
+            doc_id = item["id"]
+            leaves = self.documents.get(doc_id)
+            if leaves is None:
+                error = {
+                    "id": doc_id,
+                    "rev": "undefined",
+                    "error": "not_found",
+                    "reason": "missing",
+                }
+                results.append({"id": doc_id, "docs": [{"error": error}]})
+                continue
+            docs = []
+            for leaf in leaves:
+                doc = {"_id": doc_id, "_rev": leaf.rev, **leaf.body}
+                if leaf.deleted:
+                    doc = {"_id": doc_id, "_rev": leaf.rev, "_deleted": True}
+                docs.append({"ok": doc})
+            results.append({"id": doc_id, "docs": docs})
+        return httpx.Response(200, json={"results": results})
+
     def _purge(self, body: dict[str, list[str]]) -> httpx.Response:
-        if len(body) > 100:
+        if len(body) > self.max_document_ids():
             return httpx.Response(
                 400,
                 json={"error": "bad_request", "reason": "Exceeded maximum number of documents."},

@@ -34,6 +34,13 @@ class PurgeSettings:
             raise ValueError("at least one index must be watched")
 
     @property
+    def largest_batch_size(self) -> int:
+        paces = (
+            [self.pace, *(w.pace for w in self.schedule.windows)] if self.schedule else [self.pace]
+        )
+        return max(pace.batch_size.value for pace in paces)
+
+    @property
     def database(self) -> str:
         return self.target.database
 

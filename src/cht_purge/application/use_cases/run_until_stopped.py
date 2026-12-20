@@ -18,6 +18,7 @@ from cht_purge.application.ports import (
 from cht_purge.application.settings import PurgeSettings
 from cht_purge.application.timing import PhaseTimer
 from cht_purge.domain.audit import BatchRecord, RunRecord
+from cht_purge.domain.batch import PurgeLimits
 from cht_purge.domain.candidates import CandidateSlice, PartitionLimit
 from cht_purge.domain.pace import Pace
 from cht_purge.domain.run import CandidateSourceChangedError, PurgeRun, RunMode
@@ -55,6 +56,7 @@ class RunReport:
     timing: RunTiming | None = None
     records_error: str | None = None
     """Why a batch or the run could no longer be recorded, if that happened."""
+    server_limits: PurgeLimits | None = None
 
 
 class RunUntilStopped:
@@ -95,11 +97,16 @@ class RunUntilStopped:
     ) -> RunReport:
         with self._audit.exclusive():
             abandoned = self._audit.abandon_unfinished(self._clock.now())
+            limits = self._execute_batch.read_server_limits()
+            refusal = limits.refuses(self._settings.largest_batch_size)
+            if refusal is not None:
+                stop = Stop(StopReason.BATCH_SIZE_OVER_SERVER_LIMIT, refusal)
+                return RunReport(None, mode, (), stop, None, abandoned, server_limits=limits)
             try:
                 run = self._plan.execute(mode, max_batches)
             except CandidateSourceChangedError as error:
                 stop = Stop(StopReason.CANDIDATE_SOURCE_CHANGED, str(error))
-                return RunReport(None, mode, (), stop, None, abandoned)
+                return RunReport(None, mode, (), stop, None, abandoned, server_limits=limits)
             now = self._clock.now()
             timer = PhaseTimer(self._clock)
             started = RunRecord(
@@ -141,6 +148,7 @@ class RunUntilStopped:
                 finished_at=finished.finished_at,
                 timing=finished.timing,
                 records_error=records_error,
+                server_limits=limits,
             )
 
     def _loop(

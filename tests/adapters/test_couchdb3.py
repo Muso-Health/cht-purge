@@ -1,6 +1,7 @@
 import json
 import threading
 import time
+from typing import ClassVar
 
 import httpx
 import pytest
@@ -9,11 +10,13 @@ from cht_purge.adapters.couchdb3 import (
     CouchDB3ClusterHealth,
     CouchDB3DocumentStore,
     CouchDB3IndexMonitor,
+    FetchMethod,
     PresenceCheckMode,
 )
 from cht_purge.adapters.http import POOL_LIMITS, JsonHttp, make_client
 from cht_purge.adapters.retries import RetryRecorder
 from cht_purge.application.ports import UnexpectedResponseError
+from cht_purge.domain.batch import PurgeLimits
 from cht_purge.domain.identifiers import DocumentId, Revision
 from cht_purge.domain.indexes import WatchedIndex
 from cht_purge.domain.pace import MAX_FETCH_CONCURRENCY
@@ -22,6 +25,8 @@ from cht_purge.domain.verification import MAX_CHECK_SIZE, Presence
 
 from .concurrency import Overlap
 from .fake_couch import FakeCouch, FakeLeaf
+
+PER_DOCUMENT = FetchMethod.PER_DOCUMENT
 
 
 def http(couch: FakeCouch) -> JsonHttp:
@@ -75,14 +80,16 @@ class TestDocumentStore:
         assert store.fetch(ids, concurrency=4) == store.fetch(ids)
 
     def test_fetch_asks_for_json_open_revs(self, couch: FakeCouch) -> None:
-        CouchDB3DocumentStore(http(couch), "medic").fetch([DocumentId("a")])
+        CouchDB3DocumentStore(http(couch), "medic", fetch=PER_DOCUMENT).fetch([DocumentId("a")])
         request = couch.requests[-1]
         assert request.url.params["open_revs"] == "all"
         assert request.headers["accept"] == "application/json"
 
     def test_fetch_escapes_document_ids(self, couch: FakeCouch) -> None:
         couch.documents["a/b c"] = [FakeLeaf("1-x", {"type": "data_record"})]
-        fetched = CouchDB3DocumentStore(http(couch), "medic").fetch([DocumentId("a/b c")])
+        fetched = CouchDB3DocumentStore(http(couch), "medic", fetch=PER_DOCUMENT).fetch(
+            [DocumentId("a/b c")]
+        )
         assert fetched[DocumentId("a/b c")] is not None
         assert couch.requests[-1].url.raw_path.startswith(b"/medic/a%2Fb%20c")
 
@@ -97,13 +104,17 @@ class TestDocumentStore:
         couch.overrides[("GET", "/medic/a")] = httpx.Response(
             200, json=[{"missing": "9-zz"}, {"ok": {"_id": "a", "_rev": "2-a", "type": "t"}}]
         )
-        doc = CouchDB3DocumentStore(http(couch), "medic").fetch([DocumentId("a")])[DocumentId("a")]
+        doc = CouchDB3DocumentStore(http(couch), "medic", fetch=PER_DOCUMENT).fetch(
+            [DocumentId("a")]
+        )[DocumentId("a")]
         assert doc is not None
         assert doc.revisions == ("2-a",)
 
     def test_empty_open_revs_means_missing(self, couch: FakeCouch) -> None:
         couch.overrides[("GET", "/medic/a")] = httpx.Response(200, json=[])
-        fetched = CouchDB3DocumentStore(http(couch), "medic").fetch([DocumentId("a")])
+        fetched = CouchDB3DocumentStore(http(couch), "medic", fetch=PER_DOCUMENT).fetch(
+            [DocumentId("a")]
+        )
         assert fetched[DocumentId("a")] is None
 
     def test_purge_sends_all_revisions_and_returns_confirmation(self, couch: FakeCouch) -> None:
@@ -115,10 +126,10 @@ class TestDocumentStore:
         assert couch.purge_seq == 1
         assert response.latency_ms >= 0
 
-    def test_purge_refuses_more_than_one_hundred_ids(self, couch: FakeCouch) -> None:
+    def test_purge_refuses_more_than_the_largest_batch(self, couch: FakeCouch) -> None:
         store = CouchDB3DocumentStore(http(couch), "medic")
-        request = {DocumentId(f"d{i}"): (Revision("1-x"),) for i in range(101)}
-        with pytest.raises(ValueError, match="100"):
+        request = {DocumentId(f"d{i}"): (Revision("1-x"),) for i in range(1001)}
+        with pytest.raises(ValueError, match="1000"):
             store.purge(request)
         assert couch.requests == []
 
@@ -284,7 +295,7 @@ class TestConcurrentFetch:
 
     def test_a_failed_fetch_fails_the_whole_fetch(self, couch: FakeCouch) -> None:
         couch.overrides[("GET", "/medic/b")] = httpx.Response(500, text="boom")
-        store = CouchDB3DocumentStore(http(couch), "medic")
+        store = CouchDB3DocumentStore(http(couch), "medic", fetch=PER_DOCUMENT)
         with pytest.raises(UnexpectedResponseError, match="HTTP 500"):
             store.fetch([DocumentId("a"), DocumentId("b")], concurrency=2)
 
@@ -419,7 +430,9 @@ class TestTransientFailures:
     def test_fetching_revisions_is_retried(self, couch: FakeCouch) -> None:
         couch.failures[("GET", "/medic/a")] = [httpx.Response(503, text="no server available")]
         http, recorder = self.retrying(couch)
-        fetched = CouchDB3DocumentStore(http, "medic").fetch([DocumentId("a"), DocumentId("b")], 2)
+        fetched = CouchDB3DocumentStore(http, "medic", fetch=PER_DOCUMENT).fetch(
+            [DocumentId("a"), DocumentId("b")], 2
+        )
         assert fetched[DocumentId("a")] is not None
         assert [r.operation for r in recorder.drain()] == ["GET /medic/a"]
 
@@ -493,3 +506,133 @@ class TestParallelProbes:
         health = CouchDB3ClusterHealth(JsonHttp(client)).cluster_health()
         assert [node.name for node in health.nodes] == couch.all_nodes
         assert server.peak == 4
+
+
+class TestPurgeLimits:
+    def test_defaults_when_the_keys_are_not_set(self, couch: FakeCouch) -> None:
+        assert CouchDB3DocumentStore(http(couch), "medic").purge_limits() == PurgeLimits(100, 1000)
+
+    def test_the_lowest_value_of_every_node(self, couch: FakeCouch) -> None:
+        couch.purge_config = {
+            "couchdb@node1": {"max_document_id_number": "500", "max_revisions_number": "5000"},
+            "couchdb@node2": {"max_document_id_number": "300"},
+        }
+        limits = CouchDB3DocumentStore(http(couch), "medic").purge_limits()
+        assert limits == PurgeLimits(300, 1000)
+        asked = {r.url.raw_path.decode() for r in couch.requests if "_config" in r.url.path}
+        assert "/_node/couchdb%40node2/_config/purge/max_document_id_number" in asked
+
+    @pytest.mark.parametrize("status", [401, 403, 404])
+    def test_unknown_when_the_settings_cannot_be_read(self, couch: FakeCouch, status: int) -> None:
+        couch.config_refused = httpx.Response(status, json={"error": "forbidden"})
+        assert CouchDB3DocumentStore(http(couch), "medic").purge_limits() == PurgeLimits()
+
+    def test_unknown_when_a_value_is_not_a_number(self, couch: FakeCouch) -> None:
+        couch.purge_config = {"couchdb@node1": {"max_document_id_number": "many"}}
+        limits = CouchDB3DocumentStore(http(couch), "medic").purge_limits()
+        assert limits.max_document_ids is None
+
+    def test_a_purge_request_follows_the_server_limit(self, couch: FakeCouch) -> None:
+        couch.documents = {f"d{i}": [FakeLeaf("1-x", {})] for i in range(150)}
+        couch.purge_config = {
+            node: {"max_document_id_number": "200"} for node in couch.cluster_nodes
+        }
+        request = {DocumentId(f"d{i}"): (Revision("1-x"),) for i in range(150)}
+        response = CouchDB3DocumentStore(http(couch), "medic").purge(request)
+        assert len(response.purged) == 150
+
+
+class TestBulkFetch:
+    IDS: ClassVar[list[DocumentId]] = [
+        DocumentId("a"),
+        DocumentId("b"),
+        DocumentId("missing"),
+        DocumentId("gone"),
+    ]
+
+    def test_bulk_gives_what_one_request_per_document_gives(self, couch: FakeCouch) -> None:
+        bulk = CouchDB3DocumentStore(http(couch), "medic", fetch=FetchMethod.BULK)
+        single = CouchDB3DocumentStore(http(couch), "medic", fetch=FetchMethod.PER_DOCUMENT)
+        assert bulk.fetch(self.IDS) == single.fetch(self.IDS)
+        assert [r.url.path for r in couch.requests].count("/medic/_bulk_get") == 1
+
+    def test_large_batches_are_fetched_in_several_bulk_requests(self, couch: FakeCouch) -> None:
+        couch.documents = {f"d{i}": [FakeLeaf("1-x", {})] for i in range(250)}
+        store = CouchDB3DocumentStore(http(couch), "medic", fetch=FetchMethod.BULK)
+        ids = [DocumentId(f"d{i}") for i in range(250)]
+        fetched = store.fetch(ids, concurrency=3)
+        assert list(fetched) == ids
+        bulk = [r for r in couch.requests if r.url.path == "/medic/_bulk_get"]
+        assert sorted(len(json.loads(r.content)["docs"]) for r in bulk) == [50, 100, 100]
+
+    def test_auto_falls_back_to_one_request_per_document(self, couch: FakeCouch) -> None:
+        couch.bulk_get_refused = httpx.Response(400, json={"error": "bad_request"})
+        store = CouchDB3DocumentStore(http(couch), "medic")
+        fetched = store.fetch(self.IDS)
+        assert fetched[DocumentId("missing")] is None
+        assert fetched[DocumentId("a")] is not None
+        store.fetch(self.IDS)
+        assert [r.url.path for r in couch.requests].count("/medic/_bulk_get") == 1
+        assert store.fetch_method == "per_document"
+
+    def test_auto_keeps_bulk_once_it_worked(self, couch: FakeCouch) -> None:
+        store = CouchDB3DocumentStore(http(couch), "medic")
+        store.fetch(self.IDS)
+        couch.bulk_get_refused = httpx.Response(400, json={"error": "bad_request"})
+        with pytest.raises(UnexpectedResponseError, match="HTTP 400"):
+            store.fetch(self.IDS)
+
+    def test_bulk_only_never_falls_back(self, couch: FakeCouch) -> None:
+        couch.bulk_get_refused = httpx.Response(400, json={"error": "bad_request"})
+        store = CouchDB3DocumentStore(http(couch), "medic", fetch=FetchMethod.BULK)
+        with pytest.raises(UnexpectedResponseError):
+            store.fetch(self.IDS)
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"results": []},
+            {"results": [{"id": "x", "docs": [{"ok": {"_id": "x", "_rev": "1-x"}}]}]},
+            {"results": [{"id": "a", "docs": [{"error": {"error": "forbidden"}}]}]},
+            {"rows": []},
+        ],
+    )
+    def test_an_answer_outside_the_contract_is_unexpected(
+        self, couch: FakeCouch, body: dict[str, object]
+    ) -> None:
+        couch.overrides[("POST", "/medic/_bulk_get")] = httpx.Response(200, json=body)
+        store = CouchDB3DocumentStore(http(couch), "medic", fetch=FetchMethod.BULK)
+        with pytest.raises(UnexpectedResponseError, match="_bulk_get"):
+            store.fetch([DocumentId("a")])
+
+    def test_bulk_fetch_is_retried_as_a_read(self, couch: FakeCouch) -> None:
+        couch.failures[("POST", "/medic/_bulk_get")] = [httpx.Response(503)]
+        recorder = RetryRecorder()
+        retrying = JsonHttp(
+            couch.client(),
+            retry=RetryPolicy(3, 5, 0),
+            retries=recorder,
+            sleep=lambda _: None,
+        )
+        store = CouchDB3DocumentStore(retrying, "medic", fetch=FetchMethod.BULK)
+        assert store.fetch([DocumentId("a")])[DocumentId("a")] is not None
+        assert len(recorder.drain()) == 1
+
+
+class TestNoFallbackWhileUnavailable:
+    """A server that is briefly unavailable has not refused the bulk endpoint."""
+
+    def test_fetch_keeps_bulk(self, couch: FakeCouch) -> None:
+        couch.failures[("POST", "/medic/_bulk_get")] = [httpx.Response(503)]
+        store = CouchDB3DocumentStore(http(couch), "medic")
+        with pytest.raises(UnexpectedResponseError, match="HTTP 503"):
+            store.fetch([DocumentId("a")])
+        assert store.fetch_method == "bulk"
+        assert store.fetch([DocumentId("a")])[DocumentId("a")] is not None
+
+    def test_presence_keeps_bulk(self, couch: FakeCouch) -> None:
+        couch.failures[("POST", "/medic/_all_docs")] = [httpx.ConnectError]
+        store = CouchDB3DocumentStore(http(couch), "medic")
+        with pytest.raises(UnexpectedResponseError):
+            store.presence([DocumentId("a")])
+        assert store.presence([DocumentId("a")]).method == "bulk"

@@ -23,6 +23,7 @@ class StopReason(StrEnum):
     NODE_MISSING = "node_missing"
     UNEXPECTED_RESPONSE = "unexpected_response"
     CANDIDATE_SOURCE_CHANGED = "candidate_source_changed"
+    BATCH_SIZE_OVER_SERVER_LIMIT = "batch_size_over_server_limit"
     RECORDS_UNAVAILABLE = "records_unavailable"
     ABANDONED = "abandoned"
 
