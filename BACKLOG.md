@@ -91,9 +91,23 @@ Deliberately left out, or unresolved.
   reported. Verify on a cluster with `n > 1` that index `purge_seq` and Nouveau
   `update_seq` can be compared with the database values, or adapt the
   comparison.
-- **Bulk fetch.** Documents are fetched one request each (`open_revs=all`),
-  concurrently. `_bulk_get` could fetch a batch in one request, if the CHT proxy
-  passes it through and it returns every leaf; not verified.
+- **Bulk fetch not tried on a real instance.** Revisions are fetched with
+  `POST /{db}/_bulk_get` without revisions, which CouchDB answers with every
+  leaf as `open_revs=all` does, and fall back to one request per document if
+  the proxy refuses it. Check the fetch method and the leaves on the first run
+  against an instance, and compare a few documents with `open_revs=all`.
+- **Purge limits through the CHT proxy.** Reading `_node/{node}/_config/purge`
+  needs a server administrator and has not been tried through the proxy; with
+  an ordinary account the limits are unknown and an oversized batch is refused
+  by the server with `purge_failed` instead of before the run.
+- **Purge history limit.** `_purged_infos_limit` of the database is not read;
+  a batch size close to it could force an index rebuild. Read it (where the
+  proxy allows) and refuse a batch size above a safe fraction of it.
+- **Retrying a purge.** A purge request is never retried, because a purge that
+  timed out may have been applied. A safe retry would first refetch the
+  documents of the batch and purge only what is still there; not done.
+- **Adaptive batch size.** Batch size and pause are configured; they could
+  follow measured catch-up time and response time within configured bounds.
 - **Tombstones.** Documents whose every leaf is deleted are skipped. An option
   to purge them could free more space.
 - **Compaction.** Not triggered by the tool. Could be offered as a separate,
@@ -177,6 +191,21 @@ Deliberately left out, or unresolved.
 - **Windows support.** The JSON Lines audit lock uses POSIX `flock`.
 - **CSV records spanning several lines** are not supported.
 - **Live integration tests** against a disposable CouchDB 3 and CHT in CI.
+- **Cause of the pilot's miscounted summary.** A run summary once counted 4
+  batches and 346 documents where 5 and 446 had been purged, after a batch
+  that ended with `index_catch_up_timeout`. Counts now come from the run itself
+  rather than from the batch records kept, and a record that cannot be written
+  is reported; the exact cause on the pilot was not reproduced.
+- **Fixed cost per batch on a distant database.** Every batch still writes its
+  record and outcomes and reads the next candidates in separate round trips
+  (about four). Grouping them further, or running the job in the database's
+  region, would save about one round trip each.
+- **Recognising a stuck Nouveau index.** An index that stays at one pending
+  change is reported only as `index_catch_up_timeout`; a dedicated stop reason,
+  naming the likely lost CouchDB-Nouveau exchange, would save diagnosis time.
+- **Excluding CHT's scheduled purge automatically.** The exclusion is
+  configured by hand; reading the app's purge schedule, or detecting the purge
+  in `_active_tasks`, would keep it right when the schedule changes.
 
 ## Project
 

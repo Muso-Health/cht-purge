@@ -133,6 +133,18 @@ class TestExclusions:
         assert holidays.at(paris(2026, 12, 23, 23)).closes_at == paris(2026, 12, 24)
         assert holidays.at(paris(2026, 12, 24, 23)).next_opens_at == paris(2026, 12, 27, 8)
 
+    def test_a_recurring_slot_runs_into_the_next_day(self) -> None:
+        always = Window("always", frozenset(Weekday), TimeRange(time(0), time(0)), DAY_PACE)
+        server_purge = RecurringExclusion(
+            frozenset({Weekday.SATURDAY}), TimeRange(time(22), time(14))
+        )
+        weekly = schedule(server_purge, windows=(always,))
+        assert weekly.at(paris(2026, 3, 7, 21, 59)).closes_at == paris(2026, 3, 7, 22)
+        assert not weekly.at(paris(2026, 3, 7, 23)).open
+        assert not weekly.at(paris(2026, 3, 8, 13, 59)).open
+        assert weekly.at(paris(2026, 3, 8, 10)).next_opens_at == paris(2026, 3, 8, 14)
+        assert weekly.at(paris(2026, 3, 8, 14)).open
+
     def test_date_range_order(self) -> None:
         with pytest.raises(ValueError, match="before"):
             DateRangeExclusion(date(2026, 12, 26), date(2026, 12, 24))

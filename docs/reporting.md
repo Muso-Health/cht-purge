@@ -51,8 +51,11 @@ estimate already accounts for the hours outside operating windows.
 batches.
 
 **report_batch_timing**: `time`, `mode`, `run_id`, `batch_number`, `partition`, `window_name`,
-`purged`, `total_seconds`, `fetch_seconds`, `purge_seconds`, `catch_up_seconds` (the slowest
-watched index), `other_seconds` (the rest: reading database info, health checks).
+`purged`, `total_seconds`, `fetch_seconds`, `purge_seconds`, `catch_up_seconds` (both index
+waits, before and after the purge), `health_seconds` (the snapshot after the batch),
+`state_seconds` (recording outcomes), `other_seconds` (the rest), `retries`. The parts add up to
+`total_seconds`. Batches recorded before these columns existed show the slowest index as
+catch-up and the remainder as other.
 
 **report_index_catch_up**: `time`, `mode`, `run_id`, `batch_number`, `index_label` (for example
 `view:medic` or `nouveau:medic/contacts`), `seconds`, `caught_up`.
@@ -65,7 +68,14 @@ read after each batch. Database size on disk is not recorded.
 
 **report_runs**: `run_id`, `mode` (`execute` or `dry_run`), `started_at`, `finished_at`,
 `duration_seconds` (up to now while running), `run_end` (`finished`, `stopped`, `alarm` or
-`running`), `stop_reason`, `stop_detail`, `alert`, `batches`, `purged`.
+`running`), `stop_reason`, `stop_detail`, `alert`, `batches` (every batch made, an alarm batch
+included), `purged`, `retries` (read requests retried after a transient failure), `wall_seconds`
+and its breakdown `fetch_seconds`, `purge_seconds`, `catch_up_seconds`, `pause_seconds`,
+`state_seconds` (every write and read of run state, batch records included), `health_seconds`
+(health checks before and after batches), `waiting_seconds` (sleeping until a window opens),
+`other_seconds`, which add up to `wall_seconds`; `documents_per_hour`, `batches_per_hour` (over
+the run's wall-clock time). The times are null for a run still open or recorded before they
+existed.
 
 **report_stops**: `time`, `run_id`, `mode`, `run_end`, `stop_reason`, `stop_detail`, `alert`.
 

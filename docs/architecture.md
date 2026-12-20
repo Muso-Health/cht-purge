@@ -35,10 +35,14 @@ PostgreSQL driver inside its adapter package.
 | Eligibility policy, rule, verdict | `eligibility` | Field equality, membership and date-before rules. A document is eligible when every rule holds for every live leaf. |
 | Batch size, selection, discard | `batch` | Which fetched documents are purged, and why each other candidate was discarded. |
 | Purge verification | `batch` | Compares what was requested with what the purge response confirms. |
+| Purge limits | `batch` | What the server accepts in one purge request (document ids, revisions), each possibly unknown; whether a batch size is refused, and how a request is cut into the fewest consecutive parts within the limits. |
 | Pace | `pace` | Batch size, pause between batches and fetch concurrency. |
 | Schedule, window, exclusion, window state | `schedule` | When batches may start and at what pace; the gate that decides, before each batch, to proceed, wait or stop. |
 | Database info, watched index, index state, index lag | `indexes` | What the database and each index report, and how far each index is behind. |
 | Catch-up policy | `indexes` | When an index counts as caught up, and when its backlog signals a full rebuild. |
+| Poll schedule | `indexes` | The waits between two observations of the indexes: short at first, growing by a factor up to a maximum, restarted at each wait. |
+| Retry policy, retry | `retry` | How a read request is tried again after a transient failure: attempts, first delay doubling, total wait; one retry as it happened. |
+| Phase, phase times, run timing | `timing` | Where the time of a batch or run went (fetch, purge, index catch-up, pause, state recording, health checks, waiting, other), with the remainder under other so the parts add up to the total; rates per hour. |
 | Health snapshot, thresholds | `health` | Cluster membership, node state, indexer tasks, application probes, and the limits that stop a run. |
 | Stop, stop reason | `stop` | Why a run ended. Normal ends: batch limit, candidates exhausted, window closed, maximum duration, operator interruption, nothing left within the partition limit. Every other reason is an alert, including records that became unavailable and a run found abandoned. |
 | Run end | `stop` | What a stop means to whoever started the run: finished (nothing left), stopped (a routine end; the next run resumes) or alarm. |
@@ -100,7 +104,17 @@ PostgreSQL driver inside its adapter package.
     6 and 12 hold for it; a reappeared document that no longer meets the rules
     is left alone. Findings are recorded before any repair, and a finding is
     closed at most once.
-18. A candidate file is loaded whole or not at all. A file already loaded, at
+18. Only read requests are retried, and only after a connection failure, a
+    timeout or HTTP 502, 503 or 504, within the retry policy. A purge request is
+    never retried. A failure that outlasts the retries is an alert, never a
+    reason to change the method used.
+19. A run does not start when a configured batch size exceeds a known server
+    limit on document ids per purge request. The tool never changes a server
+    setting.
+20. A run's batch and document counts include every batch that purged, whether
+    its record was written or not; the phases of a batch or run add up to its
+    duration.
+21. A candidate file is loaded whole or not at all. A file already loaded, at
     the same location with the same size and checksum, is never loaded again,
     so an import resumes after its last loaded file; a load repeated after a
     lost connection is recorded once. A file that would change the form or
@@ -113,7 +127,7 @@ PostgreSQL driver inside its adapter package.
 | Port | Responsibility | Adapters |
 |---|---|---|
 | `CandidateSource` | Hands out the next pending candidates of a target, one partition at a time, in partition order (the text order of the keys); keeps outcomes; reports progress; fingerprints its content. | `PostgresCandidateSource`, `CsvCandidateSource`, `InMemoryCandidateSource` |
-| `DocumentStore` | Database info, documents with every leaf revision (fetched with bounded concurrency), purge. | `CouchDB3DocumentStore`, `InMemoryDocumentStore` |
+| `DocumentStore` | Database info, documents with every leaf revision (fetched in bulk or one per request, with bounded concurrency), purge, and the purge limits of the server as far as they can be read. | `CouchDB3DocumentStore`, `InMemoryDocumentStore` |
 | `IndexMonitor` | Current state of each watched index, read without querying it. | `CouchDB3IndexMonitor`, `InMemoryIndexMonitor` |
 | `ClusterHealthProbe` | Membership, per-node state, running indexer tasks. | `CouchDB3ClusterHealth`, `InMemoryClusterHealth` |
 | `ApplicationHealthProbe` | Response time, error rate, sentinel backlog of the application. | `CHTApplicationHealth`, `InMemoryApplicationHealth` |
@@ -124,20 +138,24 @@ PostgreSQL driver inside its adapter package.
 | `CandidateFiles` | Lists the file at a location, or every file under a folder or prefix in name order, with size and checksum; reads a file's lines as they are consumed, decompressed. | `LocalCandidateFiles`, `CloudStorageCandidateFiles`, `InMemoryCandidateFiles` |
 | `CandidateLoader` | Records an import run and holds the list for it; recognises files already loaded; loads one file per transaction, reading it again from its start if the load is repeated; records the run's end and result. | `PostgresCandidateLoader`, `InMemoryCandidateLoader` |
 | `Clock` | Current time, monotonic time, sleeping. | `SystemClock`, `FakeClock` |
+| `RetryCounter` | Hands over the retries made since it was last asked, so each batch and run counts its own. | `RetryRecorder` |
 
 Together, the two health probes cover system health: one for the database
 cluster, one for the application in front of it. Each can change on its own.
 
 An adapter reports any response outside its contract by raising
-`UnexpectedResponseError`. The use cases turn it into a stop.
+`UnexpectedResponseError`. The use cases turn it into a stop. The HTTP adapters
+retry read requests after transient failures under the configured retry
+policy and report each retry to the `RetryCounter`; probes of several indexes,
+nodes or application paths are sent at once, within a fixed bound.
 
 ### Use cases
 
 | Use case | What it does |
 |---|---|
 | `PlanRun` | Starts a purge run numbered after the last recorded batch, refusing a changed candidate source; previews the next batch, or, under a partition limit, says that the next pending candidate lies beyond it. |
-| `ExecuteNextBatch` | Runs one batch on the candidates it is given, at the given pace, records their outcomes and appends the batch record. |
-| `RunUntilStopped` | Holds the target, closes runs left unfinished as abandoned, records the run, asks the schedule gate before each batch, checks health before the first batch and after every wait, runs batches with a pause between them until a stop, and records the stop. Unavailable records stop the run with `records_unavailable`; under a partition limit, a slice from a partition beyond it is not run and the run stops with `partition_limit_reached`. |
+| `ExecuteNextBatch` | Runs one batch on the candidates it is given, at the given pace, records their outcomes and appends the batch record with its duration, phases and retries. Reads the server's purge limits when asked and keeps every purge request within them. |
+| `RunUntilStopped` | Holds the target, closes runs left unfinished as abandoned, refuses to start with `batch_size_over_server_limit` when a configured batch size exceeds the server's purge limit, records the run, asks the schedule gate before each batch, checks health before the first batch and after every wait, runs batches with a pause between them until a stop, and records the stop. Unavailable records stop the run with `records_unavailable`; under a partition limit, a slice from a partition beyond it is not run and the run stops with `partition_limit_reached`. Times every phase of the run and records the run with its counts, retries and timing. |
 | `CheckHealth` | Read-only snapshot of cluster, application and index state against the thresholds. |
 | `ReportStatus` | Progress per partition, rate, estimated completion, current window, last alerts, last stop and, where verification records are kept, the last verification pass. |
 | `ImportCandidates` | Lists the files of a source, settles each file's format before loading anything, records an import run, skips empty files and files already loaded, loads the others in name order, and ends the run with its summary, or with the failure that stopped it. |

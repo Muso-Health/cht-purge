@@ -344,6 +344,44 @@ document, the method already tried on a real instance. An outage that outlasts
 the retries never causes the fallback. Set `fetch_revisions: per_document` to
 skip the attempt, or `bulk` to make a refusal stop the run.
 
+### Reading a run's times
+
+Each batch line ends with its total duration and its phases; the run summary
+gives the start, the end, the wall-clock time and how it was spent:
+
+```
+5 batch(es), 446 document(s) purged, 1 retries
+server purge limits: 100 document ids, 1000 revisions per request
+started 2026-03-07T09:00:00+00:00, ended 2026-03-07T09:03:32+00:00, wall-clock 3m32s
+time: fetch 20.1s (9%), purge 7.5s (4%), index catch-up 95.0s (45%), pause 40.0s (19%), state recording 3.0s (1%), health checks 46.0s (22%), other 0.4s (0%)
+rate: 7574 documents/h, 84.9 batches/h
+```
+
+The phases add up to the wall-clock time. *State recording* is every write
+and read of run state (outcomes, batch records, the next candidates); *health
+checks* are the checks before the first batch and after each batch; *other* is
+what no phase covers. The counts include every batch that purged documents,
+also a batch that ended in an alarm or whose record could not be written. The
+same figures are stored with the run (`report_runs`) and shown by `status`.
+
+**Transient failures.** Read requests (fetching revisions, index and health
+probes, database info, existence checks) are retried after a connection error,
+a timeout or HTTP 502, 503 or 504, with waits doubling from
+`instance.retries.first_delay_seconds`, at most `max_attempts` attempts and
+`max_wait_seconds` of waiting per request. Each retry is logged (a `retry`
+event in JSON) and counted in the batch line, the summary and the records. A
+failure that outlasts them stops the run with `unexpected_response`. A purge
+request is never retried: a purge that timed out may have been applied, and
+sending it again would make the server report it as not purged. Such a batch
+stops with `purge_failed`; the next run finds its documents gone and records
+them as absent.
+
+**Index catch-up polling.** While waiting for the indexes, the tool polls every
+watched index at once, first after `indexes.first_poll_interval_seconds` (0.5),
+then 1.5 times later each time (`poll_backoff`), never more than
+`poll_interval_seconds` (5) apart. A wait therefore ends soon after the indexes
+catch up, while a long catch-up is polled no more than every 5 seconds.
+
 ### Limiting a run to some partitions
 
 `--up-to-partition P` keeps `run` and `plan` within the partitions up to and
@@ -402,6 +440,27 @@ Two ways to run:
 
 `cht-purge status` shows whether a window is open, when it closes, or when the
 next one opens.
+
+### Keeping clear of CHT's scheduled purge
+
+CHT runs its own purge on the server on a schedule (the `purge` settings of the
+app, run by Sentinel), typically once a week at night. On a large instance it
+can occupy CouchDB for many hours: on one pilot instance it started on Saturday
+at 22:00 and kept the server busy for about 14 hours. Close the windows for
+that period, with a margin:
+
+```yaml
+schedule:
+  exclusions:
+    - days: [sat]
+      hours: "22:00-14:00"   # Saturday 22:00 to Sunday 14:00
+```
+
+The reasons: both purges together load the server twice, CHT's purge writes to
+the same databases and makes index catch-up slower and less predictable, and
+timings taken meanwhile mislead the tuning of batch size and pause. Find the
+schedule in the app settings (`purge.cron` or `purge.text_expression`) and its
+real duration in the Sentinel logs or `_active_tasks`, and exclude that.
 
 ## Choosing watched indexes
 
@@ -828,6 +887,35 @@ jq -c "$B"' | {batch: .batch_number, catch_up: [.catch_up[] | {index, seconds}]}
 ```
 
 Progress counts only `execute` records. Dry-run records are kept for reference.
+
+## What a first pilot can reveal
+
+A first pilot on a real instance tends to show problems of the instance rather
+than of the tool. Some seen in practice:
+
+- **A Nouveau index that never catches up, with one change pending.** After a
+  batch, a Nouveau index stays at one pending change (its `update_seq` one
+  behind) until the run stops with `index_catch_up_timeout`. CouchDB sent an
+  update to Nouveau and the exchange was lost; CouchDB then waits for its
+  Nouveau request timeout before trying again, and a CHT deployment may set
+  that timeout to one hour. Searches on that index wait too, so users notice.
+  Recognise it with `health`: the same index, the same single pending change,
+  no `_active_tasks` entry for it, for minutes. Lowering the Nouveau request
+  timeout in the CouchDB configuration turns the block into an error and a
+  retry within seconds.
+- **A proxy that marks database nodes down under load.** The proxy in front of
+  CouchDB (HAProxy in CHT deployments) may have no backend for a second or two
+  and answer HTTP 503. Read requests are retried; if it happens during a
+  purge, the batch stops with `purge_failed`. Frequent retries in the batch
+  lines mean the proxy's health checks are too strict for the load, or the
+  nodes are short of CPU.
+- **Database pods without resource requests.** On Kubernetes, CouchDB pods
+  with no CPU and memory requests compete with every other pod on the node, so
+  index catch-up and response times vary widely between batches. Give them
+  requests sized for their normal load before tuning batch size and pause.
+- **Timings taken while CHT's scheduled purge runs are not representative.**
+  See keeping clear of CHT's scheduled purge above, and discard the batches of
+  that period when tuning.
 
 ## Reacting to stop reasons
 

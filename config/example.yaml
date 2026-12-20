@@ -160,13 +160,18 @@ schedule:
       days: [sat, sun]
       hours: "00:00-00:00"
   # Exclusions override windows: a single date, an inclusive date range, or a
-  # recurring weekly slot.
+  # recurring weekly slot. A slot whose end is at or before its start runs into
+  # the next day.
   exclusions:
     - date: 2027-01-01
     - from: 2026-12-24
       to: 2026-12-26
-    - days: [sun]
-      hours: "01:00-03:00"
+    # Keep clear of CHT's own scheduled server-side purge: it occupies CouchDB
+    # for hours, timings taken meanwhile mislead, and both together load the
+    # server twice. Match its start and observed duration on your instance; this
+    # one starts on Saturday at 22:00 and lasts up to 16 hours.
+    - days: [sat]
+      hours: "22:00-14:00"
 
 indexes:
   # Design documents whose view index must catch up after each batch (bare
