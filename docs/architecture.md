@@ -331,8 +331,14 @@ match. The run end itself is in the `run_stopped` event and in the run record.
 
 ## Configuration
 
-One YAML file per target, validated at startup with every problem reported at
-once. Credentials, the database connection string and its password come from
+A YAML file holds one target, or several targets sharing everything but their
+own name, database, document id template, requirement, eligibility rules and
+watched indexes: one instance, candidate list, pace, schedule, thresholds and
+records. Each target of a file becomes the same configuration as if it had a
+file of its own; a command that works on a target names it (`--target`), while
+migrations and imports use only the shared part. The whole file is validated at
+startup, every target included, with every problem reported at once; a target
+may only require one listed before it. Credentials, the database connection string and its password come from
 environment variables named in the file. Nothing specific to an organisation, a
 deployment, a form or a date appears in code.
 
@@ -344,7 +350,7 @@ time:
 
 | Supplied at run time | How, on Cloud Run |
 |---|---|
-| Target configuration (windows included) | A Secret Manager secret mounted as a file, `/config/target.yaml`; each release pins the job to the version it uploaded. |
+| Target configuration (windows included) | A Secret Manager secret mounted as a file, `/config/target.yaml`; each release pins the job to the version it uploaded. One file, and so one job, serves every target it holds. |
 | CouchDB credentials, database password | Secret Manager secrets injected as the environment variables the configuration names. |
 | Database connection string | A plain environment variable pointing at the Cloud SQL Unix socket under `/cloudsql/`. |
 | Command and mode | The job's arguments: a dry run unless `--execute` and `--confirm-host` are both given. |

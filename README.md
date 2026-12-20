@@ -90,8 +90,8 @@ python3.12 -m venv .venv
    partition (for example the year) per candidate.
 2. Copy `config/example.yaml`, then set the instance, database, candidate list,
    eligibility rules, watched indexes and operating windows. Every key is
-   documented in the example; `config/example-related.yaml` shows a second
-   target for related documents.
+   documented in the example; `config/example-targets.yaml` shows one file
+   holding a second target for related documents, chosen with `--target`.
 3. Put the CouchDB credentials and the PostgreSQL connection string in the
    environment variables the configuration names (see `.env.example`).
 4. Prepare, check, look, then try:

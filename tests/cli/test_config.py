@@ -15,6 +15,7 @@ from cht_purge.cli.config import (
     PostgresqlConfig,
     VerificationConfig,
     load_config,
+    load_config_file,
     read_credentials,
     read_database_password,
     read_dsn,
@@ -34,7 +35,7 @@ from cht_purge.domain.schedule import (
 )
 from cht_purge.domain.targets import Target
 
-from .sample_config import config_data, write_config
+from .sample_config import config_data, several_targets_data, write_config
 
 EXAMPLE = Path(__file__).resolve().parents[2] / "config" / "example.yaml"
 
@@ -461,3 +462,103 @@ class TestVerificationSection:
         assert "verification.check_size: must be between 1 and 1000" in message
         assert "verification.presence_check: must be one of auto, bulk, per_document" in message
         assert "verification.extra: unknown key" in message
+
+
+class TestSeveralTargets:
+    def test_the_shipped_example_is_valid(self) -> None:
+        loaded = load_config_file(EXAMPLE.with_name("example-targets.yaml"))
+        assert loaded.names == ("document", "info")
+        assert loaded.select("info").settings.target.requires == "document"
+
+    def test_one_configuration_per_target_sharing_every_other_section(self, tmp_path: Path) -> None:
+        loaded = load_config_file(write_config(tmp_path, several_targets_data()))
+        assert loaded.names == ("document", "info")
+        document, info = loaded.configs
+        assert document.settings.target == Target(
+            "document", "medic", DocumentIdTemplate("{candidate_id}")
+        )
+        assert info.settings.target == Target(
+            "info", "medic-sentinel", DocumentIdTemplate("{candidate_id}-info"), "document"
+        )
+        assert info.settings.policy.rules == (FieldEquals("type", "info"),)
+        assert info.settings.indexes == (WatchedIndex.view("sentinel"),)
+        assert info.settings.catch_up_timeout_seconds == 30
+        assert document.settings.catch_up_timeout_seconds == 60
+        assert (document.name, info.name) == ("old-reports.document", "old-reports.info")
+        assert document.instance == info.instance
+        assert document.candidates == info.candidates
+        assert document.settings.pace == info.settings.pace
+        assert document.settings.health == info.settings.health
+
+    def test_a_target_is_chosen_by_name(self, tmp_path: Path) -> None:
+        path = write_config(tmp_path, several_targets_data())
+        assert load_config(path, "info").settings.database == "medic-sentinel"
+        assert load_config_file(path).select("document").settings.database == "medic"
+
+    def test_several_targets_need_a_choice(self, tmp_path: Path) -> None:
+        path = write_config(tmp_path, several_targets_data())
+        with pytest.raises(ConfigError, match=r"several targets \(document, info\).*--target"):
+            load_config(path)
+
+    def test_an_unknown_target_is_refused(self, tmp_path: Path) -> None:
+        path = write_config(tmp_path, several_targets_data())
+        with pytest.raises(ConfigError, match=r"no target 'other'.*document, info"):
+            load_config(path, "other")
+
+    def test_a_single_target_file_answers_to_its_own_name_only(self, tmp_path: Path) -> None:
+        path = write_config(tmp_path, config_data())
+        assert load_config_file(path).names == ("document",)
+        assert load_config(path, "document").settings.database == "medic"
+        with pytest.raises(ConfigError, match="no target 'info'"):
+            load_config(path, "info")
+
+    def test_every_target_is_checked_whichever_is_chosen(self, tmp_path: Path) -> None:
+        data = several_targets_data()
+        data["targets"][1]["database"] = ""
+        data["targets"][1]["eligibility"] = {"rules": []}
+        data["targets"][1]["extra"] = 1
+        path = write_config(tmp_path, data)
+        with pytest.raises(ConfigError) as raised:
+            load_config(path, "document")
+        message = str(raised.value)
+        assert "targets[1].database: must not be empty" in message
+        assert "targets[1].eligibility.rules" in message
+        assert "targets[1].extra: unknown key" in message
+
+    def test_targets_and_a_single_target_do_not_mix(self, tmp_path: Path) -> None:
+        data = several_targets_data()
+        data["target"] = {"database": "medic"}
+        data["eligibility"] = data["targets"][0]["eligibility"]
+        message = errors_of(tmp_path, data)
+        assert "target: not allowed with targets" in message
+        assert "eligibility: not allowed with targets" in message
+
+    @pytest.mark.parametrize(
+        ("change", "message"),
+        [
+            (
+                lambda t: t.__setitem__(1, {**t[1], "name": "document", "requires": None}),
+                "targets[1].name: name 'document' is used by targets[0]",
+            ),
+            (lambda t: t[1].__setitem__("requires", "absent"), "requires: no target 'absent'"),
+            (lambda t: t[1].__setitem__("requires", "info"), "target 'info' cannot require itself"),
+            (lambda t: t.clear(), "targets: at least one target is required"),
+        ],
+    )
+    def test_target_names_and_requirements_are_consistent(
+        self, tmp_path: Path, change: Any, message: str
+    ) -> None:
+        data = several_targets_data()
+        change(data["targets"])
+        assert message in errors_of_file(tmp_path, data)
+
+    def test_requirements_follow_the_order_of_the_file(self, tmp_path: Path) -> None:
+        data = several_targets_data()
+        data["targets"].reverse()
+        assert "targets[0].requires: 'document' must come before" in errors_of_file(tmp_path, data)
+
+
+def errors_of_file(tmp_path: Path, data: dict[str, Any]) -> str:
+    with pytest.raises(ConfigError) as caught:
+        load_config_file(write_config(tmp_path, data))
+    return str(caught.value)

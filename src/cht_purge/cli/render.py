@@ -21,24 +21,33 @@ from cht_purge.domain.schedule import WindowState
 from cht_purge.domain.stop import Stop
 from cht_purge.domain.verification import VerificationBatch, VerificationPass, VerificationScope
 
-from .config import Config
+from .config import Config, ConfigFile
 
 if TYPE_CHECKING:
     from cht_purge.adapters.postgresql import ReportingGrant
 
 
-def config_facts(config: Config) -> list[str]:
-    """Stable ``key=value`` lines, for scripts."""
-    instance = config.instance
-    target = config.settings.target
-    return [
+def config_facts(loaded: ConfigFile, chosen: Config | None) -> list[str]:
+    """Stable ``key=value`` lines, for scripts; target and database only for a chosen target."""
+    instance = loaded.configs[0].instance
+    facts = [
         "valid=true",
         f"instance={instance.name}",
         f"host={instance.hostname}",
         f"environment={instance.environment}",
-        f"target={target.name}",
-        f"database={target.database}",
     ]
+    if chosen is not None:
+        target = chosen.settings.target
+        facts += [f"target={target.name}", f"database={target.database}"]
+    return [*facts, f"targets={','.join(loaded.names)}"]
+
+
+def file_header(loaded: ConfigFile) -> str:
+    instance = loaded.configs[0].instance
+    return (
+        f"job {loaded.name} | instance {instance.name} ({instance.environment}) | "
+        f"host {instance.hostname} | targets {', '.join(loaded.names)}"
+    )
 
 
 def header(config: Config) -> str:

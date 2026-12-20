@@ -9,6 +9,7 @@ import pytest
 
 from cht_purge.cli.main import EXIT_ERROR, EXIT_OK
 from tests.adapters.fake_couch import FakeLeaf
+from tests.cli.sample_config import several_targets_data
 from tests.cli.test_main import ENV, Cli, eligible
 
 DSN_ENV = "PURGE_DATABASE_URL"
@@ -168,6 +169,24 @@ def test_related_documents_in_a_second_configuration(cli: Cli) -> None:
     cli.data = info_config
     assert cli(*args) == EXIT_OK
     assert "a-info" not in cli.couch.documents
+
+
+def test_related_documents_in_the_same_file(cli: Cli, schema: str) -> None:
+    cli.data = several_targets_data(postgresql={"dsn_env": DSN_ENV, "schema": schema})
+    cli.data["targets"][1]["database"] = "medic"
+    cli.data["targets"][1]["indexes"] = {"views": ["medic"]}
+    cli.data["targets"][1]["eligibility"] = {"rules": [{"field": "type", "equals": "data_record"}]}
+    ready(cli)
+    assert "targets document, info" in cli.output
+    cli.couch.documents["a-info"] = cli.couch.documents["a"]
+    args = ("run", "--execute", "--confirm-host", "cht.example.org", "--max-batches", "unlimited")
+    assert cli(*args, "--target", "info") == EXIT_ERROR
+    assert "requires target 'document'" in cli.output
+    assert cli(*args, "--target", "document") == EXIT_OK
+    assert cli(*args, "--target", "info") == EXIT_OK
+    assert "a-info" not in cli.couch.documents
+    assert cli("status", "--target", "info") == EXIT_OK
+    assert "target info" in cli.output
 
 
 def test_missing_connection_string(cli: Cli) -> None:

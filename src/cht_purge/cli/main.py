@@ -36,8 +36,9 @@ from . import composition, render
 from .config import (
     Config,
     ConfigError,
+    ConfigFile,
     PostgresqlCandidatesConfig,
-    load_config,
+    load_config_file,
     read_credentials,
 )
 from .output import LogFormat, Output, make_output
@@ -82,6 +83,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--config", required=True, type=Path, help="target configuration (YAML)")
+    common.add_argument(
+        "--target",
+        help="the target to work on, when the configuration holds several",
+    )
     common.add_argument(
         "--log-format",
         choices=[f.value for f in LogFormat],
@@ -199,14 +204,23 @@ def _verify_parser(commands: Any, common: argparse.ArgumentParser) -> None:
     )
 
 
+_ANY_TARGET = frozenset({"check-config", "migrate", "grant-reporting", "import-candidates"})
+"""Commands that only use what every target of a file shares."""
+
+
 @dataclass(frozen=True)
 class _Context:
     args: argparse.Namespace
-    config: Config
+    loaded: ConfigFile
+    chosen: Config | None
     environ: Mapping[str, str]
     transport: httpx.BaseTransport | None
     clock: Clock
     output: Output
+
+    @property
+    def config(self) -> Config:
+        return self.chosen or self.loaded.configs[0]
 
     def say(self, line: str) -> None:
         self.output.line(line)
@@ -224,10 +238,13 @@ def run_cli(
     args = _parser().parse_args(argv)
     output = make_output(LogFormat(args.log_format), out, err)
     try:
-        config = load_config(args.config)
-        context = _Context(args, config, environ, transport, clock or SystemClock(), output)
+        loaded = load_config_file(args.config)
+        chosen = None
+        if args.target is not None or args.command not in _ANY_TARGET or len(loaded.configs) == 1:
+            chosen = loaded.select(args.target)
+        context = _Context(args, loaded, chosen, environ, transport, clock or SystemClock(), output)
         if args.command != "check-config":
-            output.line(render.header(config))
+            output.line(render.header(chosen) if chosen else render.file_header(loaded))
         return _COMMANDS[args.command](context)
     except (
         ConfigError,
@@ -265,7 +282,7 @@ def _validate(context: _Context) -> int:
 
 
 def _check_config(context: _Context) -> int:
-    for line in render.config_facts(context.config):
+    for line in render.config_facts(context.loaded, context.chosen):
         context.say(line)
     return EXIT_OK
 

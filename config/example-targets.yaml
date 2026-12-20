@@ -1,0 +1,73 @@
+# Example configuration holding several targets: the documents themselves, then their
+# related documents in another database, on one candidate list. Every section other than
+# "targets" is shared and documented in config/example.yaml; only what differs is
+# commented here. Commands that work on one target take --target <name>; check-config,
+# migrate, grant-reporting and import-candidates work on the shared sections and need none.
+
+name: old-reports
+
+instance:
+  name: example-instance
+  environment: test
+  base_url: https://cht.example.org
+  credentials:
+    username_env: CHT_PURGE_USERNAME
+    password_env: CHT_PURGE_PASSWORD
+
+# Instead of target, eligibility and indexes: one entry per target, each with its own name,
+# database, document id template, eligibility rules and watched indexes. A target that
+# "requires" another must come after it.
+targets:
+  - name: document
+    database: medic
+    document_id_template: "{candidate_id}"
+    eligibility:
+      rules:
+        - field: type
+          equals: data_record
+        - field: form
+          in: [example_form_a, example_form_b]
+        - field: reported_date
+          before: "2020-01-01T00:00:00Z"
+          format: epoch_millis
+    indexes:
+      views:
+        - example-ddoc
+      nouveau:
+        - design_doc: example-ddoc
+          index: example_index
+      catch_up_timeout_seconds: 900
+
+  - name: info
+    database: medic-sentinel
+    document_id_template: "{candidate_id}-info"
+    # Processed only for candidates whose document the "document" target recorded as purged
+    # or absent.
+    requires: document
+    eligibility:
+      rules:
+        - field: type
+          equals: info
+    indexes:
+      views:
+        - example-sentinel-ddoc
+
+postgresql:
+  dsn_env: CHT_PURGE_DATABASE_URL
+  password_env: CHT_PURGE_DATABASE_PASSWORD
+  schema: cht_purge
+
+candidates:
+  type: postgresql
+  list: old-reports
+
+batch:
+  size: 100
+  pause_seconds: 10
+  fetch_concurrency: 4
+
+thresholds:
+  rebuild_pending_changes: 20000
+  max_response_time_ms: 3000
+  max_error_rate: 0.0
+  max_sentinel_backlog: 1000

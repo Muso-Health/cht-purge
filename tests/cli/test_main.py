@@ -11,7 +11,7 @@ import pytest
 from cht_purge.adapters.memory import FakeClock
 from cht_purge.cli.main import EXIT_ALERT, EXIT_ERROR, EXIT_OK, run_cli
 from tests.adapters.fake_couch import PASSWORD, USER, FakeCouch, FakeLeaf
-from tests.cli.sample_config import config_data, write_config
+from tests.cli.sample_config import config_data, several_targets_data, write_config
 
 ENV = {"PURGE_USER": USER, "PURGE_PASS": PASSWORD}
 JAN_2020_MS = int(datetime(2020, 1, 1, tzinfo=UTC).timestamp() * 1000)
@@ -270,6 +270,7 @@ class TestCheckConfig:
             "environment=test",
             "target=document",
             "database=medic",
+            "targets=document",
         ]
         assert cli.couch.requests == []
 
@@ -277,3 +278,41 @@ class TestCheckConfig:
         cli.data["batch"]["size"] = 500
         assert cli("check-config", environ={}) == EXIT_ERROR
         assert "batch.size" in cli.err.getvalue()
+
+
+class TestSeveralTargets:
+    @pytest.fixture
+    def several(self, cli: Cli) -> Cli:
+        cli.data = several_targets_data()
+        return cli
+
+    def test_check_config_lists_every_target(self, several: Cli) -> None:
+        assert several("check-config", environ={}) == EXIT_OK
+        assert several.out.getvalue().splitlines() == [
+            "valid=true",
+            "instance=example",
+            "host=cht.example.org",
+            "environment=test",
+            "targets=document,info",
+        ]
+
+    def test_check_config_of_one_target(self, several: Cli) -> None:
+        assert several("check-config", "--target", "info", environ={}) == EXIT_OK
+        lines = several.out.getvalue().splitlines()
+        assert "target=info" in lines
+        assert "database=medic-sentinel" in lines
+        assert lines[-1] == "targets=document,info"
+
+    @pytest.mark.parametrize("command", ["validate", "plan", "status", "health", "run", "verify"])
+    def test_commands_on_a_target_need_one(self, several: Cli, command: str) -> None:
+        assert several(command) == EXIT_ERROR
+        assert "several targets (document, info): choose one with --target" in several.output
+        assert several.couch.requests == []
+
+    def test_an_unknown_target_is_refused(self, several: Cli) -> None:
+        assert several("plan", "--target", "other") == EXIT_ERROR
+        assert "no target 'other'" in several.output
+
+    def test_a_single_target_file_accepts_its_own_name(self, cli: Cli) -> None:
+        assert cli("plan", "--target", "document") == EXIT_OK
+        assert cli("plan", "--target", "info") == EXIT_ERROR

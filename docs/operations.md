@@ -195,23 +195,38 @@ run it again: it resumes after the last loaded file. A failed execution
 ## Related documents
 
 Some documents have companions in another database, such as `<id>-info` in
-`medic-sentinel`. Purge them with a second configuration on the same list:
+`medic-sentinel`. Purge them with a second target on the same list. The
+simplest is one file holding both, with a `targets` list in place of
+`target`, `eligibility` and `indexes` (`config/example-targets.yaml`):
 
 ```yaml
-target:
-  name: info
-  database: medic-sentinel
-  document_id_template: "{candidate_id}-info"
-  requires: document
+targets:
+  - name: document
+    database: medic
+    eligibility: {rules: [...]}
+    indexes: {views: [medic]}
+  - name: info
+    database: medic-sentinel
+    document_id_template: "{candidate_id}-info"
+    requires: document
+    eligibility: {rules: [{field: type, equals: info}]}
+    indexes: {views: [sentinel]}
 ```
 
-with its own eligibility rules and watched indexes for that database. A
+Every other section is shared. Commands that work on a target take
+`--target document` or `--target info` (`validate`, `plan`, `status`,
+`health`, `run`, `verify`); `check-config`, `migrate`, `grant-reporting` and
+`import-candidates` work on the shared part and need none. A target may only
+require one listed before it. One file also means one Cloud Run job and one
+configuration secret for both targets (see `JOB_TARGET` below). A second file
+per target, as in `config/example-related.yaml`, works too, but on Cloud Run
+needs a second environment with its own database. A
 candidate's related document is processed only once its own document is
 recorded as purged or absent. If its own document was skipped, the related
 document is recorded as skipped with the reason
 `document skipped by target 'document'`, without being fetched. Run the `document` target first (its first run
 registers it); the `info` target can then follow, in a later run or in
-parallel. See `config/example-related.yaml`.
+parallel.
 
 ## Running a pilot
 
@@ -388,6 +403,8 @@ Before any call to Google Cloud, it refuses to start:
   `release.sh`);
 - if `CONFIRM_HOST` is set and differs from the host of the target
   configuration;
+- if the target configuration holds several targets and `JOB_TARGET` does not
+  name one of them (with a single target, `JOB_TARGET` may stay empty);
 - if another `config/*.env` names the same job, scheduler job, secret or
   database in the same project (`example*.env` files are ignored);
 - in a production environment (`PRODUCTION=true`), without `--image`;
@@ -402,14 +419,16 @@ It then checks that the secrets exist, and:
 2. uploads the target configuration as a new secret version;
 3. deploys the job by digest: one task, no retries, `TASK_TIMEOUT`, the Cloud
    SQL connection, secrets as environment variables and the configuration as a
-   file, and the run arguments (`PURGE_MODE`, `MAX_BATCHES`, `WHEN_CLOSED`);
+   file, and the run arguments (`PURGE_MODE`, `MAX_BATCHES`, `WHEN_CLOSED`,
+   and `--target JOB_TARGET` when set);
 4. writes the Cloud Scheduler job (`SCHEDULE`, `SCHEDULE_TIME_ZONE`) so that it
    never fires in another state than `SCHEDULER_STATE`: when `enabled`, it is
    created or updated, then resumed; when `paused`, an existing schedule is
    paused first and then updated, and a schedule that does not exist yet is not
    created at all (Cloud Scheduler cannot create one paused);
 5. applies the schema migrations (`migrate`);
-6. smoke checks with `validate` and `health`, both read-only;
+6. smoke checks with `validate` and `health`, both read-only, once per target
+   of the configuration;
 7. prints the deployed image digest and appends a line to `releases/<env>.log`
    (git-ignored): time, action, job, image digest, configuration version,
    purge mode and commit.

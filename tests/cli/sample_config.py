@@ -56,3 +56,29 @@ def write_config(directory: Path, data: dict[str, Any]) -> Path:
     path = directory / "purge.yaml"
     path.write_text(yaml.safe_dump(data), encoding="utf-8")
     return path
+
+
+def several_targets_data(**sections: Any) -> dict[str, Any]:
+    """A file holding a document target and a related-document target."""
+    data = config_data(**sections)
+    data["targets"] = [
+        {
+            "name": "document",
+            "database": "medic",
+            "eligibility": data.pop("eligibility"),
+            "indexes": data.pop("indexes"),
+        },
+        {
+            "name": "info",
+            "database": "medic-sentinel",
+            "document_id_template": "{candidate_id}-info",
+            "requires": "document",
+            "eligibility": {"rules": [{"field": "type", "equals": "info"}]},
+            "indexes": {"views": ["sentinel"], "catch_up_timeout_seconds": 30},
+        },
+    ]
+    del data["target"]
+    data["candidates"] = {"type": "postgresql", "list": "old-reports"}
+    data["postgresql"] = {"dsn_env": "PURGE_DATABASE_URL"}
+    data["audit"] = {"type": "postgresql"}
+    return data

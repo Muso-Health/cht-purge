@@ -17,6 +17,8 @@
 # Every constant comes from config/<env>.env (see config/example.env). The target configuration
 # is checked locally with `cht-purge check-config` before anything is sent (CHT_PURGE overrides
 # the command; default .venv/bin/cht-purge, then cht-purge on PATH).
+# A target configuration may hold several targets: JOB_TARGET then names the one the job's
+# own arguments (and so the schedule) run, and the smoke check covers every target.
 # IMAGE_TAG overrides the image tag (default: the current commit, which must be clean).
 set -euo pipefail
 
@@ -25,6 +27,7 @@ CONFIG_MOUNT=/config/target.yaml
 MAX_TASK_TIMEOUT_SECONDS=$((168 * 3600))
 
 DIGEST='sha256:[0-9a-f]{64}'
+OPTIONAL=(CONFIRM_HOST JOB_TARGET)
 
 REQUIRED=(
   PRODUCTION PROJECT_ID REGION
@@ -56,7 +59,7 @@ load_constants() {
     [[ "$line" =~ ^([A-Z][A-Z0-9_]*)=(.*)$ ]] || fail "$file:$number: expected KEY=value"
     key="${BASH_REMATCH[1]}"
     value="${BASH_REMATCH[2]}"
-    [[ " ${REQUIRED[*]} CONFIRM_HOST " == *" $key "* ]] || fail "$file:$number: unknown constant $key"
+    [[ " ${REQUIRED[*]} ${OPTIONAL[*]} " == *" $key "* ]] || fail "$file:$number: unknown constant $key"
     value="${value%"${value##*[![:space:]]}"}"
     printf -v "$key" '%s' "$value"
     export "${key?}"
@@ -122,15 +125,30 @@ image_tag() {
 job_args() {
   local args="run,--config,$CONFIG_MOUNT,--log-format,json"
   args+=",--max-batches,$MAX_BATCHES,--when-closed,$WHEN_CLOSED"
+  [[ -n "${JOB_TARGET:-}" ]] && args+=",--target,$JOB_TARGET"
   [[ "$PURGE_MODE" == execute ]] && args+=",--execute,--confirm-host,$CONFIRM_HOST"
   echo "$args"
 }
 
 execute_job() {
-  local command="$1"
-  step "smoke check: $command"
+  local command="$1" target="${2:-}" args="$1,--config,$CONFIG_MOUNT,--log-format,json"
+  [[ -n "$target" ]] && args+=",--target,$target"
+  step "smoke check: $command${target:+ ($target)}"
   gcloud run jobs execute "$JOB_NAME" --project "$PROJECT_ID" --region "$REGION" --wait \
-    --args="$command,--config,$CONFIG_MOUNT,--log-format,json"
+    --args="$args"
+}
+
+smoke_check() {
+  local target
+  if ((${#TARGETS[@]} == 1)); then
+    execute_job validate
+    execute_job health
+    return
+  fi
+  for target in "${TARGETS[@]}"; do
+    execute_job validate "$target"
+    execute_job health "$target"
+  done
 }
 
 usage() {
@@ -198,6 +216,24 @@ check_target_config() {
     fail "the target configuration $TARGET_CONFIG_FILE is invalid (see above)"
   CONFIG_HOST="$(sed -n 's/^host=//p' <<<"$facts")"
   [[ -n "$CONFIG_HOST" ]] || fail "no instance host in $TARGET_CONFIG_FILE"
+  IFS=, read -r -a TARGETS <<<"$(sed -n 's/^targets=//p' <<<"$facts")"
+  ((${#TARGETS[@]} > 0)) || fail "no target in $TARGET_CONFIG_FILE"
+}
+
+check_job_target() {
+  if [[ -z "${JOB_TARGET:-}" ]]; then
+    ((${#TARGETS[@]} == 1)) ||
+      fail "$TARGET_CONFIG_FILE holds several targets ($(join_by ', ' "${TARGETS[@]}")): set JOB_TARGET to the one the job runs"
+    return 0
+  fi
+  [[ " ${TARGETS[*]} " == *" $JOB_TARGET "* ]] ||
+    fail "JOB_TARGET $JOB_TARGET is not a target of $TARGET_CONFIG_FILE ($(join_by ', ' "${TARGETS[@]}"))"
+}
+
+join_by() {
+  local separator="$1" first="$2"
+  shift 2
+  printf '%s' "$first" "${@/#/$separator}"
 }
 
 check_confirmed_host() {
@@ -265,8 +301,7 @@ config_only() {
   step "pointing job $JOB_NAME at configuration version $CONFIG_VERSION"
   gcloud run jobs update "$JOB_NAME" --project "$PROJECT_ID" --region "$REGION" \
     --update-secrets "$CONFIG_MOUNT=$TARGET_CONFIG_SECRET:$CONFIG_VERSION"
-  execute_job validate
-  execute_job health
+  smoke_check
   step "published configuration version $CONFIG_VERSION to job $JOB_NAME"
   record_release config "$running"
 }
@@ -344,8 +379,7 @@ full_release() {
   gcloud run jobs execute "$JOB_NAME" --project "$PROJECT_ID" --region "$REGION" --wait \
     --args="migrate,--config,$CONFIG_MOUNT,--log-format,json"
 
-  execute_job validate
-  execute_job health
+  smoke_check
   step "released job $JOB_NAME ($PURGE_MODE)"
   record_release "$action" "$image"
 }
@@ -375,6 +409,7 @@ main() {
   check_constants
   check_shared_resources
   check_target_config
+  check_job_target
   check_confirmed_host
   [[ "$mode" == config ]] || check_image_option
   command -v gcloud >/dev/null || fail "gcloud is not installed"

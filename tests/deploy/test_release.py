@@ -615,3 +615,72 @@ class TestProductionExample:
         assert scheduler_steps(release) == []
         args = flag(release.call("run", "jobs", "deploy"), "--args")
         assert "--execute" not in args
+
+
+def deploy_args(release: Release) -> list[str]:
+    return flag(release.call("run", "jobs", "deploy"), "--args").split(",")
+
+
+def smoke_checks(release: Release) -> list[str]:
+    return [flag(c, "--args") for c in release.calls() if c[2] == "execute"]
+
+
+SEVERAL = "config/example-targets.yaml"
+SMOKE = ",--config,/config/target.yaml,--log-format,json"
+
+
+class TestSeveralTargets:
+    def test_the_job_target_is_required(self, release: Release) -> None:
+        release.write(constants(TARGET_CONFIG_FILE=SEVERAL))
+        result = release("test")
+        assert result.returncode != 0
+        assert "several targets (document, info): set JOB_TARGET" in result.stderr
+        assert release.calls() == []
+
+    @pytest.mark.parametrize("target_file", [SEVERAL, "config/example.yaml"])
+    def test_the_job_target_must_be_a_target_of_the_file(
+        self, release: Release, target_file: str
+    ) -> None:
+        release.write(constants(TARGET_CONFIG_FILE=target_file, JOB_TARGET="other"))
+        result = release("test")
+        assert result.returncode != 0
+        assert "JOB_TARGET other is not a target of" in result.stderr
+        assert release.calls() == []
+
+    def test_the_job_runs_its_target_and_every_target_is_smoke_checked(
+        self, release: Release
+    ) -> None:
+        release.write(constants(TARGET_CONFIG_FILE=SEVERAL, JOB_TARGET="info"))
+        result = release("test")
+        assert result.returncode == 0, result.stderr
+        args = deploy_args(release)
+        assert args[args.index("--target") + 1] == "info"
+        assert smoke_checks(release) == [
+            "migrate" + SMOKE,
+            "validate" + SMOKE + ",--target,document",
+            "health" + SMOKE + ",--target,document",
+            "validate" + SMOKE + ",--target,info",
+            "health" + SMOKE + ",--target,info",
+        ]
+
+    def test_a_configuration_update_smoke_checks_every_target(self, release: Release) -> None:
+        release.write(constants(TARGET_CONFIG_FILE=SEVERAL, JOB_TARGET="document"))
+        result = release("test", "--config-only")
+        assert result.returncode == 0, result.stderr
+        assert [a.split(",")[0] + a.split(",")[-1] for a in smoke_checks(release)] == [
+            "validatedocument",
+            "healthdocument",
+            "validateinfo",
+            "healthinfo",
+        ]
+
+    def test_a_single_target_needs_no_job_target(self, release: Release) -> None:
+        release.write(constants())
+        assert release("test").returncode == 0
+        assert "--target" not in deploy_args(release)
+        assert smoke_checks(release)[1:] == ["validate" + SMOKE, "health" + SMOKE]
+
+    def test_a_single_target_may_be_named(self, release: Release) -> None:
+        release.write(constants(JOB_TARGET="document"))
+        assert release("test").returncode == 0
+        assert deploy_args(release)[-2:] == ["--target", "document"]

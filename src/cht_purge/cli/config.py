@@ -1,4 +1,5 @@
-"""Loading and validation of one target's YAML configuration."""
+"""Loading and validation of a YAML target configuration: one target, or several sharing one
+instance, candidate list and pace."""
 
 from __future__ import annotations
 
@@ -148,6 +149,33 @@ class Config:
         return self.audit.directory / f"{self.instance.name}--{self.name}.jsonl"
 
 
+@dataclass(frozen=True)
+class ConfigFile:
+    """Every target of one configuration file, in file order."""
+
+    name: str
+    configs: tuple[Config, ...]
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return tuple(config.settings.target.name for config in self.configs)
+
+    def select(self, target: str | None = None) -> Config:
+        if target is None:
+            if len(self.configs) == 1:
+                return self.configs[0]
+            raise ConfigError(
+                f"this configuration holds several targets ({', '.join(self.names)}): "
+                "choose one with --target"
+            )
+        for config in self.configs:
+            if config.settings.target.name == target:
+                return config
+        raise ConfigError(
+            f"no target {target!r} in this configuration (targets: {', '.join(self.names)})"
+        )
+
+
 def read_credentials(instance: InstanceConfig, environ: Mapping[str, str]) -> tuple[str, str]:
     values = []
     for variable in (instance.credentials.username_env, instance.credentials.password_env):
@@ -178,7 +206,11 @@ def read_dsn(config: Config, environ: Mapping[str, str]) -> str:
     return value
 
 
-def load_config(path: Path) -> Config:
+def load_config(path: Path, target: str | None = None) -> Config:
+    return load_config_file(path).select(target)
+
+
+def load_config_file(path: Path) -> ConfigFile:
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as error:
@@ -187,7 +219,7 @@ def load_config(path: Path) -> Config:
         data = yaml.safe_load(text)
     except yaml.YAMLError as error:
         raise ConfigError(f"{path}: invalid YAML: {error}") from error
-    return parse_config(data, path.parent)
+    return parse_config_file(data, path.parent)
 
 
 _MISSING: Any = object()
@@ -404,14 +436,14 @@ def _rule(section: _Section) -> Rule | None:
     return rule
 
 
-def _policy(root: _Section) -> EligibilityPolicy | None:
-    section = root.section("eligibility")
+def _policy(owner: _Section) -> EligibilityPolicy | None:
+    section = owner.section("eligibility")
     rules = [_rule(item) for item in section.items("rules")]
     section.finish()
     built = tuple(rule for rule in rules if rule is not None)
     if len(built) != len(rules):
         return None
-    return _guard(root.errors, "eligibility.rules", lambda: EligibilityPolicy(built))
+    return _guard(owner.errors, section.where("rules"), lambda: EligibilityPolicy(built))
 
 
 def _indexes(section: _Section) -> tuple[WatchedIndex, ...]:
@@ -430,20 +462,20 @@ def _indexes(section: _Section) -> tuple[WatchedIndex, ...]:
             except ValueError as error:
                 section.errors.append(f"{item.path}: {error}")
     if not watched:
-        section.errors.append("indexes: watch at least one view design document or Nouveau index")
+        section.errors.append(
+            f"{section.path}: watch at least one view design document or Nouveau index"
+        )
     return tuple(watched)
 
 
-def _target(root: _Section) -> Target | None:
-    section = root.section("target")
-    name = section.text("name", "document", pattern=SAFE_NAME)
+def _target(section: _Section, default_name: str = _MISSING) -> Target | None:
+    name = section.text("name", default_name, pattern=SAFE_NAME)
     database = section.text("database")
     template = section.text("document_id_template", "{candidate_id}")
     requires = _optional_text(section, "requires")
-    section.finish()
     return _guard(
-        root.errors,
-        "target",
+        section.errors,
+        section.path,
         lambda: Target(name, database, DocumentIdTemplate(template), requires),
     )
 
@@ -647,8 +679,8 @@ class _IndexOptions:
     compare_purge_seq: bool
 
 
-def _index_options(root: _Section) -> _IndexOptions:
-    section = root.section("indexes")
+def _index_options(owner: _Section) -> _IndexOptions:
+    section = owner.section("indexes")
     options = _IndexOptions(
         indexes=_indexes(section),
         poll_interval_seconds=section.number("poll_interval_seconds", 5.0, positive=True),
@@ -700,19 +732,79 @@ def _fail(errors: list[str]) -> ConfigError:
     return ConfigError("invalid configuration:\n  " + "\n  ".join(errors))
 
 
+@dataclass(frozen=True)
+class _TargetParts:
+    """What differs from one target to the next: where, what is eligible, which indexes."""
+
+    path: str
+    target: Target | None
+    policy: EligibilityPolicy | None
+    indexes: _IndexOptions
+
+
+_TARGET_KEYS = ("target", "eligibility", "indexes")
+
+
+def _single_target(root: _Section) -> list[_TargetParts]:
+    section = root.section("target")
+    target = _target(section, "document")
+    section.finish()
+    return [_TargetParts("target", target, _policy(root), _index_options(root))]
+
+
+def _several_targets(root: _Section) -> list[_TargetParts]:
+    for key in _TARGET_KEYS:
+        if root.raw(key, None) is not None:
+            root.error(key, "not allowed with targets; give each target its own")
+    items = root.items("targets")
+    if not items:
+        root.error("targets", "at least one target is required")
+    parts: list[_TargetParts] = []
+    for item in items:
+        target = _target(item)
+        parts.append(_TargetParts(item.path, target, _policy(item), _index_options(item)))
+        item.finish()
+    _check_target_names(parts, root.errors)
+    return parts
+
+
+def _check_target_names(parts: list[_TargetParts], errors: list[str]) -> None:
+    every = {p.target.name for p in parts if p.target is not None}
+    seen: dict[str, str] = {}
+    for part in parts:
+        if part.target is None:
+            continue
+        name, requires = part.target.name, part.target.requires
+        if name in seen:
+            errors.append(f"{part.path}.name: name {name!r} is used by {seen[name]}")
+        if requires is not None and requires != name:
+            if requires not in every:
+                errors.append(f"{part.path}.requires: no target {requires!r} in this file")
+            elif requires not in seen:
+                errors.append(f"{part.path}.requires: {requires!r} must come before {name!r}")
+        seen.setdefault(name, part.path)
+
+
 def parse_config(data: object, base_dir: Path) -> Config:
+    return parse_config_file(data, base_dir).select()
+
+
+def parse_config_file(data: object, base_dir: Path) -> ConfigFile:
     errors: list[str] = []
     root = _Section(data, "", errors)
     name = root.text("name", pattern=SAFE_NAME)
     instance = _instance(root)
-    target = _target(root)
-    policy = _policy(root)
+    several = root.raw("targets", None) is not None
+    parts = _several_targets(root) if several else _single_target(root)
     candidates = _candidates(root, base_dir)
     pace = _pace(root.section("batch"), "batch")
     schedule = _schedule(root, pace)
-    if target is not None and target.requires is not None and candidates.kind == "csv":
-        errors.append("target.requires: needs a candidate source that keeps outcomes (postgresql)")
-    index_options = _index_options(root)
+    if candidates.kind == "csv":
+        errors.extend(
+            f"{part.path}.requires: needs a candidate source that keeps outcomes (postgresql)"
+            for part in parts
+            if part.target is not None and part.target.requires is not None
+        )
     thresholds = _thresholds(root)
     probes = _probes(root)
     verification = _verification(root)
@@ -721,51 +813,66 @@ def parse_config(data: object, base_dir: Path) -> Config:
     if postgresql is None and candidates.kind == "postgresql":
         errors.append("postgresql: required with postgresql candidates")
     root.finish()
+    settings = [_settings(part, pace, thresholds, schedule, errors) for part in parts]
+    if errors or pace is None or thresholds is None:
+        raise _fail(errors)
+    configs: list[Config] = []
+    for built in settings:
+        if built is None:
+            raise _fail(errors)
+        configs.append(
+            Config(
+                name=f"{name}.{built.target.name}" if several else name,
+                instance=instance,
+                settings=built,
+                candidates=candidates,
+                probes=probes,
+                audit=audit,
+                postgresql=postgresql,
+                verification=verification,
+            )
+        )
+    return ConfigFile(name, tuple(configs))
+
+
+def _settings(
+    part: _TargetParts,
+    pace: Pace | None,
+    thresholds: HealthThresholds | None,
+    schedule: _ScheduleOptions,
+    errors: list[str],
+) -> PurgeSettings | None:
+    options = part.indexes
+    index_path = "indexes" if part.path == "target" else f"{part.path}.indexes"
     catch_up = _guard(
         errors,
-        "indexes",
+        index_path,
         partial(
             CatchUpPolicy,
-            index_options.tolerance,
-            index_options.compare_purge_seq,
+            options.tolerance,
+            options.compare_purge_seq,
             thresholds.rebuild_pending_changes if thresholds else 1,
         ),
     )
-    if (
-        errors
-        or target is None
-        or policy is None
-        or pace is None
-        or thresholds is None
-        or catch_up is None
-    ):
-        raise _fail(errors)
-    settings = _guard(
+    target, policy = part.target, part.policy
+    if target is None or policy is None or pace is None or thresholds is None:
+        return None
+    if catch_up is None:
+        return None
+    return _guard(
         errors,
-        "configuration",
+        "configuration" if part.path == "target" else part.path,
         partial(
             PurgeSettings,
             target=target,
             policy=policy,
             pace=pace,
-            indexes=index_options.indexes,
+            indexes=options.indexes,
             catch_up=catch_up,
-            poll_interval_seconds=index_options.poll_interval_seconds,
-            catch_up_timeout_seconds=index_options.catch_up_timeout_seconds,
+            poll_interval_seconds=options.poll_interval_seconds,
+            catch_up_timeout_seconds=options.catch_up_timeout_seconds,
             health=thresholds,
             schedule=schedule.schedule,
             max_run_seconds=schedule.max_run_seconds,
         ),
-    )
-    if settings is None:
-        raise _fail(errors)
-    return Config(
-        name=name,
-        instance=instance,
-        settings=settings,
-        candidates=candidates,
-        probes=probes,
-        audit=audit,
-        postgresql=postgresql,
-        verification=verification,
     )

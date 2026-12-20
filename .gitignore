@@ -5,6 +5,10 @@
 !config/example*.env
 analyse/ML/
 
+# Real target configurations name a deployment; only the examples are shared
+config/*.yaml
+!config/example*.yaml
+
 # Release records written by release.sh
 releases/
 
