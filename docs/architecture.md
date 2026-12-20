@@ -28,6 +28,7 @@ PostgreSQL driver inside its adapter package.
 | Candidate id, document id, revision | `identifiers` | A candidate id comes from the candidate source. A `DocumentIdTemplate` maps it to the id of the document to purge. |
 | Sequence number | `identifiers` | A CouchDB sequence, integer or `<number>-<opaque>`; only the number is compared. |
 | Candidate, candidate slice, cursor | `candidates` | A candidate with its partition, form and the outcome of its prerequisite; the candidates of one batch, all from one partition; where the next slice starts. |
+| Partition order, partition limit | `candidates` | Partitions follow the text order of their keys. A partition limit admits the partitions up to and including one key. |
 | Target | `targets` | One database and document id template purged for every candidate, with an optional prerequisite target. |
 | Outcome, outcome status | `outcomes` | What happened to a candidate for a target: purged, absent or skipped, with the reason, run, batch and time. A candidate without an outcome is pending. |
 | Stored document, leaf | `documents` | A document as fetched: every leaf revision, conflicts and deleted leaves included. |
@@ -39,7 +40,7 @@ PostgreSQL driver inside its adapter package.
 | Database info, watched index, index state, index lag | `indexes` | What the database and each index report, and how far each index is behind. |
 | Catch-up policy | `indexes` | When an index counts as caught up, and when its backlog signals a full rebuild. |
 | Health snapshot, thresholds | `health` | Cluster membership, node state, indexer tasks, application probes, and the limits that stop a run. |
-| Stop, stop reason | `stop` | Why a run ended. Normal ends: batch limit, candidates exhausted, window closed, maximum duration, operator interruption. Every other reason is an alert, including records that became unavailable and a run found abandoned. |
+| Stop, stop reason | `stop` | Why a run ended. Normal ends: batch limit, candidates exhausted, window closed, maximum duration, operator interruption, nothing left within the partition limit. Every other reason is an alert, including records that became unavailable and a run found abandoned. |
 | Run end | `stop` | What a stop means to whoever started the run: finished (nothing left), stopped (a routine end; the next run resumes) or alarm. |
 | Batch record, run record | `audit` | The record of one batch, and of one run with its stop reason. |
 | Purge run, checkpoint | `run` | The run aggregate: batch numbering, the in-run cursor, the batch limit and the stop. The checkpoint derives the consumed offsets of a source without state from its records. |
@@ -109,7 +110,7 @@ PostgreSQL driver inside its adapter package.
 
 | Port | Responsibility | Adapters |
 |---|---|---|
-| `CandidateSource` | Hands out the next pending candidates of a target, one partition at a time, in partition order; keeps outcomes; reports progress; fingerprints its content. | `PostgresCandidateSource`, `CsvCandidateSource`, `InMemoryCandidateSource` |
+| `CandidateSource` | Hands out the next pending candidates of a target, one partition at a time, in partition order (the text order of the keys); keeps outcomes; reports progress; fingerprints its content. | `PostgresCandidateSource`, `CsvCandidateSource`, `InMemoryCandidateSource` |
 | `DocumentStore` | Database info, documents with every leaf revision (fetched with bounded concurrency), purge. | `CouchDB3DocumentStore`, `InMemoryDocumentStore` |
 | `IndexMonitor` | Current state of each watched index, read without querying it. | `CouchDB3IndexMonitor`, `InMemoryIndexMonitor` |
 | `ClusterHealthProbe` | Membership, per-node state, running indexer tasks. | `CouchDB3ClusterHealth`, `InMemoryClusterHealth` |
@@ -132,9 +133,9 @@ An adapter reports any response outside its contract by raising
 
 | Use case | What it does |
 |---|---|
-| `PlanRun` | Starts a purge run numbered after the last recorded batch, refusing a changed candidate source; previews the next batch. |
+| `PlanRun` | Starts a purge run numbered after the last recorded batch, refusing a changed candidate source; previews the next batch, or, under a partition limit, says that the next pending candidate lies beyond it. |
 | `ExecuteNextBatch` | Runs one batch on the candidates it is given, at the given pace, records their outcomes and appends the batch record. |
-| `RunUntilStopped` | Holds the target, closes runs left unfinished as abandoned, records the run, asks the schedule gate before each batch, checks health before the first batch and after every wait, runs batches with a pause between them until a stop, and records the stop. Unavailable records stop the run with `records_unavailable`. |
+| `RunUntilStopped` | Holds the target, closes runs left unfinished as abandoned, records the run, asks the schedule gate before each batch, checks health before the first batch and after every wait, runs batches with a pause between them until a stop, and records the stop. Unavailable records stop the run with `records_unavailable`; under a partition limit, a slice from a partition beyond it is not run and the run stops with `partition_limit_reached`. |
 | `CheckHealth` | Read-only snapshot of cluster, application and index state against the thresholds. |
 | `ReportStatus` | Progress per partition, rate, estimated completion, current window, last alerts, last stop and, where verification records are kept, the last verification pass. |
 | `ImportCandidates` | Lists the files of a source, settles each file's format before loading anything, records an import run, skips empty files and files already loaded, loads the others in name order, and ends the run with its summary, or with the failure that stopped it. |
@@ -253,9 +254,13 @@ that the schema is at the version the tool expects.
 - **One run per target** is a session-level advisory lock, released by the
   database when the session ends, however the process ends.
 - **Loading a file** streams its parsed candidates with `COPY` into a staging
-  table, refuses contradictory duplicates and any change to a known candidate,
-  then inserts only new candidates, updates the counters and records the file
-  and its counts per partition, all in one transaction. A new candidate that
+  table and refuses contradictory duplicates. It then inserts the candidates
+  (`ON CONFLICT DO NOTHING`), compares only the rows the insert left alone with
+  the known candidate, one primary-key probe each, and refuses any change;
+  counters, the frontier and the counts per partition come from the rows just
+  inserted. All of it is one transaction, and no statement reads the candidate
+  table beyond the file's own rows, so a file costs time and temporary space
+  in proportion to itself. A new candidate that
   sorts before a target's frontier moves the frontier back. An import run holds
   a session-level advisory lock on its list.
 - The source fingerprint is the list name: adding candidates to a list is

@@ -10,17 +10,22 @@ Deliberately left out, or unresolved.
 - Other sources as needed. Each one is a new adapter, selected by
   `candidates.type`.
 - **Explicit partition order.** Partitions are processed in ascending text
-  order in PostgreSQL. An explicit order column would allow any naming.
+  order, and `--up-to-partition` follows it. An explicit order column would
+  allow any naming.
+- **A partition range.** `--up-to-partition` limits a run from the start of the
+  list; there is no lower bound, nor a list of chosen partitions as `verify`
+  has.
 - **Import formats.** `import-candidates` reads CSV and JSON Lines, optionally
   gzip-compressed. Parquet and Avro would be new readers in the domain's
   candidate file parsing (with a dependency each).
 - **Other object stores.** Only local files and Cloud Storage; S3 or Azure Blob
   Storage would be new `CandidateFiles` adapters chosen by location.
   Requester-pays buckets are not supported.
-- **Import throughput.** About 14,000 rows per second measured on a laptop
-  container; the time goes to inserting into the candidate table, its indexes
-  and its foreign key checks. A first load of a very large list could load
-  without them and build them afterwards.
+- **Import throughput.** A file costs its own rows, but each new candidate is
+  an insertion at a random place in two indexes, so once they outgrow the
+  database server's memory the import is bound by random disk reads. A first
+  load of a very large list could load without indexes and foreign keys and
+  build them afterwards.
 - **Moved exports are loaded again.** Files are recognised by location, size
   and checksum; the same export copied to another prefix is read again (its
   candidates count as already known, nothing changes).
@@ -146,6 +151,12 @@ Deliberately left out, or unresolved.
 - **Purge-time scopes.** Read in index order of (partition, candidate id) with
   the period as a filter. An index on the purge time would make narrow periods
   cheaper, at the cost of a larger outcome table.
+- **Small samples of a large scope.** A sample is a hash filter applied while
+  the outcome index is read, so a pass reads every purged candidate of its
+  scope once, whatever the sample size: with 3 million outcomes, a batch of a
+  1000-candidate sample read about 27,000 blocks (0.5 s), with no temporary
+  space. A stored random key with its own index would make a sample cost its
+  own size.
 - **Which device sent a document back.** The revision found is recorded, not
   the device or user that uploaded it. Looking it up (from the document's
   history or CHT's audit) would help purge at the source.
@@ -159,10 +170,6 @@ Deliberately left out, or unresolved.
 
 ## Operation
 
-- **Limiting a run to chosen partitions.** A run takes the earliest pending
-  partition first; a pilot over chosen years relies on that order, checked
-  with `plan`. A `--partition` option for `run`, as `verify` has, would make
-  the scope explicit.
 - **Windows across several time zones.** A schedule has a single time zone.
 - **Daylight-saving gaps.** A window boundary inside a skipped or repeated
   local hour follows Python's `zoneinfo` resolution; avoid such boundaries.
@@ -173,6 +180,10 @@ Deliberately left out, or unresolved.
 
 ## Project
 
+- **Deployment-specific runbook.** `docs/runbooks/test-environment.md` names
+  one organisation's project, Cloud SQL instance, CHT host and candidate
+  bucket in a tracked file. Replace them by placeholders, or move the runbook
+  out of the repository, before it is published.
 - **Copyright notice.** Confirm the exact legal name of the copyright holder
   for `NOTICE`, `CITATION.cff` and `pyproject.toml`.
 - Publish the package and add the repository URL to `CITATION.cff` and

@@ -112,6 +112,13 @@ optionally `form`, in any order.
   candidates already known are counted as such.
 - **One import at a time per list.** A second import of the same list is
   refused while one runs.
+- **A file costs its own rows, not the list.** The rows of a file are
+  inserted first; only those the insert left alone, already known, are
+  compared with the stored candidate, one primary-key lookup each. Partition
+  sizes and counts come from the rows just inserted. No statement sorts or
+  hashes the candidate table, so the import runs within a small
+  `temp_file_limit` (about 1 GB on shared Cloud SQL instances) and `work_mem`,
+  whatever the size of the list.
 - **Expected total.** `--expected-total ROWS` compares ROWS with the rows of
   every non-empty file of the source, those loaded by earlier imports
   included: for example the `COUNT(*)` of the query that produced the export.
@@ -148,11 +155,28 @@ FROM candidate_import i JOIN candidate_import_partition p ON p.import_id = i.id
 WHERE i.run_id = 12 ORDER BY i.source, p.partition;
 ```
 
-Memory use does not depend on the size of the files. Measured on a laptop with
-PostgreSQL 16 in a container, 2 million JSON Lines rows in 4 files loaded in
-about 2.5 minutes, with 50 MB of memory; most of the time goes to inserting
-into the candidate table and checking its foreign keys. About 25 million rows
-take some 30 minutes at that pace, usually less on a database server.
+Memory use does not depend on the size of the files. Time per row grows only
+as the candidate table's indexes outgrow the database server's memory: each
+new candidate is one insertion at a random place in two indexes. Measured with
+files of 150,000 JSON Lines rows on PostgreSQL 14 in a container:
+
+| Candidates already stored | Database container | Rows per second |
+|---|---|---|
+| none | unconstrained laptop | about 25,000 |
+| 5 million | unconstrained laptop | 16,000 to 18,500 |
+| 5 million | 1 CPU, 1 GB of memory | 5,200 to 7,300 |
+
+A database server with little memory, a slow disk or a distant client is
+slower. A long import can be stopped and run again at any time; it resumes
+after the last loaded file.
+
+#### After a failed file
+
+A file that fails leaves nothing behind: its transaction is rolled back, with
+its staging table and temporary files. The import run is recorded with result
+`failed` and the error. Running the same command again skips the files already
+loaded, recognised by location, size and checksum, and loads the failed file
+from its first row. No migration or clean-up is needed.
 
 ### From a workstation
 
@@ -257,6 +281,28 @@ handful of batches, and only then at larger scale.
    not notice.
 7. **Steady state.** Configure operating windows (below), then run with
    `--max-batches unlimited` and follow with `cht-purge status`.
+
+### Limiting a run to some partitions
+
+`--up-to-partition P` keeps `run` and `plan` within the partitions up to and
+including `P`, in partition order: the text order of the partition keys, the
+order in which candidates are handed out. For years, `--up-to-partition 2016`
+covers every year before 2017. Give the key exactly as the partitions are
+named: with monthly keys such as `2016-01`, the limit `2016` admits no month of
+2016, and `2016-12` admits them all.
+
+```sh
+cht-purge plan --config target.yaml --up-to-partition 2016
+cht-purge run  --config target.yaml --up-to-partition 2016 --max-batches unlimited
+```
+
+`plan` shows the next batch within the limit, or `nothing left to purge up to
+partition 2016: the next pending candidate is in partition 2017`. A run never
+starts a batch in a partition beyond the limit: when nothing is left within it,
+the run stops with `partition_limit_reached`, a normal end (exit code `0`, run
+end `stopped`). A run that has nothing left at all stops with
+`candidates_exhausted`, as without a limit. The scheduled job takes the same
+limit from the constant `UP_TO_PARTITION`.
 
 `Ctrl+C` is safe at any time: the run is recorded as `interrupted`. A batch
 interrupted before its outcomes were recorded is redone by the next run;
@@ -422,7 +468,7 @@ It then checks that the secrets exist, and:
 3. deploys the job by digest: one task, no retries, `TASK_TIMEOUT`, the Cloud
    SQL connection, secrets as environment variables and the configuration as a
    file, and the run arguments (`PURGE_MODE`, `MAX_BATCHES`, `WHEN_CLOSED`,
-   and `--target JOB_TARGET` when set);
+   `--target JOB_TARGET` and `--up-to-partition UP_TO_PARTITION` when set);
 4. writes the Cloud Scheduler job (`SCHEDULE`, `SCHEDULE_TIME_ZONE`) so that it
    never fires in another state than `SCHEDULER_STATE`: when `enabled`, it is
    created or updated, then resumed; when `paused`, an existing schedule is
@@ -450,15 +496,18 @@ configuration. To change them, edit the YAML named by `TARGET_CONFIG_FILE` and:
 
 It validates the file locally, checks the confirmed host against it, uploads it
 as a new version of `TARGET_CONFIG_SECRET`, points the existing job at that
-version (`gcloud run jobs update --update-secrets`), and runs the `validate`
-and `health` smoke check. Nothing is built or redeployed, and the schedule, the
-image and the run arguments stay as they are. The job must already exist. The
+version (`gcloud run jobs update --update-secrets`), refreshes the job's run
+arguments from the constants (`PURGE_MODE`, `MAX_BATCHES`, `WHEN_CLOSED`,
+`JOB_TARGET`, `UP_TO_PARTITION`), and runs the `validate` and `health` smoke
+check. Nothing is built or redeployed, and the schedule and the image stay as
+they are. The job must already exist. The
 change applies from the next execution; a run in progress keeps the
 configuration it started with. The record in `releases/<env>.log` names the
 image the job is running.
 
-Changes to `config/<env>.env` itself (mode, batches, schedule, resources) need
-a full release.
+So moving a limited job on to the next partitions is a change of
+`UP_TO_PARTITION` and a configuration-only release. Other changes to
+`config/<env>.env` (schedule, resources, image settings) need a full release.
 
 ### Promoting an image from test to production
 
@@ -539,7 +588,7 @@ gcloud logging read --project $P --freshness 1d \
 | Exit code | Execution | Meaning | Run end (`run_stopped` event, `run.run_end`) |
 |---|---|---|---|
 | `0` | Succeeded | Nothing left to purge for the target. | `finished` |
-| `0` | Succeeded | Clean stop: batch limit, window closed, maximum duration. The next run resumes. | `stopped` |
+| `0` | Succeeded | Clean stop: batch limit, window closed, maximum duration, nothing left within the partition limit. The next run resumes. | `stopped` |
 | `2` | Failed | Alarm: the run stopped on an alert (see the stop reasons below), or `health` found a problem. | `alarm` |
 | `1` | Failed | Error: invalid configuration or arguments, missing credentials, records unreachable at start. No batch ran. | none |
 | `130` | Failed | Interrupted by an operator (`Ctrl+C`); not raised on Cloud Run. | `stopped` |
@@ -727,6 +776,7 @@ Progress counts only `execute` records. Dry-run records are kept for reference.
 | `window_closed` | Normal end: no operating window is open. | Nothing. The next scheduled run, or `--when-closed wait`, continues. |
 | `max_duration_reached` | Normal end: the run reached `max_run_minutes`. | Nothing. |
 | `interrupted` | Normal end: the operator pressed `Ctrl+C`. | Rerun to continue. |
+| `partition_limit_reached` | Normal end: nothing is pending up to the partition given with `--up-to-partition` (or `UP_TO_PARTITION`); the detail names the partition of the next pending candidate. | Check the partitions with `status`. To go on, raise the limit, or drop it. |
 | `purge_failed` | `_purge` returned an error or no usable response. Nothing in the batch is counted as done. | Read `purge.detail`. Check CouchDB logs and health. Rerun once understood: purged documents will show as missing, the rest are retried. |
 | `partial_purge` | Some requested revisions were not confirmed. | Usually a document changed between fetch and purge, so the revision sent was no longer a leaf. Rerun: the document is fetched again and rechecked. If it repeats for the same ids, inspect them. |
 | `index_catch_up_timeout` | A watched index did not catch up in time, before or after a purge. | Check `_active_tasks` and the index with `health`. Wait until it catches up. Raise `catch_up_timeout_seconds` only if catching up is slow but steady; lower `batch.size` or raise `pause_seconds` otherwise. If normal traffic keeps a few changes pending, set `caught_up_tolerance` slightly above that. |

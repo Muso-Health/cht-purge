@@ -2,8 +2,9 @@
 
 This runbook deploys the tool to the `test` environment of project `musohealth`
 and runs the first pilot on the CHT test instance
-`https://cht.mali.test.musohealth.app`: one dry-run batch and then one real batch
-for each target, a verification sample, and a progress check.
+`https://cht.mali.test.musohealth.app`, over every year before 2017: for each
+target a dry run, one real batch, ten more, then the rest of those years, and
+afterwards a verification sample and a progress check.
 
 Every command is complete. Run them in order, from the root of this repository,
 in a bash shell. Each one is marked:
@@ -33,9 +34,15 @@ in a bash shell. Each one is marked:
 | `info` | `medic-sentinel` | `<id>-info` | `type` is `info`, and the candidate's `document` outcome is purged or absent | view `sentinel` |
 
 Pace: batches of 100, a 10 s pause, 8 documents fetched in parallel. No operating
-window. Default thresholds. The job's own arguments run one dry-run batch of
-`document` (`PURGE_MODE=dry-run`, `MAX_BATCHES=1`, `WHEN_CLOSED=stop`); every
-other command below passes its own arguments, for that execution only.
+window. Default thresholds, except the Sentinel backlog: a run of either target
+stops above 1000. The job's own arguments run one dry-run batch of `document`
+within the years up to 2016 (`PURGE_MODE=dry-run`, `MAX_BATCHES=1`,
+`WHEN_CLOSED=stop`, `UP_TO_PARTITION=2016`); every other command below passes
+its own arguments, for that execution only.
+
+Every pilot command below carries `--up-to-partition,2016`. Partitions are the
+`reported_year` values, in text order, so the limit admits every year up to and
+including 2016, and no batch ever starts in 2017 or later.
 
 ## 0. Before you start
 
@@ -224,7 +231,9 @@ nothing more.
    read-only.
 
 It ends with `deployed image …@sha256:…` and appends that line to
-`releases/test.log`. If a smoke check fails, the release stops there with the
+`releases/test.log`. If the environment already exists, the same command upgrades it: new image,
+new configuration version, refreshed job arguments, pending migrations, smoke
+check. If a smoke check fails, the release stops there with the
 job already deployed. Run `job_output` to read why, fix the cause, and run
 `./release.sh test` again.
 
@@ -261,49 +270,59 @@ gcloud run jobs execute cht-purge-test --project musohealth --region europe-west
 ```
 **Changes the database**: loads every file under the prefix into the list
 `home-visit`, one file per transaction. Empty files are skipped and counted.
-Allow an hour or more; the task timeout is 6 hours. If the execution stops
-early (timeout, lost terminal, error), run the same command again: files
-already loaded are skipped. It fails if the rows read differ from 25534416.
+Files already loaded by an earlier import, recognised by location, size and
+checksum, are skipped: after an import that failed or timed out, this same
+command resumes with the first file not loaded. A file that failed left nothing
+behind and is loaded from its first row. Each file costs time in proportion to
+its own rows, whatever the list already holds. If the execution stops early
+(task timeout of 6 hours, lost terminal), run the same command again. It fails
+if the rows of all files differ from 25534416.
 
 ```sh
 job_output
 ```
-**Reads**: one line per file, then the summary: files listed, loaded, already
-loaded and empty, rows per partition and in total, and
-`expected total 25534416: matches`.
+**Reads**: one line per file (`already loaded` for those skipped), then the
+summary: files listed, loaded now, already loaded and empty, rows per partition
+and in total over every file, and `expected total 25534416: matches`.
+
+To follow a long import from another terminal, without waiting for the
+execution to end:
+
+```sh
+gcloud logging read --project musohealth --freshness 1h --order desc --limit 3 \
+  'resource.type="cloud_run_job" AND resource.labels.job_name="cht-purge-test" AND jsonPayload.event="candidate_file"' \
+  --format 'value(timestamp,jsonPayload.message)'
+```
+**Reads**: the last three files loaded.
 
 ## 4. Pilot of the `document` target
-
-The pilot covers the years before 2017 only. Candidates are handed out
-partition by partition, in text order (the earliest year first), and a batch
-never spans two partitions. So a single batch always comes from the earliest
-year in the list. The next two commands confirm that this year is before 2017.
 
 ```sh
 gcloud run jobs execute cht-purge-test --project musohealth --region europe-west1 --wait \
   --args=status,--config,/config/target.yaml,--log-format,json,--target,document
 job_output
 ```
-**Reads**: candidates per year, all pending.
+**Reads**: candidates per year, all pending. Note the total of the years up to
+2016: it is the size of the pilot.
 
 ```sh
 gcloud run jobs execute cht-purge-test --project musohealth --region europe-west1 --wait \
-  --args=plan,--config,/config/target.yaml,--log-format,json,--target,document
+  --args=plan,--config,/config/target.yaml,--log-format,json,--target,document,--up-to-partition,2016
 job_output
 ```
 **Reads**, without contacting CHT: `next batch 1: partition <year>, 100
-candidate(s)` and their ids. **The year must be before 2017. If it is 2017 or
-later, stop here:** the list holds no earlier candidate.
+candidate(s)` and their ids, with a year up to 2016. If it says `nothing left to
+purge up to partition 2016`, the list holds no candidate before 2017: stop here.
 
 ```sh
 gcloud run jobs execute cht-purge-test --project musohealth --region europe-west1 --wait \
-  --args=run,--config,/config/target.yaml,--log-format,json,--target,document,--max-batches,1
+  --args=run,--config,/config/target.yaml,--log-format,json,--target,document,--up-to-partition,2016,--max-batches,1
 job_output
 ```
 **Changes the run records only. Nothing is purged.** This is the dry run.
 Expect:
 
-- `mode: DRY RUN`;
+- `mode: DRY RUN` and `only partitions up to 2016`;
 - one `batch 1 [<year> …]` line with `purged 0`, the discarded ids by reason,
   `purge skipped_dry_run`, and the catch-up time of each watched index;
 - `stopped: max_batches_reached`.
@@ -315,11 +334,11 @@ this step.
 
 ```sh
 gcloud run jobs execute cht-purge-test --project musohealth --region europe-west1 --wait \
-  --args=run,--config,/config/target.yaml,--log-format,json,--target,document,--max-batches,1,--execute,--confirm-host,cht.mali.test.musohealth.app
+  --args=run,--config,/config/target.yaml,--log-format,json,--target,document,--up-to-partition,2016,--max-batches,1,--execute,--confirm-host,cht.mali.test.musohealth.app
 job_output
 ```
-**Purges** at most 100 `home_visit` reports of that year from `medic`, for
-good. Expect:
+**Purges** at most 100 `home_visit` reports of the earliest year from `medic`,
+for good. Expect:
 
 - `mode: EXECUTE`;
 - a batch line with `purge completed` and `purged` equal to the eligible count;
@@ -331,20 +350,43 @@ The execution fails (exit code 2) on any alarm, and the line `ALERT stopped:
 "Reacting to stop reasons". Check the CHT test instance yourself before going
 on.
 
+```sh
+gcloud run jobs execute cht-purge-test --project musohealth --region europe-west1 --wait \
+  --args=run,--config,/config/target.yaml,--log-format,json,--target,document,--up-to-partition,2016,--max-batches,10,--execute,--confirm-host,cht.mali.test.musohealth.app
+job_output
+```
+**Purges** up to 1000 more reports from years up to 2016. Read the duration of
+each batch: the time between two `batch` lines, the 10 s pause included, and
+how much of it is index catch-up. Check the application again.
+
+```sh
+gcloud run jobs execute cht-purge-test --project musohealth --region europe-west1 --wait \
+  --args=run,--config,/config/target.yaml,--log-format,json,--target,document,--up-to-partition,2016,--max-batches,500,--execute,--confirm-host,cht.mali.test.musohealth.app
+job_output
+```
+**Purges** up to 50,000 more reports from years up to 2016. At about 30 s per
+batch, 500 batches take some 4 hours, within the 6-hour task timeout. If the
+batches above took longer, lower `--max-batches,500` so that 500 × the batch
+duration stays under 5 hours. Repeat this command until it ends with
+`stopped: partition_limit_reached` (nothing pending up to 2016; the detail
+names the year of the next pending candidate) or `stopped:
+candidates_exhausted` (nothing pending at all). Every repetition resumes where
+the last one stopped, and never starts a batch in 2017 or later.
+
 ## 5. Pilot of the `info` target
 
 ```sh
 gcloud run jobs execute cht-purge-test --project musohealth --region europe-west1 --wait \
-  --args=plan,--config,/config/target.yaml,--log-format,json,--target,info
+  --args=plan,--config,/config/target.yaml,--log-format,json,--target,info,--up-to-partition,2016
 job_output
 ```
-**Reads**: the next batch of `info`, made of the candidates whose document the
-real batch purged, or found absent, in the same year. Their ids are shown
-without `-info`.
+**Reads**: the next batch of `info`, made of the candidates whose document was
+purged, or found absent, in the earliest year. Their ids are shown without
+`-info`.
 
 ```sh
 gcloud run jobs execute cht-purge-test --project musohealth --region europe-west1 --wait \
-  --args=run,--config,/config/target.yaml,--log-format,json,--target,info,--max-batches,1
+  --args=run,--config,/config/target.yaml,--log-format,json,--target,info,--up-to-partition,2016,--max-batches,1
 job_output
 ```
 **Changes the run records only. Nothing is purged.** This is the dry run of
@@ -354,12 +396,33 @@ and `stopped: max_batches_reached`.
 
 ```sh
 gcloud run jobs execute cht-purge-test --project musohealth --region europe-west1 --wait \
-  --args=run,--config,/config/target.yaml,--log-format,json,--target,info,--max-batches,1,--execute,--confirm-host,cht.mali.test.musohealth.app
+  --args=run,--config,/config/target.yaml,--log-format,json,--target,info,--up-to-partition,2016,--max-batches,1,--execute,--confirm-host,cht.mali.test.musohealth.app
 job_output
 ```
 **Purges** the matching `<id>-info` documents from `medic-sentinel`, for good.
 Expect `purge completed`, `purged` equal to the eligible count, and
 `stopped: max_batches_reached`.
+
+```sh
+gcloud run jobs execute cht-purge-test --project musohealth --region europe-west1 --wait \
+  --args=run,--config,/config/target.yaml,--log-format,json,--target,info,--up-to-partition,2016,--max-batches,10,--execute,--confirm-host,cht.mali.test.musohealth.app
+job_output
+```
+**Purges** the `-info` documents of up to 1000 more candidates. Watch the
+Sentinel backlog in the health lines: a run stops with `sentinel_backlog` above
+1000.
+
+```sh
+gcloud run jobs execute cht-purge-test --project musohealth --region europe-west1 --wait \
+  --args=run,--config,/config/target.yaml,--log-format,json,--target,info,--up-to-partition,2016,--max-batches,500,--execute,--confirm-host,cht.mali.test.musohealth.app
+job_output
+```
+**Purges** the `-info` documents of up to 50,000 more candidates. Repeat until
+it ends with `stopped: candidates_exhausted` or `stopped:
+partition_limit_reached`. `info` only takes candidates whose `document` outcome
+is settled, so once `document` has finished the years up to 2016, `info` runs
+out at the same place. A candidate whose document was skipped gets the outcome
+`skipped` for `info` too, with that reason, and its `-info` document stays.
 
 ## 6. Verification sample
 
@@ -368,10 +431,9 @@ gcloud run jobs execute cht-purge-test --project musohealth --region europe-west
   --args=verify,--config,/config/target.yaml,--log-format,json,--target,document,--sample-size,100
 job_output
 ```
-**Changes the verification records only. Nothing is purged.** Checks that the
-purged documents are still absent from `medic`. With a single batch purged, a
-sample of 100 covers about all of them. Expect `pass complete: N checked, N
-still absent, 0 reappeared`.
+**Changes the verification records only. Nothing is purged.** Checks that a
+sample of about 100 purged documents are still absent from `medic`. Expect
+`pass complete: N checked, N still absent, 0 reappeared`.
 
 The check first tries one bulk request (`POST /medic/_all_docs`). That request
 has not yet been tried against a real instance. If the instance refuses it,
@@ -404,10 +466,12 @@ job_output
 
 - one line per year with `total`, `purged`, `absent` (already gone when its
   batch came), `skipped` (kept, with a reason) and `pending`, plus the percent
-  done. Only the pilot year moves;
+  done. Only the years up to 2016 move, and once the pilot is through they
+  show `pending 0`;
 - `rate (latest run)` and `estimated completion`. After one batch these say
   little;
-- `last stopped: max_batches_reached (…)`, and under `last alerts` any alarm;
+- `last stopped: partition_limit_reached (…)`, or the reason of the last
+  stop, and under `last alerts` any alarm;
 - the last verification pass and its result.
 
 The same figures are in the reporting views (`docs/reporting.md`). Record the
