@@ -658,10 +658,19 @@ role needs no grant on any table.
 
    It refuses superusers and the role running it, revokes anything else the role holds in the
    schema, refuses (granting nothing) a role that would still reach a table through `PUBLIC` or
-   a role it belongs to, grants `USAGE` on the schema and `SELECT` on every `report_*` view, and sets the
+   a role it belongs to or could create tables in any schema, grants `USAGE` on the schema and
+   `SELECT` on every `report_*` view, and sets the
    role's `search_path` to the schema so dashboard queries need not name it. If the tool's own
    role may not change another role's settings, it prints the one `ALTER ROLE` statement for an
    administrator to run.
+
+   On PostgreSQL 14 and older (Cloud SQL `POSTGRES_14` included), every role may create tables
+   in the `public` schema by default, so the role is refused until an administrator, or on
+   Cloud SQL the tool's own user, runs once in the database:
+
+   ```sql
+   REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+   ```
 
 3. Run `grant-reporting` again after each `migrate`: a view added by a later version is not
    readable until then. Running it twice changes nothing.

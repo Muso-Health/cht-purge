@@ -89,15 +89,19 @@ def _verify_read_only(connection: psycopg.Connection, schema: str, role: str) ->
         " AND has_table_privilege(%(role)s, c.oid, 'INSERT, UPDATE, DELETE, TRUNCATE')",
         {"schema": schema, "role": role, "prefix": REPORTING_VIEW_PREFIX},
     ).fetchall()
-    (can_create,) = connection.execute(
-        "SELECT has_schema_privilege(%s, %s, 'CREATE')", (role, schema)
-    ).fetchone() or (False,)
+    creatable = connection.execute(
+        "SELECT nspname FROM pg_namespace"
+        " WHERE nspname <> 'information_schema' AND NOT starts_with(nspname, 'pg_')"
+        " AND has_schema_privilege(%s, oid, 'CREATE') ORDER BY nspname",
+        (role,),
+    ).fetchall()
     names = [name for (name,) in [*exposed, *writable]]
-    if can_create:
-        names.append(f"schema {schema}")
+    names += [f"schema {name}" for (name,) in creatable]
     if names:
+        hint = "on Cloud SQL: REVOKE cloudsqlsuperuser FROM the role"
+        if ("public",) in creatable:
+            hint += "; PostgreSQL 14 and older: REVOKE CREATE ON SCHEMA public FROM PUBLIC"
         raise RecordKeepingError(
             f"role {role} could still read or change {', '.join(names)}, through PUBLIC or a"
-            " role it belongs to (on Cloud SQL: REVOKE cloudsqlsuperuser FROM the role);"
-            " nothing was granted"
+            f" role it belongs to ({hint}); nothing was granted"
         )

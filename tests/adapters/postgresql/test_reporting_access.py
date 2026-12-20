@@ -17,6 +17,7 @@ def reader(
     database: Database, database_url: str, role: tuple[str, str]
 ) -> Iterator[psycopg.Connection[Any]]:
     name, password = role
+    database.connection.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
     database.run(lambda connection: grant_reporting(connection, database.schema, name))
     with psycopg.connect(
         make_conninfo(database_url, user=name, password=password), autocommit=True
@@ -86,6 +87,20 @@ def test_a_role_that_could_still_read_a_table_is_refused(
     database.connection.execute("GRANT SELECT ON candidate TO PUBLIC")
     with pytest.raises(RecordKeepingError, match="could still read or change candidate"):
         database.run(lambda connection: grant_reporting(connection, database.schema, role[0]))
+
+
+def test_a_role_that_could_create_tables_in_another_schema_is_refused(
+    database: Database, role: tuple[str, str]
+) -> None:
+    """PostgreSQL 14 and older let PUBLIC create tables in the public schema by default."""
+    database.connection.execute("GRANT CREATE ON SCHEMA public TO PUBLIC")
+    try:
+        with pytest.raises(RecordKeepingError) as raised:
+            database.run(lambda connection: grant_reporting(connection, database.schema, role[0]))
+    finally:
+        database.connection.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+    assert "schema public" in str(raised.value)
+    assert "REVOKE CREATE ON SCHEMA public FROM PUBLIC" in str(raised.value)
 
 
 def test_a_role_inheriting_from_the_owner_is_refused(
