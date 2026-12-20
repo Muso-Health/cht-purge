@@ -359,8 +359,10 @@ rate: 7574 documents/h, 84.9 batches/h
 
 The phases add up to the wall-clock time. *State recording* is every write
 and read of run state (outcomes, batch records, the next candidates); *health
-checks* are the checks before the first batch and after each batch; *other* is
-what no phase covers. The counts include every batch that purged documents,
+checks* are the checks before the first batch and after each batch, the size
+readings at the start and end of the run, and reading the running tasks under a
+`wait` compaction policy; *waiting* is time outside an operating window or
+waiting for a compaction to end; *other* is what no phase covers. The counts include every batch that purged documents,
 also a batch that ended in an alarm or whose record could not be written. The
 same figures are stored with the run (`report_runs`) and shown by `status`.
 
@@ -403,6 +405,117 @@ the run stops with `partition_limit_reached`, a normal end (exit code `0`, run
 end `stopped`). A run that has nothing left at all stops with
 `candidates_exhausted`, as without a limit. The scheduled job takes the same
 limit from the constant `UP_TO_PARTITION`.
+
+### Pace for one execution
+
+`--batch-size`, `--pause-seconds` and `--fetch-concurrency` set the pace of one
+execution of `run`, for example to try larger batches during a pilot without
+publishing a new configuration:
+
+```sh
+cht-purge run --config target.yaml --execute --confirm-host cht.example.org \
+  --max-batches 10 --batch-size 500 --pause-seconds 0 --fetch-concurrency 16
+```
+
+Each option replaces that value in the default pace and in every window's pace,
+for that run only; values not given keep the configuration's. The target
+configuration stays the default and is what a scheduled job uses. The limits
+are those of the configuration (batch size 1 to 1000, pause 0 or more, fetch
+concurrency 1 to 32); a value outside them stops the command before it contacts
+anything. No option weakens a check: the server's purge limit is still read at
+the start of the run (`batch_size_over_server_limit`), the health thresholds,
+the operating windows and the compaction policy still apply, and `--execute`
+still needs `--confirm-host`.
+
+The values actually used are stored with each batch and with the run, and
+shown in the run summary and by `status`:
+
+```
+pace for this run: batch size 500, pause 0s, fetch concurrency 16
+...
+pace used: batch size 500, pause 0s, fetch concurrency 16 (given for this run: batch size, pause, fetch concurrency)
+```
+
+A run that crossed windows with different paces lists one `pace used` line per
+pace. In PostgreSQL, `report_batch_timing` has the pace of every batch, and
+`report_runs` the paces of a run (`paces`) and the options given
+(`option_batch_size`, `option_pause_seconds`, `option_fetch_concurrency`, NULL
+when not given).
+
+### Compactions during a run
+
+CouchDB compacts databases and view indexes by itself (its compaction daemon),
+shard after shard. A small index compacts in seconds; a large one can take
+hours. A compaction is not a rebuild: the index stays usable and up to date,
+and the server log shows `Compaction started for db: ... idx: _design/...`, not
+an index reset. The tool reads every task in `_active_tasks` and only
+`indexer` and `search_indexer` tasks (an index being built or updated) can
+raise `index_rebuild_alarm`. `view_compaction`, `database_compaction`,
+`replication` and task types it does not know are shown as observed (the
+`health` command lists them all) and never treated as a rebuild.
+
+Compactions of the target database, or of one of its indexes, seen during a run
+are recorded: kind, shard, design document, when first and last seen, and the
+latest phase and progress. They show:
+
+- at the end of each batch line, for compactions running when the batch's
+  health was taken: `| compacting index medic _design/medic-client 0%`;
+- in the run summary and in `status`, one line per compaction:
+
+  ```
+  compactions seen: 1
+    index compaction of _design/medic-client on shards/e0000000-ffffffff/medic.1700000000, phase ids, 347604/55988339 (0%), seen 2026-03-07T09:00:00+00:00 to 2026-03-07T09:41:12+00:00
+  ```
+
+- in the `run_stopped` event (`compactions`) and in `report_compactions`.
+
+The `compaction` section of the configuration decides what a run does while a
+compaction of the target database runs, separately for index and database
+compactions:
+
+```yaml
+compaction:
+  index:    {action: continue, max_wait_seconds: 3600}
+  database: {action: wait, max_wait_seconds: 7200}
+  poll_interval_seconds: 30
+```
+
+- `continue` (the default): keep purging next to it. The health thresholds keep
+  protecting the server: a compaction that slows the application stops the run
+  with `application_slow`, as any other load would.
+- `wait`: start no batch while one runs. Before each batch the run reads
+  `_active_tasks`; while a compaction of that kind runs on the target database
+  it waits, logs one `compaction_wait` event, reads the tasks again every
+  `poll_interval_seconds`, then checks health again before the next batch. A
+  batch already started always completes. A wait longer than
+  `max_wait_seconds` stops the run with `compaction_wait_exceeded`, a normal
+  end (exit code `0`, run end `stopped`); a window that closes or the run's
+  maximum duration end a wait the usual way. Time spent waiting counts as
+  *waiting* in the run's times.
+
+Compactions of other databases, for example `medic-sentinel` while purging
+`medic`, are shown but never make a run wait.
+
+### Sizes and space given back
+
+Each run reads, once at its start and once at its end, the sizes of the target
+database (file and live data, from `_dbs_info`) and of each watched index (file
+size; live data for view indexes, which Nouveau does not report). The run
+summary and `status` show how each changed:
+
+```
+space at the end against the start:
+  database:medic: file 412 GB (+0 B), live data 268 GB (-38.2 MB)
+  view:medic: file 30.1 GB (+0 B), live data 21.0 GB (-1.20 MB)
+  nouveau:medic/contacts_by_freetext: file 9.02 GB (-2.10 MB)
+```
+
+A purge lowers the live data at once; the file only shrinks when the database
+or the index is compacted. *File minus live data* is what a compaction can give
+back. The readings are stored with the run (`report_sizes`, one row per object
+and reading; `report_space_reclaimed`, one row per object and run) and charted
+in the dashboard row "How much space came back". A size that cannot be read is
+left unknown; it never stops a run.
 
 `Ctrl+C` is safe at any time: the run is recorded as `interrupted`. A batch
 interrupted before its outcomes were recorded is redone by the next run;
@@ -696,8 +809,11 @@ gcloud run jobs execute cht-purge-example --region $R --project $P --wait \
 ### Logs and exit codes
 
 The job logs one JSON event per line, which Cloud Logging reads as structured
-entries: a `batch` event per batch (with the full batch record) and a
-`run_stopped` event per run (end, stop reason, batches, purged, exit code).
+entries: a `batch` event per batch (with the full batch record, its pace and the
+running tasks of its health snapshot), a `compaction_wait` event when a run
+starts waiting for a compaction, and a `run_stopped` event per run (end, stop
+reason, batches, purged, paces used, compactions seen, sizes at the start and
+end, exit code).
 
 ```sh
 gcloud logging read --project $P --freshness 1d \
@@ -709,7 +825,7 @@ gcloud logging read --project $P --freshness 1d \
 | Exit code | Execution | Meaning | Run end (`run_stopped` event, `run.run_end`) |
 |---|---|---|---|
 | `0` | Succeeded | Nothing left to purge for the target. | `finished` |
-| `0` | Succeeded | Clean stop: batch limit, window closed, maximum duration, nothing left within the partition limit. The next run resumes. | `stopped` |
+| `0` | Succeeded | Clean stop: batch limit, window closed, maximum duration, nothing left within the partition limit, compaction wait exceeded. The next run resumes. | `stopped` |
 | `2` | Failed | Alarm: the run stopped on an alert (see the stop reasons below), or `health` found a problem. | `alarm` |
 | `1` | Failed | Error: invalid configuration or arguments, missing credentials, records unreachable at start. No batch ran. | none |
 | `130` | Failed | Interrupted by an operator (`Ctrl+C`); not raised on Cloud Run. | `stopped` |
@@ -761,6 +877,18 @@ SELECT * FROM report_runs WHERE list = 'old-reports' ORDER BY started_at DESC LI
 
 -- the state of each target now
 SELECT * FROM report_target_status WHERE list = 'old-reports';
+
+-- compactions seen during the last week's runs
+SELECT first_seen, last_seen, kind, design_document, shard, phase, progress
+FROM report_compactions
+WHERE list = 'old-reports' AND target = 'document' AND first_seen > now() - interval '7 days'
+ORDER BY first_seen DESC;
+
+-- space given back per run, database first
+SELECT time, subject, file_bytes_reclaimed, active_bytes_reclaimed
+FROM report_space_reclaimed
+WHERE list = 'old-reports' AND target = 'document' AND time > now() - interval '30 days'
+ORDER BY time DESC, kind, subject;
 ```
 
 Questions about individual candidates go to the tables, which the views never scan:
@@ -913,6 +1041,12 @@ than of the tool. Some seen in practice:
   with no CPU and memory requests compete with every other pod on the node, so
   index catch-up and response times vary widely between batches. Give them
   requests sized for their normal load before tuning batch size and pause.
+- **Automatic compactions of large indexes.** CouchDB's compaction daemon may
+  start compacting a large view index during a pilot; its `view_compaction`
+  tasks report tens of millions of changes, shard after shard, for hours. That
+  is not a rebuild and does not stop a run; the compactions are recorded with
+  the run. Compare the run's times with and without one before tuning, and set
+  the compaction policy to `wait` if the server cannot take both.
 - **Timings taken while CHT's scheduled purge runs are not representative.**
   See keeping clear of CHT's scheduled purge above, and discard the batches of
   that period when tuning.
@@ -930,7 +1064,8 @@ than of the tool. Some seen in practice:
 | `purge_failed` | `_purge` returned an error or no usable response. Nothing in the batch is counted as done. | Read `purge.detail`. Check CouchDB logs and health. Rerun once understood: purged documents will show as missing, the rest are retried. |
 | `partial_purge` | Some requested revisions were not confirmed. | Usually a document changed between fetch and purge, so the revision sent was no longer a leaf. Rerun: the document is fetched again and rechecked. If it repeats for the same ids, inspect them. |
 | `index_catch_up_timeout` | A watched index did not catch up in time, before or after a purge. | Check `_active_tasks` and the index with `health`. Wait until it catches up. Raise `catch_up_timeout_seconds` only if catching up is slow but steady; lower `batch.size` or raise `pause_seconds` otherwise. If normal traffic keeps a few changes pending, set `caught_up_tolerance` slightly above that. |
-| `index_rebuild_alarm` | An index, or an indexer task on the database, has more pending changes than `rebuild_pending_changes`. | Something is rebuilding an index, such as a design document change, a deployment or an index reset. Do not purge until it has finished. Check `_active_tasks`. |
+| `index_rebuild_alarm` | A watched index, or an `indexer` or `search_indexer` task on the database, has more pending changes than `rebuild_pending_changes`. The detail names the index or the task seen. Compactions never raise it. | Something is rebuilding an index, such as a design document change, a deployment or an index reset. Do not purge until it has finished. Check `_active_tasks`. |
+| `compaction_wait_exceeded` | Normal end: under a `wait` compaction policy, a compaction of the target database or of one of its indexes was still running after `max_wait_seconds`. The detail names it. Exit code `0`, run end `stopped`. | Nothing is wrong. Rerun after the compaction, raise `max_wait_seconds`, or set the policy to `continue`. A large index compacts shard after shard, for hours. |
 | `application_slow` | Median probe response time above `max_response_time_ms`. | Check the application and its load. Resume at a quieter time, with smaller batches or longer pauses. |
 | `application_error_rate` | Too many probes failed. | Check the application. Do not resume until it is healthy. |
 | `sentinel_backlog` | The sentinel backlog is above `max_sentinel_backlog`. | Let sentinel catch up before resuming. |
@@ -1102,7 +1237,9 @@ or `bulk` to make a refusal stop the run instead.
 
 - Disk space is returned only after **compaction** of the database and of its
   indexes. Plan compaction separately, at a quiet time, and watch disk space: a
-  compaction needs free space while it runs.
+  compaction needs free space while it runs. The sizes recorded at the start and
+  end of each run (see sizes and space given back) show what a compaction can
+  give back and, afterwards, what it did.
 - Documents already on devices stay there: a purge is not replicated. Use the
   CHT purge configuration (client-side purging) for data on devices.
 
@@ -1123,19 +1260,20 @@ or `bulk` to make a refusal stop the run instead.
   verification records, so `verify` refuses it.
 - **Purge-time scopes read the outcome index in order.** A narrow period still
   passes over the purged candidates of the scope's partitions, at index speed.
-- **Disk space is not monitored.** It is not available through the API. Watch
-  it with your own tooling, especially before compaction.
+- **Free disk space is not monitored.** It is not available through the API.
+  The tool records the sizes CouchDB reports for the database and its watched
+  indexes, at the start and end of runs, not the free space of the disks. Watch
+  that with your own tooling, especially before compaction.
 - **One copy per shard assumed.** Sequence numbers are compared as reported by
   CouchDB. On clusters keeping several copies of each shard, verify that the
   index catch-up check behaves as expected on a test instance first; set
   `compare_purge_seq: false` if index `purge_seq` values never match.
-- **One request per document fetch.** Each document is fetched with its own
-  `GET /{db}/{id}?open_revs=all` request (JSON accepted), which returns every
-  leaf revision through the CHT proxy. Requests reuse a pool of connections and
-  run `fetch_concurrency` at a time; purge requests are always sent one after
-  the other. At about 0.17 s per request from a distant client, a batch of 100
-  takes about 17 s at concurrency 1 and about 2 s at concurrency 8. The fetch
-  time of each batch is in the audit record (`fetch_seconds`).
+- **Fetching revisions.** By default revisions are fetched in bulk with
+  `POST /{db}/_bulk_get`, 100 documents per request and `fetch_concurrency`
+  requests at a time, falling back to one `GET /{db}/{id}?open_revs=all` per
+  document if the server refuses it (see batches larger than 100). Purge
+  requests are always sent one after the other. The fetch time of each batch is
+  in the audit record (`fetch_seconds`).
 - **Deleted documents are skipped.** Documents whose every leaf is deleted
   (tombstones) are not purged.
 - **CSV candidate files.** One record per line, UTF-8, no line breaks inside

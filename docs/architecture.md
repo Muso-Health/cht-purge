@@ -36,17 +36,21 @@ PostgreSQL driver inside its adapter package.
 | Batch size, selection, discard | `batch` | Which fetched documents are purged, and why each other candidate was discarded. |
 | Purge verification | `batch` | Compares what was requested with what the purge response confirms. |
 | Purge limits | `batch` | What the server accepts in one purge request (document ids, revisions), each possibly unknown; whether a batch size is refused, and how a request is cut into the fewest consecutive parts within the limits. |
-| Pace | `pace` | Batch size, pause between batches and fetch concurrency. |
+| Pace, pace override | `pace` | Batch size, pause between batches and fetch concurrency; the values given for one run, which replace those of every pace the configuration sets, within the same limits. |
 | Schedule, window, exclusion, window state | `schedule` | When batches may start and at what pace; the gate that decides, before each batch, to proceed, wait or stop. |
 | Database info, watched index, index state, index lag | `indexes` | What the database and each index report, and how far each index is behind. |
 | Catch-up policy | `indexes` | When an index counts as caught up, and when its backlog signals a full rebuild. |
 | Poll schedule | `indexes` | The waits between two observations of the indexes: short at first, growing by a factor up to a maximum, restarted at each wait. |
 | Retry policy, retry | `retry` | How a read request is tried again after a transient failure: attempts, first delay doubling, total wait; one retry as it happened. |
 | Phase, phase times, run timing | `timing` | Where the time of a batch or run went (fetch, purge, index catch-up, pause, state recording, health checks, waiting, other), with the remainder under other so the parts add up to the total; rates per hour. |
-| Health snapshot, thresholds | `health` | Cluster membership, node state, indexer tasks, application probes, and the limits that stop a run. |
-| Stop, stop reason | `stop` | Why a run ended. Normal ends: batch limit, candidates exhausted, window closed, maximum duration, operator interruption, nothing left within the partition limit. Every other reason is an alert, including records that became unavailable and a run found abandoned. |
+| Health snapshot, thresholds | `health` | Cluster membership, node state, running tasks, application probes, and the limits that stop a run. |
+| Active task, task kind | `health` | A task the server reports as running: an index being built or updated (views or Nouveau), a compaction of an index or of a database, a replication, or a type not known, kept as observed. Only a task that builds an index can signal a rebuild. |
+| Compaction policy, rule | `compaction` | What a run does while a compaction of its database or of one of its indexes runs: continue, or wait up to a maximum; one rule for index compactions, one for database compactions. |
+| Compaction sighting, compaction log | `compaction` | One compaction of a shard of the target database or of one of its indexes, with when it was first and last seen during a run and its latest phase and progress; the sightings of a run. |
+| Stored size, space reading, size change | `space` | The file and live-data sizes the server reports for the database or a watched index; the sizes read at one moment; how each changed between the start and the end of a run. |
+| Stop, stop reason | `stop` | Why a run ended. Normal ends: batch limit, candidates exhausted, window closed, maximum duration, operator interruption, nothing left within the partition limit, compaction wait exceeded. Every other reason is an alert, including records that became unavailable and a run found abandoned. |
 | Run end | `stop` | What a stop means to whoever started the run: finished (nothing left), stopped (a routine end; the next run resumes) or alarm. |
-| Batch record, run record | `audit` | The record of one batch, and of one run with its stop reason. |
+| Batch record, run record | `audit` | The record of one batch with the pace it ran at, and of one run with its stop reason, the paces it used and the values given for it, the compactions seen and the sizes at its start and end. |
 | Purge run, checkpoint | `run` | The run aggregate: batch numbering, the in-run cursor, the batch limit and the stop. The checkpoint derives the consumed offsets of a source without state from its records. |
 | Partition progress, status summary | `progress` | Purged, absent, skipped and pending per partition; rate, estimated completion and alerts. |
 | Verification scope, sample, sampling | `verification` | Which purged candidates a verification pass checks: partitions, purge time (from inclusive, before exclusive), and a sample by percentage or approximate size. The scope key identifies the pass a rerun resumes. A sample keeps a candidate when a hash of its id and the pass seed falls below a fraction, so it is spread over the whole scope and stable for its pass. |
@@ -114,7 +118,18 @@ PostgreSQL driver inside its adapter package.
 20. A run's batch and document counts include every batch that purged, whether
     its record was written or not; the phases of a batch or run add up to its
     duration.
-21. A candidate file is loaded whole or not at all. A file already loaded, at
+21. A compaction, of an index or of a database, and a task of a type not
+    known never signal a rebuild. Only a task that builds or updates an index
+    does.
+22. Under a `wait` compaction rule, no batch starts while a compaction of that
+    kind runs on the target database or one of its indexes; a batch that has
+    started completes. A wait beyond the rule's maximum ends the run normally.
+    Health is checked again after every wait.
+23. Values given for one run change only its pace, within the limits the
+    configuration has; the server purge limit, health thresholds, operating
+    windows, compaction policy and confirmed host apply as without them.
+24. Reading sizes never stops a run: a size that cannot be read stays unknown.
+25. A candidate file is loaded whole or not at all. A file already loaded, at
     the same location with the same size and checksum, is never loaded again,
     so an import resumes after its last loaded file; a load repeated after a
     lost connection is recorded once. A file that would change the form or
@@ -127,9 +142,9 @@ PostgreSQL driver inside its adapter package.
 | Port | Responsibility | Adapters |
 |---|---|---|
 | `CandidateSource` | Hands out the next pending candidates of a target, one partition at a time, in partition order (the text order of the keys); keeps outcomes; reports progress; fingerprints its content. | `PostgresCandidateSource`, `CsvCandidateSource`, `InMemoryCandidateSource` |
-| `DocumentStore` | Database info, documents with every leaf revision (fetched in bulk or one per request, with bounded concurrency), purge, and the purge limits of the server as far as they can be read. | `CouchDB3DocumentStore`, `InMemoryDocumentStore` |
-| `IndexMonitor` | Current state of each watched index, read without querying it. | `CouchDB3IndexMonitor`, `InMemoryIndexMonitor` |
-| `ClusterHealthProbe` | Membership, per-node state, running indexer tasks. | `CouchDB3ClusterHealth`, `InMemoryClusterHealth` |
+| `DocumentStore` | Database info (counts, sequences and sizes), documents with every leaf revision (fetched in bulk or one per request, with bounded concurrency), purge, and the purge limits of the server as far as they can be read. | `CouchDB3DocumentStore`, `InMemoryDocumentStore` |
+| `IndexMonitor` | Current state and sizes of each watched index, read without querying it. | `CouchDB3IndexMonitor`, `InMemoryIndexMonitor` |
+| `ClusterHealthProbe` | Membership, per-node state, every running task, as reported. | `CouchDB3ClusterHealth`, `InMemoryClusterHealth` |
 | `ApplicationHealthProbe` | Response time, error rate, sentinel backlog of the application. | `CHTApplicationHealth`, `InMemoryApplicationHealth` |
 | `VerificationSource` | Purged candidates of a target in a verification scope, after a cursor, one partition at a time; how many are purged per partition; given ids, those recorded as purged. | `PostgresCandidateSource`, `InMemoryCandidateSource` |
 | `DocumentPresence` | Whether documents exist, with their current revision, many per request where the database allows it, and how they were checked. | `CouchDB3DocumentStore`, `InMemoryDocumentStore` |
@@ -155,7 +170,7 @@ nodes or application paths are sent at once, within a fixed bound.
 |---|---|
 | `PlanRun` | Starts a purge run numbered after the last recorded batch, refusing a changed candidate source; previews the next batch, or, under a partition limit, says that the next pending candidate lies beyond it. |
 | `ExecuteNextBatch` | Runs one batch on the candidates it is given, at the given pace, records their outcomes and appends the batch record with its duration, phases and retries. Reads the server's purge limits when asked and keeps every purge request within them. |
-| `RunUntilStopped` | Holds the target, closes runs left unfinished as abandoned, refuses to start with `batch_size_over_server_limit` when a configured batch size exceeds the server's purge limit, records the run, asks the schedule gate before each batch, checks health before the first batch and after every wait, runs batches with a pause between them until a stop, and records the stop. Unavailable records stop the run with `records_unavailable`; under a partition limit, a slice from a partition beyond it is not run and the run stops with `partition_limit_reached`. Times every phase of the run and records the run with its counts, retries and timing. |
+| `RunUntilStopped` | Holds the target, closes runs left unfinished as abandoned, refuses to start with `batch_size_over_server_limit` when a configured batch size exceeds the server's purge limit, records the run, asks the schedule gate before each batch, checks health before the first batch and after every wait, runs batches with a pause between them until a stop, and records the stop. Unavailable records stop the run with `records_unavailable`; under a partition limit, a slice from a partition beyond it is not run and the run stops with `partition_limit_reached`. Times every phase of the run and records the run with its counts, retries and timing. Reads sizes at the start and end, records the compactions seen and, under a `wait` compaction rule, waits before a batch while one runs or stops with `compaction_wait_exceeded`. |
 | `CheckHealth` | Read-only snapshot of cluster, application and index state against the thresholds. |
 | `ReportStatus` | Progress per partition, rate, estimated completion, current window, last alerts, last stop and, where verification records are kept, the last verification pass. |
 | `ImportCandidates` | Lists the files of a source, settles each file's format before loading anything, records an import run, skips empty files and files already loaded, loads the others in name order, and ends the run with its summary, or with the failure that stopped it. |
@@ -184,6 +199,8 @@ from then on.
 ### One batch
 
 1. The schedule gate allows the batch and sets its pace, or the run waits or stops.
+   Under a `wait` compaction rule, the running tasks are read; while a
+   compaction of that kind runs on the target database, the run waits or stops.
 2. Take the next pending candidates of the current partition (at most the batch size).
 3. Wait until every watched index has caught up (invariant 6), or stop.
 4. Fetch the documents with every leaf revision, at the window's fetch
@@ -193,7 +210,8 @@ from then on.
 6. Purge, unless this is a dry run or nothing is eligible; verify the response.
 7. Record the outcomes (invariant 7).
 8. Wait until every watched index has caught up with the purge, timing each index.
-9. Take a health snapshot and assess it against the thresholds.
+9. Take a health snapshot and assess it against the thresholds; note the
+   compactions of the target database it shows.
 10. Let the run aggregate decide whether to stop; append the record.
 11. Pause, unless the run has stopped.
 
@@ -358,7 +376,7 @@ match. The run end itself is in the `run_stopped` event and in the run record.
 
 A YAML file holds one target, or several targets sharing everything but their
 own name, database, document id template, requirement, eligibility rules and
-watched indexes: one instance, candidate list, pace, schedule, thresholds and
+watched indexes: one instance, candidate list, pace, schedule, compaction policy, thresholds and
 records. Each target of a file becomes the same configuration as if it had a
 file of its own; a command that works on a target names it (`--target`), while
 migrations and imports use only the shared part. The whole file is validated at

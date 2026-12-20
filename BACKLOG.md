@@ -106,6 +106,10 @@ Deliberately left out, or unresolved.
 - **Retrying a purge.** A purge request is never retried, because a purge that
   timed out may have been applied. A safe retry would first refetch the
   documents of the batch and purge only what is still there; not done.
+- **Pace options outside `run`.** `--batch-size`, `--pause-seconds` and
+  `--fetch-concurrency` exist on `run` only; `verify` takes its pace from the
+  configuration, and a scheduled job cannot be given them without changing its
+  arguments.
 - **Adaptive batch size.** Batch size and pause are configured; they could
   follow measured catch-up time and response time within configured bounds.
 - **Tombstones.** Documents whose every leaf is deleted are skipped. An option
@@ -132,9 +136,24 @@ Deliberately left out, or unresolved.
   request rates, Sentinel backlog over time), to see the purge's effect on the
   application in one place. Needs the Watchdog data source names and metric
   names agreed with the team running it.
-- **Database size over time.** `report_database` has document counts only. The
-  file and active sizes returned by `_dbs_info` are not recorded yet; recording
-  them per batch would show the space a purge frees after compaction.
+- **Sizes per batch.** Database and index sizes are read at the start and end
+  of each run only. Reading them per batch would cost a request per watched
+  index per batch; a run that is killed records no end reading.
+- **Compactions of an abandoned run.** Compactions seen are written when the
+  run ends; a run killed by the task timeout or a lost machine keeps none.
+  Writing them as they are seen would keep them.
+- **Compactions outside runs.** Compactions are only seen while a run reads the
+  server's tasks; one that starts and ends between runs is not recorded.
+- **Compaction wait and the health check.** Under a `wait` rule, the tasks are
+  read before each batch and while waiting; a compaction that starts during a
+  batch is only seen in that batch's health snapshot and delays the next one.
+- **Compaction policy for related databases.** A run only waits for
+  compactions of its own target database; a compaction of another database on
+  the same nodes, for example while purging `medic` next to `medic-sentinel`,
+  never makes it wait. A list of databases to wait for would cover it.
+- **Recognising a stuck Nouveau index.** It shows as `index_catch_up_timeout`;
+  a dedicated stop reason (one pending change, no indexer task, for minutes)
+  would point at the cause directly.
 - **Alert thresholds per environment.** Grafana provisioning files substitute
   environment variables but offer no default values, so the thresholds are YAML
   anchors edited in the file. A rendering step could take them from the

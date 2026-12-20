@@ -62,6 +62,10 @@ and the reason it has to be done carefully:
   index does not catch up in time or shows the backlog of a full rebuild, when the
   application is slow or failing, when a cluster node is missing, or on any
   unexpected response.
+- **Compaction is not a rebuild.** Only tasks that build an index can signal a
+  rebuild. Compactions the server runs on its own are recorded with the run;
+  by configuration, a run either continues next to them or waits for them to
+  end.
 - **Resumable.** The outcome of each candidate (purged, absent, skipped) is
   recorded only once the purge response is verified. A rerun continues with the
   pending candidates, never purges twice and never counts twice; a document

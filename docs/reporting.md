@@ -30,6 +30,9 @@ Filter time series on `time` and on `list` and `target`, as a dashboard does.
 | `report_verification_runs` | Which verify runs happened, how did each end and why? | verify run |
 | `report_reappeared` | Which purged documents came back, when, and what became of them? | reappeared document |
 | `report_verification_status` | What did the last verification pass of each target find? | target |
+| `report_compactions` | What did the server compact during runs, and for how long? | run and compaction |
+| `report_sizes` | How large are the database and its indexes, over time? | run, reading and object |
+| `report_space_reclaimed` | How much space did each run give back? | run and object |
 
 ## Columns
 
@@ -53,8 +56,9 @@ batches.
 **report_batch_timing**: `time`, `mode`, `run_id`, `batch_number`, `partition`, `window_name`,
 `purged`, `total_seconds`, `fetch_seconds`, `purge_seconds`, `catch_up_seconds` (both index
 waits, before and after the purge), `health_seconds` (the snapshot after the batch),
-`state_seconds` (recording outcomes), `other_seconds` (the rest), `retries`. The parts add up to
-`total_seconds`. Batches recorded before these columns existed show the slowest index as
+`state_seconds` (recording outcomes), `other_seconds` (the rest), `retries`, and the pace the
+batch ran with: `batch_size`, `pause_seconds`, `fetch_concurrency` (null for batches recorded
+before the pace was kept). The time parts add up to `total_seconds`. Batches recorded before these columns existed show the slowest index as
 catch-up and the remainder as other.
 
 **report_index_catch_up**: `time`, `mode`, `run_id`, `batch_number`, `index_label` (for example
@@ -64,7 +68,7 @@ catch-up and the remainder as other.
 `error_rate`, `sentinel_backlog`, `nodes_expected`, `nodes_missing`, `nodes_unreachable`.
 
 **report_database**: `time`, `mode`, `run_id`, `batch_number`, `doc_count`, `doc_del_count`,
-read after each batch. Database size on disk is not recorded.
+read after each batch. Sizes are in `report_sizes`.
 
 **report_runs**: `run_id`, `mode` (`execute` or `dry_run`), `started_at`, `finished_at`,
 `duration_seconds` (up to now while running), `run_end` (`finished`, `stopped`, `alarm` or
@@ -72,10 +76,14 @@ read after each batch. Database size on disk is not recorded.
 included), `purged`, `retries` (read requests retried after a transient failure), `wall_seconds`
 and its breakdown `fetch_seconds`, `purge_seconds`, `catch_up_seconds`, `pause_seconds`,
 `state_seconds` (every write and read of run state, batch records included), `health_seconds`
-(health checks before and after batches), `waiting_seconds` (sleeping until a window opens),
-`other_seconds`, which add up to `wall_seconds`; `documents_per_hour`, `batches_per_hour` (over
-the run's wall-clock time). The times are null for a run still open or recorded before they
-existed.
+(health checks before and after batches, size readings at the start and end, reading the
+running tasks while waiting for a compaction), `waiting_seconds` (sleeping until a window opens
+or a compaction ends), `other_seconds`, which add up to `wall_seconds`; `documents_per_hour`,
+`batches_per_hour` (over the run's wall-clock time). The times are null for a run still open or
+recorded before they existed. `paces` lists every pace the run's batches used, in the order
+first used, as JSON objects with `batch_size`, `pause_seconds` and `fetch_concurrency`;
+`option_batch_size`, `option_pause_seconds` and `option_fetch_concurrency` are the values given
+on the command line for that run only, null when not given.
 
 **report_stops**: `time`, `run_id`, `mode`, `run_end`, `stop_reason`, `stop_detail`, `alert`.
 
@@ -113,6 +121,25 @@ expected).
 `last_pass_finished_at`, `last_pass_complete`, `checked`, `reappeared`, `repaired`,
 `left_alone`, `open_reappeared`, `last_run_finished_at`, `last_run_end`, `last_stop_reason`.
 A target without a pass has zero counts and null pass columns.
+
+**report_compactions**: `run_id`, `kind` (`index` or `database`), `shard` (for example
+`shards/e0000000-ffffffff/medic.1700000000`), `database`, `design_document` (null for a database
+compaction), `first_seen`, `last_seen`, `seconds_seen` (between the first and the last time the
+run saw it, so 0 when seen once), `phase`, `progress` (percent), `changes_done`,
+`total_changes`, as last seen. One row per compaction of the target database or of one of its
+indexes, per shard, per run; written when the run ends, so a run still open or abandoned has
+none. Filter on `first_seen` for a period.
+
+**report_sizes**: `time` (when read), `run_id`, `moment` (`start` or `end` of the run),
+`subject` (`database:<name>` or an index label such as `view:medic`), `kind` (`database`,
+`view` or `nouveau`), `file_bytes`, `active_bytes` (live data; null for Nouveau indexes),
+`reclaimable_bytes` (file minus live data: what a compaction can give back). Sizes are those
+the server reports, read once at the start and once at the end of every run.
+
+**report_space_reclaimed**: `time` (when the run's end was read), `run_id`, `subject`, `kind`,
+`file_bytes_start`, `file_bytes_end`, `file_bytes_reclaimed`, `active_bytes_start`,
+`active_bytes_end`, `active_bytes_reclaimed`. Reclaimed is start minus end: positive when the
+run ended smaller. A purge lowers live data at once; the file shrinks only with a compaction.
 
 The window columns come from the configuration as it was at the last run. After changing the
 windows, they are right again from the next run on.
