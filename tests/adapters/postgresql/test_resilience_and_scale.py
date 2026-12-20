@@ -238,19 +238,27 @@ def store_synthetic(database: Database, list_name: str, count: int) -> None:
 
 def candidate_reads(database_url: str, schema: str, inserted: int) -> tuple[int, int]:
     """Rows inserted into and read from the candidate table so far, once the statistics show
-    ``inserted`` rows."""
+    ``inserted`` rows and have stopped changing: PostgreSQL 14 reports them with a delay."""
     query = (
         "SELECT n_tup_ins, coalesce(seq_tup_read, 0) + coalesce(idx_tup_fetch, 0)"
         " FROM pg_stat_user_tables WHERE schemaname = %s AND relname = 'candidate'"
     )
+    seen: tuple[int, int] | None = None
+    unchanged = 0
     with psycopg.connect(database_url, autocommit=True) as observer:
-        for _ in range(50):
+        for _ in range(100):
             row = observer.execute(query, (schema,)).fetchone()
-            if row is not None and row[0] >= inserted:
-                return int(row[0]), int(row[1])
+            current = (int(row[0]), int(row[1])) if row is not None else None
+            unchanged = unchanged + 1 if current is not None and current == seen else 0
+            seen = current
+            if seen is not None and seen[0] >= inserted and unchanged >= STATS_SETTLED_POLLS:
+                return seen
             observer.execute("SELECT pg_stat_clear_snapshot()")
             time.sleep(0.1)
     raise AssertionError("the table statistics never showed the inserted candidates")
+
+
+STATS_SETTLED_POLLS = 8
 
 
 class TestImportAtScale:

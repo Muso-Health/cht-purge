@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -29,6 +30,7 @@ from cht_purge.application.ports import (
 from cht_purge.application.use_cases.import_candidates import ImportRequest
 from cht_purge.domain.candidate_files import ImportResult, MalformedCandidateError
 from cht_purge.domain.candidates import PartitionLimit
+from cht_purge.domain.pace import PaceOverride
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WhenClosed
 from cht_purge.domain.stop import RunEnd, run_end
@@ -157,6 +159,15 @@ def _parser() -> argparse.ArgumentParser:
         default=WhenClosed.STOP.value,
         help="outside operating windows: stop (default, for an external scheduler) "
         "or wait for the next window",
+    )
+    run.add_argument(
+        "--batch-size", type=int, help="documents per batch for this run only (1 to 1000)"
+    )
+    run.add_argument("--pause-seconds", type=float, help="pause between batches for this run only")
+    run.add_argument(
+        "--fetch-concurrency",
+        type=int,
+        help="revision fetches in parallel for this run only (1 to 32)",
     )
     _partition_limit_option(run)
     _verify_parser(commands, common)
@@ -396,10 +407,31 @@ def _mode(args: argparse.Namespace, config: Config) -> RunMode:
     return RunMode.EXECUTE
 
 
+def _pace_override(args: argparse.Namespace) -> PaceOverride | None:
+    """The pace options given, checked one by one so an error names its option."""
+    given = {
+        "batch_size": args.batch_size,
+        "pause_seconds": args.pause_seconds,
+        "fetch_concurrency": args.fetch_concurrency,
+    }
+    for name, value in given.items():
+        if value is not None:
+            try:
+                PaceOverride(**{name: value})
+            except ValueError as error:
+                raise ConfigError(f"--{name.replace('_', '-')}: {error}") from None
+    override = PaceOverride(**given)
+    return None if override.empty else override
+
+
 def _run(context: _Context) -> int:
     args, config, say = context.args, context.config, context.say
     mode = _mode(args, config)
     up_to = _partition_limit(args)
+    override = _pace_override(args)
+    if override is not None:
+        config = dataclasses.replace(config, settings=config.settings.paced(override))
+        say(render.pace_line("pace for this run", config.settings.pace))
     read_credentials(config.instance, context.environ)
     say(render.mode_banner(mode, args.max_batches))
     if up_to is not None:

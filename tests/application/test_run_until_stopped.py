@@ -15,7 +15,7 @@ from cht_purge.domain.health import ActiveTask, ClusterHealth, CompactionKind, P
 from cht_purge.domain.identifiers import CandidateId, DocumentId, Revision
 from cht_purge.domain.indexes import PollSchedule
 from cht_purge.domain.outcomes import OutcomeStatus
-from cht_purge.domain.pace import Pace
+from cht_purge.domain.pace import Pace, PaceOverride
 from cht_purge.domain.retry import Retry
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import (
@@ -1050,3 +1050,55 @@ class TestSpace:
         report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
         assert report.space_start is None
         assert world.store.info_calls == 0
+
+
+class TestPaceOverride:
+    def test_the_given_values_are_used_and_recorded(self) -> None:
+        override = PaceOverride(batch_size=3, pause_seconds=0, fetch_concurrency=4)
+        world = World(config=settings().paced(override))
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        (record,) = report.records
+        assert record.requested == ("a", "b", "c")
+        assert record.pace == Pace(BatchSize(3), 0.0, 4)
+        assert world.store.fetch_concurrency == [4]
+        assert report.paces == (Pace(BatchSize(3), 0.0, 4),)
+        assert report.pace_override == override
+        (run,) = world.audit.runs
+        assert (run.paces, run.pace_override) == (report.paces, override)
+
+    def test_without_options_the_configuration_is_recorded(self) -> None:
+        world = World()
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=2)
+        assert report.paces == (Pace(BatchSize(2), 30.0, 1),)
+        assert report.pace_override is None
+
+    def test_the_server_purge_limit_still_applies(self) -> None:
+        world = World(config=settings().paced(PaceOverride(batch_size=3)))
+        world.store.limits = PurgeLimits(2, 1000)
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.BATCH_SIZE_OVER_SERVER_LIMIT
+        assert world.store.purge_calls == []
+
+    def test_operating_windows_still_apply(self) -> None:
+        config = windowed(window("20:00-21:00")).paced(PaceOverride(batch_size=3))
+        world = World(config=config)
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.WINDOW_CLOSED
+        assert report.records == ()
+
+    def test_a_window_pace_keeps_what_was_not_given(self) -> None:
+        config = windowed(window("08:00-12:00")).paced(PaceOverride(pause_seconds=5))
+        world = World(config=config)
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=2)
+        assert {r.pace for r in report.records} == {Pace(BatchSize(1), 5.0, 2)}
+        assert world.clock.sleeps.count(5.0) == 1
+
+    def test_health_thresholds_still_apply(self) -> None:
+        world = World(config=settings().paced(PaceOverride(batch_size=3)))
+        world.cluster.unreachable = ("couchdb@b",)
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.NODE_MISSING
+        assert world.store.purge_calls == []

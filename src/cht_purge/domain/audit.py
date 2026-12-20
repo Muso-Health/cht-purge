@@ -10,6 +10,7 @@ from .compaction import CompactionSighting
 from .health import HealthSnapshot
 from .identifiers import CandidateId, DocumentId
 from .indexes import DatabaseInfo, WatchedIndex
+from .pace import Pace, PaceOverride
 from .retry import Retry
 from .run_mode import RunMode
 from .schedule import WindowSpan
@@ -67,6 +68,8 @@ class BatchRecord:
     duration_seconds: float | None = None
     """From the start of the batch until its record was made, pause excluded."""
     phases: PhaseTimes = field(default_factory=PhaseTimes)
+    pace: Pace | None = None
+    """The batch size, pause and fetch concurrency this batch ran with."""
 
     def __post_init__(self) -> None:
         if not 0 <= self.consumed <= len(self.requested):
@@ -98,3 +101,7 @@ class RunRecord:
     space_start: SpaceReading | None = None
     space_end: SpaceReading | None = None
     """Sizes of the database and its watched indexes when the run started and ended."""
+    paces: tuple[Pace, ...] = ()
+    """Every pace the run's batches used, in the order first used."""
+    pace_override: PaceOverride | None = None
+    """Pace values given for this run only, if any."""

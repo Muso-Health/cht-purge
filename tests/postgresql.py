@@ -101,6 +101,7 @@ INSERT INTO run (list, target, run_id, mode, started_at, finished_at, source_fin
            'nights', start, start + interval '50 minutes'
     FROM generate_series(1, %(runs)s) r,
          LATERAL (SELECT now() - (%(runs)s - r + 1) * interval '1 hour' AS start) s;
+ANALYZE run;
 ALTER TABLE batch DISABLE TRIGGER USER;
 INSERT INTO batch (list, target, run_id, batch_number, mode, partition, started_at, finished_at,
                    requested, purged, discarded, consumed, purge_status, purge_latency_ms,
@@ -113,6 +114,7 @@ INSERT INTO batch (list, target, run_id, batch_number, mode, partition, started_
                          + ((b - 1) %% 100) * interval '30 seconds' AS at) t
     ORDER BY b;
 ALTER TABLE batch ENABLE TRIGGER USER;
+ANALYZE batch;
 UPDATE run SET purged = 9000;
 INSERT INTO run_compaction (list, target, run_id, kind, shard, design_document, first_seen,
                             last_seen, phase, progress, changes_done, total_changes)

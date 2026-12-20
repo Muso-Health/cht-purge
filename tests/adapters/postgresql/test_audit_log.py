@@ -13,12 +13,14 @@ from cht_purge.adapters.postgresql import (
 from cht_purge.application.ports import AuditLogBusyError
 from cht_purge.domain.audit import RunRecord
 from cht_purge.domain.identifiers import DocumentIdTemplate
+from cht_purge.domain.pace import PaceOverride
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WindowSpan
 from cht_purge.domain.stop import Stop, StopReason
 from cht_purge.domain.targets import Target
 from tests.adapters.test_jsonl_audit import (
     COMPACTIONS,
+    PACES,
     RUN_TIMING,
     SPACE_END,
     SPACE_START,
@@ -326,3 +328,34 @@ def test_sizes_at_the_start_and_the_end_are_kept(
         "SELECT moment, reclaimable_bytes FROM report_sizes WHERE kind = 'database' ORDER BY time"
     ).fetchall()
     assert series == [("start", 3_000_000), ("end", 4_000_000)]
+
+
+def test_the_pace_of_a_run_and_of_its_batches_is_kept(
+    audit: PostgresAuditLog, database: Database
+) -> None:
+    override = PaceOverride(batch_size=500, pause_seconds=0)
+    run = dataclasses.replace(started(), pace_override=override)
+    audit.start_run(run)
+    audit.append(full_record(1))
+    finished = dataclasses.replace(run, finished_at=T0.replace(minute=9), paces=PACES)
+    audit.finish_run(finished)
+    assert audit.last_run() == finished
+    runs = database.connection.execute(
+        "SELECT option_batch_size, option_pause_seconds, option_fetch_concurrency, paces"
+        " FROM report_runs"
+    ).fetchall()
+    assert runs == [
+        (
+            500,
+            0.0,
+            None,
+            [
+                {"batch_size": 500, "pause_seconds": 0.0, "fetch_concurrency": 8},
+                {"batch_size": 500, "pause_seconds": 0.0, "fetch_concurrency": 16},
+            ],
+        )
+    ]
+    batches = database.connection.execute(
+        "SELECT batch_size, pause_seconds, fetch_concurrency FROM report_batch_timing"
+    ).fetchall()
+    assert batches == [(500, 0.0, 8)]

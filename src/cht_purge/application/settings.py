@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 
 from cht_purge.domain.compaction import CompactionPolicy
@@ -7,7 +8,7 @@ from cht_purge.domain.eligibility import EligibilityPolicy
 from cht_purge.domain.health import HealthThresholds
 from cht_purge.domain.identifiers import DocumentIdTemplate
 from cht_purge.domain.indexes import CatchUpPolicy, PollSchedule, WatchedIndex
-from cht_purge.domain.pace import Pace
+from cht_purge.domain.pace import Pace, PaceOverride
 from cht_purge.domain.schedule import Schedule
 from cht_purge.domain.targets import Target
 from cht_purge.domain.verification import MAX_CHECK_SIZE
@@ -26,6 +27,8 @@ class PurgeSettings:
     schedule: Schedule | None = None
     max_run_seconds: float | None = None
     compaction: CompactionPolicy = field(default_factory=CompactionPolicy)
+    pace_override: PaceOverride | None = None
+    """Pace values given for this execution only; already applied to every pace."""
 
     def __post_init__(self) -> None:
         if self.catch_up_timeout_seconds <= 0:
@@ -34,6 +37,15 @@ class PurgeSettings:
             raise ValueError("max_run_seconds must be positive")
         if not self.indexes:
             raise ValueError("at least one index must be watched")
+
+    def paced(self, override: PaceOverride) -> PurgeSettings:
+        """These settings with ``override`` applied to the default pace and every window's."""
+        return dataclasses.replace(
+            self,
+            pace=override.apply(self.pace),
+            schedule=self.schedule.paced(override) if self.schedule else None,
+            pace_override=override,
+        )
 
     @property
     def largest_batch_size(self) -> int:

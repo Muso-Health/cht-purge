@@ -19,6 +19,7 @@ from cht_purge.domain.candidate_files import FileImport, ImportResult, ImportSum
 from cht_purge.domain.candidates import PartitionLimit
 from cht_purge.domain.compaction import CompactionSighting
 from cht_purge.domain.health import ActiveTask, CompactionKind, HealthSnapshot
+from cht_purge.domain.pace import Pace, PaceOverride
 from cht_purge.domain.retry import Retry
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WindowState
@@ -250,6 +251,27 @@ def space_lines(start: SpaceReading | None, end: SpaceReading | None) -> list[st
     return lines
 
 
+_OPTION_NAMES = {
+    "batch_size": "batch size",
+    "pause_seconds": "pause",
+    "fetch_concurrency": "fetch concurrency",
+}
+
+
+def pace_line(label: str, pace: Pace, override: PaceOverride | None = None) -> str:
+    line = (
+        f"{label}: batch size {pace.batch_size.value}, pause {pace.pause_seconds:g}s, "
+        f"fetch concurrency {pace.fetch_concurrency}"
+    )
+    if override is not None:
+        line += f" (given for this run: {', '.join(_OPTION_NAMES[n] for n in override.given)})"
+    return line
+
+
+def pace_lines(paces: tuple[Pace, ...], override: PaceOverride | None) -> list[str]:
+    return [pace_line("pace used", pace, override) for pace in paces]
+
+
 def waiting_line(moment: datetime) -> str:
     return f"outside operating windows; waiting for the next window at {_when(moment)}"
 
@@ -332,6 +354,7 @@ def run_summary(report: RunReport) -> list[str]:
         )
     )
     lines.extend(compaction_lines(report.compactions))
+    lines.extend(pace_lines(report.paces, report.pace_override))
     lines.extend(space_lines(report.space_start, report.space_end))
     lines.append(stop_line(report.stop))
     return lines
@@ -346,6 +369,7 @@ def last_run(run: RunRecord) -> list[str]:
         )
     )
     lines.extend(f"  {line}" for line in compaction_lines(run.compactions))
+    lines.extend(f"  {line}" for line in pace_lines(run.paces, run.pace_override))
     lines.extend(f"  {line}" for line in space_lines(run.space_start, run.space_end))
     return lines
 

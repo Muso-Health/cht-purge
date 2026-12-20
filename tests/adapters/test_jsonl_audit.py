@@ -9,7 +9,7 @@ import pytest
 from cht_purge.adapters.jsonl_audit import AuditLogError, JsonlAuditLog
 from cht_purge.application.ports import AuditLogBusyError
 from cht_purge.domain.audit import BatchRecord, IndexCatchUp, PurgeOutcome, RunRecord
-from cht_purge.domain.batch import Discarded, DiscardKind, PurgeStatus
+from cht_purge.domain.batch import BatchSize, Discarded, DiscardKind, PurgeStatus
 from cht_purge.domain.compaction import CompactionSighting
 from cht_purge.domain.health import (
     ActiveTask,
@@ -22,6 +22,7 @@ from cht_purge.domain.health import (
 )
 from cht_purge.domain.identifiers import CandidateId, DocumentId, SequenceNumber
 from cht_purge.domain.indexes import DatabaseInfo, WatchedIndex
+from cht_purge.domain.pace import Pace, PaceOverride
 from cht_purge.domain.retry import Retry
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WindowSpan
@@ -73,6 +74,9 @@ SPACE_END = SpaceReading(
         StoredSize("nouveau:medic/contacts", 8000, None),
     ),
 )
+
+
+PACES = (Pace(BatchSize(500), 0.0, 8), Pace(BatchSize(500), 0.0, 16))
 
 
 def full_record(number: int = 1) -> BatchRecord:
@@ -142,6 +146,7 @@ def full_record(number: int = 1) -> BatchRecord:
                 Phase.OTHER: 47.11,
             }
         ),
+        pace=PACES[0],
     )
 
 
@@ -253,6 +258,8 @@ def test_runs_are_recorded_and_the_latest_state_wins(tmp_path: Path) -> None:
         compactions=COMPACTIONS,
         space_start=SPACE_START,
         space_end=SPACE_END,
+        paces=PACES,
+        pace_override=PaceOverride(batch_size=500, pause_seconds=0),
     )
     log.finish_run(finished)
     assert JsonlAuditLog(log.path).runs() == (finished,)

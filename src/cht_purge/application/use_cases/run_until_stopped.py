@@ -25,7 +25,7 @@ from cht_purge.domain.batch import PurgeLimits
 from cht_purge.domain.candidates import CandidateSlice, PartitionLimit
 from cht_purge.domain.compaction import CompactionLog, CompactionSighting
 from cht_purge.domain.health import ActiveTask, CompactionKind, HealthSnapshot
-from cht_purge.domain.pace import Pace
+from cht_purge.domain.pace import Pace, PaceOverride
 from cht_purge.domain.run import CandidateSourceChangedError, PurgeRun, RunMode
 from cht_purge.domain.schedule import Proceed, WaitUntil, WhenClosed, WindowSpan, gate
 from cht_purge.domain.space import SpaceReading
@@ -67,6 +67,8 @@ class RunReport:
     compactions: tuple[CompactionSighting, ...] = ()
     space_start: SpaceReading | None = None
     space_end: SpaceReading | None = None
+    paces: tuple[Pace, ...] = ()
+    pace_override: PaceOverride | None = None
 
 
 class RunUntilStopped:
@@ -140,6 +142,7 @@ class RunUntilStopped:
                 source_fingerprint=run.source_fingerprint,
                 window_outlook=self._outlook(now),
                 space_start=space_start,
+                pace_override=self._settings.pace_override,
             )
             with timer.measure(Phase.STATE):
                 self._audit.start_run(started)
@@ -175,6 +178,8 @@ class RunUntilStopped:
                 compactions=finished.compactions,
                 space_start=finished.space_start,
                 space_end=finished.space_end,
+                paces=finished.paces,
+                pace_override=finished.pace_override,
             )
 
     def _loop(
@@ -364,6 +369,7 @@ class RunUntilStopped:
             window_outlook=self._outlook(now),
             compactions=self._compactions.sightings,
             space_end=space_end,
+            paces=run.paces,
         )
         with contextlib.suppress(AuditLogUnavailableError):
             self._audit.finish_run(finished)

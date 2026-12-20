@@ -144,6 +144,7 @@ class ExecuteNextBatch:
                 retries=self._retries.drain() if self._retries is not None else (),
                 duration_seconds=duration,
                 phases=progress.timer.times,
+                pace=pace,
             )
         )
         self._audit.append(record)

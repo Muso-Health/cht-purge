@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Any
 
 from cht_purge.domain.audit import BatchRecord, IndexCatchUp, PurgeOutcome, RunRecord
-from cht_purge.domain.batch import Discarded, DiscardKind, PurgeStatus
+from cht_purge.domain.batch import BatchSize, Discarded, DiscardKind, PurgeStatus
 from cht_purge.domain.compaction import CompactionSighting
 from cht_purge.domain.health import (
     ActiveTask,
@@ -23,6 +23,7 @@ from cht_purge.domain.health import (
 )
 from cht_purge.domain.identifiers import CandidateId, DocumentId, SequenceNumber
 from cht_purge.domain.indexes import DatabaseInfo, IndexKind, WatchedIndex
+from cht_purge.domain.pace import Pace, PaceOverride
 from cht_purge.domain.retry import Retry
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WindowSpan
@@ -94,6 +95,7 @@ def encode(record: BatchRecord) -> dict[str, Any]:
         ],
         "duration_seconds": record.duration_seconds,
         "phases": encode_phases(record.phases),
+        "pace": encode_pace(record.pace),
     }
 
 
@@ -128,7 +130,43 @@ def encode_run(run: RunRecord) -> dict[str, Any]:
         "compactions": [encode_compaction(c) for c in run.compactions],
         "space_start": encode_space(run.space_start),
         "space_end": encode_space(run.space_end),
+        "paces": [encode_pace(p) for p in run.paces],
+        "pace_override": _encode_override(run.pace_override),
     }
+
+
+def encode_pace(pace: Pace | None) -> dict[str, Any] | None:
+    if pace is None:
+        return None
+    return {
+        "batch_size": pace.batch_size.value,
+        "pause_seconds": pace.pause_seconds,
+        "fetch_concurrency": pace.fetch_concurrency,
+    }
+
+
+def _decode_pace(data: dict[str, Any] | None) -> Pace | None:
+    if data is None:
+        return None
+    return Pace(
+        BatchSize(int(data["batch_size"])),
+        float(data["pause_seconds"]),
+        int(data["fetch_concurrency"]),
+    )
+
+
+def _encode_override(override: PaceOverride | None) -> dict[str, Any] | None:
+    if override is None:
+        return None
+    return {
+        "batch_size": override.batch_size,
+        "pause_seconds": override.pause_seconds,
+        "fetch_concurrency": override.fetch_concurrency,
+    }
+
+
+def _decode_override(data: dict[str, Any] | None) -> PaceOverride | None:
+    return None if data is None else PaceOverride(**data)
 
 
 def encode_space(reading: SpaceReading | None) -> dict[str, Any] | None:
@@ -242,6 +280,8 @@ def decode_run(data: dict[str, Any]) -> RunRecord:
         compactions=tuple(_decode_compaction(c) for c in data.get("compactions", ())),
         space_start=_decode_space(data.get("space_start")),
         space_end=_decode_space(data.get("space_end")),
+        paces=tuple(p for p in map(_decode_pace, data.get("paces", ())) if p is not None),
+        pace_override=_decode_override(data.get("pace_override")),
     )
 
 
@@ -366,6 +406,7 @@ def decode(data: dict[str, Any]) -> BatchRecord:
         ),
         duration_seconds=data.get("duration_seconds"),
         phases=_decode_phases(data.get("phases")),
+        pace=_decode_pace(data.get("pace")),
     )
 
 

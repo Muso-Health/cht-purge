@@ -214,3 +214,63 @@ def test_sizes_are_written_in_decimal_units() -> None:
     assert render.size_text(1_500_000_000_000) == "1.50 TB"
     assert render.signed_size(-2_500_000) == "-2.50 MB"
     assert render.signed_size(0) == "+0 B"
+
+
+class TestPaceOptions:
+    def test_options_set_the_pace_of_this_run_only(self, cli: Cli) -> None:
+        args = ("--batch-size", "3", "--pause-seconds", "0", "--fetch-concurrency", "4")
+        assert cli("run", *EXECUTE, *args) == EXIT_OK
+        text = cli.out.getvalue()
+        assert "pace for this run: batch size 3, pause 0s, fetch concurrency 4" in text
+        assert (
+            "pace used: batch size 3, pause 0s, fetch concurrency 4"
+            " (given for this run: batch size, pause, fetch concurrency)"
+        ) in text
+        (batch,) = cli.audit()
+        assert batch["requested"] == ["a", "b", "c"]
+        assert batch["pace"] == {"batch_size": 3, "pause_seconds": 0.0, "fetch_concurrency": 4}
+        run = cli.runs()[-1]
+        assert run["pace_override"] == {
+            "batch_size": 3,
+            "pause_seconds": 0.0,
+            "fetch_concurrency": 4,
+        }
+
+    def test_without_options_the_configured_pace_is_shown(self, cli: Cli) -> None:
+        assert cli("run", *EXECUTE) == EXIT_OK
+        assert "pace used: batch size 2, pause 30s, fetch concurrency 1\n" in cli.out.getvalue()
+        assert "pace for this run" not in cli.out.getvalue()
+
+    def test_only_the_given_values_change(self, cli: Cli) -> None:
+        assert cli("run", *EXECUTE, "--fetch-concurrency", "4") == EXIT_OK
+        assert (
+            "pace used: batch size 2, pause 30s, fetch concurrency 4"
+            " (given for this run: fetch concurrency)"
+        ) in cli.out.getvalue()
+
+    def test_out_of_range_values_are_refused_before_anything_runs(self, cli: Cli) -> None:
+        assert cli("run", *EXECUTE, "--batch-size", "1001") == EXIT_ERROR
+        assert "--batch-size: batch size must be between 1 and 1000" in cli.output
+        assert cli.couch.requests == []
+        assert cli("run", "--fetch-concurrency", "0") == EXIT_ERROR
+        assert "--fetch-concurrency: fetch_concurrency must be between 1 and 32" in cli.output
+        assert cli("run", "--pause-seconds", "-1") == EXIT_ERROR
+        assert "--pause-seconds: pause_seconds must not be negative" in cli.output
+
+    def test_a_batch_size_over_the_server_limit_is_an_alarm(self, cli: Cli) -> None:
+        cli.couch.purge_config = {
+            node: {"max_document_id_number": "2"} for node in ("couchdb@node1", "couchdb@node2")
+        }
+        assert cli("run", *EXECUTE, "--batch-size", "3") == EXIT_ALERT
+        assert "batch_size_over_server_limit" in cli.out.getvalue()
+        assert cli.couch.purge_requests() == []
+
+    def test_the_confirmed_host_is_still_required(self, cli: Cli) -> None:
+        assert cli("run", "--execute", "--batch-size", "3") == EXIT_ERROR
+        assert cli.couch.requests == []
+
+    def test_the_stop_event_carries_the_paces(self, cli: Cli) -> None:
+        assert cli("run", *EXECUTE, "--batch-size", "3", "--log-format", "json") == EXIT_OK
+        (stop,) = of_kind(cli, "run_stopped")
+        assert stop["paces"] == [{"batch_size": 3, "pause_seconds": 30.0, "fetch_concurrency": 1}]
+        assert stop["pace_override"]["batch_size"] == 3

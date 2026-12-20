@@ -10,11 +10,13 @@ from typing import Any, LiteralString
 
 from psycopg.types.json import Jsonb
 
-from cht_purge.adapters.audit_codec import decode, encode
+from cht_purge.adapters.audit_codec import decode, encode, encode_pace
 from cht_purge.application.ports import AuditLogBusyError
 from cht_purge.domain.audit import BatchRecord, RunRecord
+from cht_purge.domain.batch import BatchSize
 from cht_purge.domain.compaction import CompactionSighting
 from cht_purge.domain.health import CompactionKind
+from cht_purge.domain.pace import Pace, PaceOverride
 from cht_purge.domain.progress import Alert
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WindowSpan
@@ -30,7 +32,8 @@ _RUN_COLUMNS = (
     " finished_at, stop_reason, stop_detail, batches,"
     " outlook_window, outlook_opens_at, outlook_closes_at, retries, purged, wall_seconds,"
     " fetch_seconds, purge_seconds, catch_up_seconds, pause_seconds, state_seconds,"
-    " health_seconds, waiting_seconds, other_seconds"
+    " health_seconds, waiting_seconds, other_seconds,"
+    " paces, option_batch_size, option_pause_seconds, option_fetch_concurrency"
 )
 
 _RUN_PHASES = (
@@ -119,6 +122,26 @@ def _space(rows: list[tuple[Any, ...]], moment: str) -> SpaceReading | None:
     )
 
 
+def _option_columns(override: PaceOverride | None) -> dict[str, Any]:
+    return {
+        "option_batch_size": override.batch_size if override else None,
+        "option_pause_seconds": override.pause_seconds if override else None,
+        "option_fetch_concurrency": override.fetch_concurrency if override else None,
+    }
+
+
+def _override(options: tuple[Any, ...]) -> PaceOverride | None:
+    return PaceOverride(*options) if any(v is not None for v in options) else None
+
+
+def _pace(data: dict[str, Any]) -> Pace:
+    return Pace(
+        BatchSize(int(data["batch_size"])),
+        float(data["pause_seconds"]),
+        int(data["fetch_concurrency"]),
+    )
+
+
 def _compaction_columns(sightings: tuple[CompactionSighting, ...]) -> dict[str, list[Any]]:
     return {
         "c_kind": [s.kind.value for s in sightings],
@@ -150,14 +173,15 @@ _APPEND: LiteralString = """
             doc_count_after, update_seq_before, update_seq_after, purge_seq_before,
             purge_seq_after, stop_reason, stop_detail, alert, retries, duration_seconds,
             purge_seconds, catch_up_seconds, health_seconds, state_seconds, other_seconds,
-            record)
+            record, pace_batch_size, pace_pause_seconds, pace_fetch_concurrency)
         VALUES (%(list)s, %(target)s, %(run_id)s, %(batch_number)s, %(mode)s, %(partition)s,
             %(window)s, %(started_at)s, %(finished_at)s, %(requested)s, %(purged)s,
             %(discarded)s, %(consumed)s, %(purge_status)s, %(http_status)s, %(latency)s,
             %(fetch_seconds)s, %(doc_before)s, %(doc_after)s, %(update_before)s,
             %(update_after)s, %(purge_before)s, %(purge_after)s, %(reason)s, %(detail)s,
             %(alert)s, %(retries)s, %(duration)s, %(purge_seconds)s, %(catch_up_seconds)s,
-            %(health_seconds)s, %(state_seconds)s, %(other_seconds)s, %(record)s)
+            %(health_seconds)s, %(state_seconds)s, %(other_seconds)s, %(record)s,
+            %(pace_batch_size)s, %(pace_pause_seconds)s, %(pace_fetch_concurrency)s)
         ON CONFLICT DO NOTHING
         RETURNING list, target, run_id, batch_number
     ),
@@ -203,7 +227,9 @@ class PostgresAuditLog:
             window_outlook=WindowSpan(window, opens_at, closes_at) if window else None,
             retries=retries,
             purged=purged,
-            timing=_timing(wall, tuple(row[15:])),
+            timing=_timing(wall, tuple(row[15:23])),
+            paces=tuple(_pace(p) for p in row[23]),
+            pace_override=_override(row[24:27]),
         )
 
     @record_keeping
@@ -212,12 +238,16 @@ class PostgresAuditLog:
         self._execute(
             "WITH run_row AS (INSERT INTO run (list, target, run_id, mode, max_batches,"
             " started_at, source_fingerprint, outlook_window, outlook_opens_at,"
-            " outlook_closes_at)"
+            " outlook_closes_at, option_batch_size, option_pause_seconds,"
+            " option_fetch_concurrency)"
             " VALUES (%(list)s, %(target)s, %(run_id)s, %(mode)s,"
             " %(max_batches)s, %(started_at)s, %(fingerprint)s, %(window)s, %(opens_at)s,"
-            " %(closes_at)s) ON CONFLICT DO NOTHING RETURNING list, target, run_id) " + _SIZES,
+            " %(closes_at)s, %(option_batch_size)s, %(option_pause_seconds)s,"
+            " %(option_fetch_concurrency)s) ON CONFLICT DO NOTHING RETURNING list, target, run_id) "
+            + _SIZES,
             {
                 **_size_columns("start", run.space_start),
+                **_option_columns(run.pace_override),
                 **self._key(),
                 **_outlook(run.window_outlook),
                 "run_id": run.run_id,
@@ -241,7 +271,7 @@ class PostgresAuditLog:
             " purge_seconds = %(purge_seconds)s, catch_up_seconds = %(catch_up_seconds)s,"
             " pause_seconds = %(pause_seconds)s, state_seconds = %(state_seconds)s,"
             " health_seconds = %(health_seconds)s, waiting_seconds = %(waiting_seconds)s,"
-            " other_seconds = %(other_seconds)s"
+            " other_seconds = %(other_seconds)s, paces = %(paces)s"
             " WHERE list = %(list)s AND target = %(target)s AND run_id = %(run_id)s"
             " RETURNING list, target, run_id),"
             " run_row AS (SELECT * FROM finished),"
@@ -260,6 +290,7 @@ class PostgresAuditLog:
                 "purged": run.purged,
                 **_timing_columns(run.timing),
                 **_compaction_columns(run.compactions),
+                "paces": Jsonb([encode_pace(p) for p in run.paces]),
             },
         )
 
@@ -302,6 +333,9 @@ class PostgresAuditLog:
             "duration": record.duration_seconds,
             **_batch_phases(record),
             "record": Jsonb(encode(record)),
+            "pace_batch_size": record.pace.batch_size.value if record.pace else None,
+            "pace_pause_seconds": record.pace.pause_seconds if record.pace else None,
+            "pace_fetch_concurrency": record.pace.fetch_concurrency if record.pace else None,
             "labels": [c.index.label for c in record.catch_up],
             "catch_up_seconds_each": [c.seconds for c in record.catch_up],
             "caught_up_each": [c.caught_up for c in record.catch_up],

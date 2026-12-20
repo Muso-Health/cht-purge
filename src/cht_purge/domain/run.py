@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 from .audit import BatchRecord
 from .candidates import CandidateCursor, CandidateSlice
+from .pace import Pace
 from .run_mode import RunMode
 from .stop import Stop, StopReason
 
@@ -76,6 +77,7 @@ class PurgeRun:
         self.last_record: BatchRecord | None = None
         self.purged = 0
         self.retries = 0
+        self.paces: tuple[Pace, ...] = ()
         self._next_batch_number = next_batch_number
         self._cursor: CandidateCursor | None = None
         self._open: tuple[int, CandidateSlice] | None = None
@@ -150,6 +152,8 @@ class PurgeRun:
         self.last_record = record
         self.purged += len(record.purged)
         self.retries += len(record.retries)
+        if record.pace is not None and record.pace not in self.paces:
+            self.paces = (*self.paces, record.pace)
         if record.stop is not None:
             self.halt(record.stop)
         elif self.max_batches is not None and self.batches_done >= self.max_batches:

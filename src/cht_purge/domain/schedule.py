@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import dataclasses
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from enum import IntEnum, StrEnum
 
-from .pace import Pace
+from .pace import Pace, PaceOverride
 from .stop import Stop, StopReason
 
 SEARCH_DAYS = 400
@@ -148,6 +149,11 @@ class Schedule:
     zone: tzinfo
     windows: tuple[Window, ...]
     exclusions: tuple[Exclusion, ...] = ()
+
+    def paced(self, override: PaceOverride) -> Schedule:
+        """The same windows, each with its pace overridden."""
+        windows = tuple(dataclasses.replace(w, pace=override.apply(w.pace)) for w in self.windows)
+        return dataclasses.replace(self, windows=windows)
 
     def at(self, moment: datetime) -> WindowState:
         if moment.tzinfo is None:

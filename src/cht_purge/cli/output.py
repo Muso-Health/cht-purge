@@ -14,6 +14,7 @@ from typing import Any, Protocol, TextIO
 from cht_purge.adapters.audit_codec import (
     encode,
     encode_compaction,
+    encode_pace,
     encode_phases,
     encode_space,
 )
@@ -199,6 +200,16 @@ class JsonOutput:
             abandoned_runs=list(report.abandoned),
             retries=report.retries,
             compactions=[encode_compaction(c) for c in report.compactions],
+            paces=[encode_pace(p) for p in report.paces],
+            pace_override=(
+                {
+                    "batch_size": report.pace_override.batch_size,
+                    "pause_seconds": report.pace_override.pause_seconds,
+                    "fetch_concurrency": report.pace_override.fetch_concurrency,
+                }
+                if report.pace_override
+                else None
+            ),
             space_start=encode_space(report.space_start),
             space_end=encode_space(report.space_end),
             space_change=[
