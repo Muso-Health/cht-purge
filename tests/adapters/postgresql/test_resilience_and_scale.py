@@ -205,3 +205,76 @@ class TestScale:
         again = source.next_pending(DOCUMENT, None, 100)
         assert again == first
         assert time.perf_counter() - started < 0.05, "a run start must not rescan settled ones"
+
+
+TIGHT_SESSION = "-c work_mem=64kB -c temp_file_limit=2MB"
+STORED = 300_000
+FILE_ROWS = 5_000
+
+
+def store_synthetic(database: Database, list_name: str, count: int) -> None:
+    """``count`` candidates c0000001... in partitions 2015-2022, loaded by one earlier import."""
+    with database.connection.transaction():
+        database.connection.execute(
+            "INSERT INTO candidate_list (name) VALUES (%s) ON CONFLICT DO NOTHING", (list_name,)
+        )
+        database.connection.execute(
+            "INSERT INTO candidate_import (id, list, source, file_sha256, started_at,"
+            " finished_at) VALUES (1000000, %s, 'synthetic', '', now(), now())",
+            (list_name,),
+        )
+        database.connection.execute(
+            "INSERT INTO candidate (list, candidate_id, form, partition, import_id)"
+            " SELECT %s, 'c' || lpad(i::text, 8, '0'), 'f', (2015 + i %% 8)::text, 1000000"
+            " FROM generate_series(1, %s) i",
+            (list_name, count),
+        )
+        database.connection.execute(
+            "INSERT INTO partition_size SELECT list, partition, count(*) FROM candidate"
+            " GROUP BY 1, 2"
+        )
+    database.connection.execute("ANALYZE candidate")
+
+
+def candidate_reads(database_url: str, schema: str, inserted: int) -> tuple[int, int]:
+    """Rows inserted into and read from the candidate table so far, once the statistics show
+    ``inserted`` rows."""
+    query = (
+        "SELECT n_tup_ins, coalesce(seq_tup_read, 0) + coalesce(idx_tup_fetch, 0)"
+        " FROM pg_stat_user_tables WHERE schemaname = %s AND relname = 'candidate'"
+    )
+    with psycopg.connect(database_url, autocommit=True) as observer:
+        for _ in range(50):
+            row = observer.execute(query, (schema,)).fetchone()
+            if row is not None and row[0] >= inserted:
+                return int(row[0]), int(row[1])
+            observer.execute("SELECT pg_stat_clear_snapshot()")
+            time.sleep(0.1)
+    raise AssertionError("the table statistics never showed the inserted candidates")
+
+
+class TestImportAtScale:
+    def test_a_file_costs_temporary_space_in_proportion_to_itself(
+        self, database: Database, database_url: str, schema: str, tmp_path: Path
+    ) -> None:
+        store_synthetic(database, LIST, STORED)
+        known = [f"c{i:08d}" for i in range(1, FILE_ROWS // 2 + 1)]
+        new = [f"n{i:08d}" for i in range(FILE_ROWS // 2)]
+        path = tmp_path / "more.csv"
+        path.write_text(
+            "id,form,partition\n"
+            + "".join(f"{c},f,{2015 + int(c[1:]) % 8}\n" for c in known)
+            + "".join(f"{c},f,2016\n" for c in new),
+            encoding="utf-8",
+        )
+        before = candidate_reads(database_url, schema, 0)
+        tight = psycopg.conninfo.make_conninfo(database_url, options=TIGHT_SESSION)
+        with Database(tight, schema) as limited:
+            imported = load_csv(limited, LIST, path, FakeClock(T0))
+        assert (imported.new, imported.known) == (len(new), len(known))
+        after = candidate_reads(database_url, schema, before[0] + len(new))
+        assert after[1] - before[1] < 4 * FILE_ROWS, "the import read the stored candidates"
+        (total,) = database.connection.execute(
+            "SELECT sum(candidates) FROM partition_size WHERE list = %s", (LIST,)
+        ).fetchone() or (0,)
+        assert total == STORED + len(new)

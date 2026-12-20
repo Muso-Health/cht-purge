@@ -2,6 +2,8 @@ PY ?= .venv/bin/python
 
 PG_CONTAINER ?= cht-purge-test-pg
 PG_PORT ?= 55432
+# The oldest PostgreSQL the tool supports, as on Cloud SQL instances still on 14.
+PG_IMAGE ?= postgres:14
 TEST_DATABASE_URL ?= postgresql://postgres:test@127.0.0.1:$(PG_PORT)/cht_purge_test
 GCS_CONTAINER ?= cht-purge-test-gcs
 GCS_PORT ?= 54443
@@ -33,7 +35,7 @@ test:
 pg-up:
 	docker run -d --rm --name $(PG_CONTAINER) -e POSTGRES_PASSWORD=test \
 		-e POSTGRES_DB=cht_purge_test -p 127.0.0.1:$(PG_PORT):5432 --tmpfs /var/lib/postgresql/data \
-		postgres:16-alpine
+		$(PG_IMAGE)
 
 pg-down:
 	docker stop $(PG_CONTAINER)

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import replace
-from typing import cast
+from typing import LiteralString, cast
 
 import psycopg
 
@@ -119,7 +119,7 @@ class PostgresCandidateLoader:
                     copy.write_row((candidate.id, candidate.form, candidate.partition))
                 sha256 = reading.sha256
             cursor.execute("ANALYZE staged")
-            _validate(cursor, list_name)
+            _validate(cursor)
             cursor.execute(
                 "INSERT INTO candidate_list (name) VALUES (%s) ON CONFLICT DO NOTHING", (list_name,)
             )
@@ -131,28 +131,34 @@ class PostgresCandidateLoader:
             assert row is not None
             import_id = int(row[0])
             cursor.execute(
-                "INSERT INTO candidate (list, candidate_id, form, partition, import_id)"
-                " SELECT DISTINCT %s, candidate_id, form, partition, %s FROM staged"
-                " ON CONFLICT DO NOTHING",
-                (list_name, import_id),
+                "CREATE TEMP TABLE inserted (candidate_id text, partition text) ON COMMIT DROP"
             )
             cursor.execute(
+                "WITH added AS ("
+                " INSERT INTO candidate (list, candidate_id, form, partition, import_id)"
+                " SELECT DISTINCT %s, candidate_id, form, partition, %s::bigint FROM staged"
+                " ORDER BY candidate_id"
+                " ON CONFLICT DO NOTHING RETURNING candidate_id, partition)"
+                " INSERT INTO inserted SELECT candidate_id, partition FROM added",
+                (list_name, import_id),
+            )
+            cursor.execute("ANALYZE inserted")
+            _refuse_changes(cursor, list_name)
+            cursor.execute(
                 "INSERT INTO partition_size (list, partition, candidates)"
-                " SELECT list, partition, count(*) FROM candidate"
-                " WHERE list = %s AND import_id = %s GROUP BY list, partition"
+                " SELECT %s, partition, count(*) FROM inserted GROUP BY partition"
                 " ON CONFLICT (list, partition)"
                 " DO UPDATE SET candidates = partition_size.candidates + excluded.candidates",
-                (list_name, import_id),
+                (list_name,),
             )
             cursor.execute(
                 "UPDATE target t SET frontier_partition = f.partition,"
                 " frontier_candidate = f.candidate_id"
-                " FROM (SELECT partition, candidate_id FROM candidate"
-                "       WHERE list = %(list)s AND import_id = %(import)s"
+                " FROM (SELECT partition, candidate_id FROM inserted"
                 "       ORDER BY partition, candidate_id LIMIT 1) f"
-                " WHERE t.list = %(list)s AND t.frontier_partition IS NOT NULL"
+                " WHERE t.list = %s AND t.frontier_partition IS NOT NULL"
                 " AND (f.partition, f.candidate_id) < (t.frontier_partition, t.frontier_candidate)",
-                {"list": list_name, "import": import_id},
+                (list_name,),
             )
             counts = tuple(
                 PartitionCount(str(p), int(rows), int(new), int(distinct) - int(new))
@@ -161,10 +167,9 @@ class PostgresCandidateLoader:
                     " FROM (SELECT partition, count(*) AS rows,"
                     "       count(DISTINCT candidate_id) AS distinct_ids"
                     "       FROM staged GROUP BY partition) s"
-                    " LEFT JOIN (SELECT partition, count(*) AS new FROM candidate"
-                    "       WHERE list = %s AND import_id = %s GROUP BY partition) n"
-                    " USING (partition) ORDER BY s.partition",
-                    (list_name, import_id),
+                    " LEFT JOIN (SELECT partition, count(*) AS new FROM inserted"
+                    "       GROUP BY partition) n"
+                    " USING (partition) ORDER BY s.partition"
                 ).fetchall()
             )
             imported = FileImport(file, import_id, sha256, counts)
@@ -250,7 +255,8 @@ def _end(connection: Connection, import_run: int, summary: ImportSummary, clock:
     )
 
 
-def _validate(cursor: psycopg.Cursor[tuple[object, ...]], list_name: str) -> None:
+def _validate(cursor: psycopg.Cursor[tuple[object, ...]]) -> None:
+    """Checks of the file on its own."""
     empty = cursor.execute(
         "SELECT count(*) FROM staged"
         " WHERE coalesce(candidate_id, '') = '' OR coalesce(partition, '') = ''"
@@ -268,15 +274,27 @@ def _validate(cursor: psycopg.Cursor[tuple[object, ...]], list_name: str) -> Non
             "candidate(s) listed more than once with different form or partition: "
             + _sample(contradictions)
         )
-    changed = cursor.execute(
-        "WITH changed AS ("
-        " SELECT DISTINCT s.candidate_id FROM staged s JOIN candidate c"
-        " ON c.list = %s AND c.candidate_id = s.candidate_id"
-        " WHERE c.form IS DISTINCT FROM s.form OR c.partition <> s.partition)"
-        " SELECT (SELECT count(*) FROM changed),"
-        " array(SELECT candidate_id FROM changed ORDER BY candidate_id LIMIT %s)",
-        (list_name, SAMPLE),
-    ).fetchone()
+
+
+# Only the rows the insert left alone were known before; each is compared with one primary-key
+# probe, so the check costs the file's known rows, never the size of the list.
+_CHANGED: LiteralString = (
+    "WITH known AS ("
+    " SELECT DISTINCT s.candidate_id, s.form, s.partition FROM staged s"
+    " WHERE NOT EXISTS (SELECT 1 FROM inserted i WHERE i.candidate_id = s.candidate_id)"
+    " ORDER BY s.candidate_id),"
+    " changed AS ("
+    " SELECT k.candidate_id FROM known k"
+    " CROSS JOIN LATERAL (SELECT form, partition FROM candidate c"
+    " WHERE c.list = %s AND c.candidate_id = k.candidate_id LIMIT 1) c"
+    " WHERE c.form IS DISTINCT FROM k.form OR c.partition <> k.partition)"
+    " SELECT (SELECT count(*) FROM changed),"
+    " array(SELECT candidate_id FROM changed ORDER BY candidate_id LIMIT %s)"
+)
+
+
+def _refuse_changes(cursor: psycopg.Cursor[tuple[object, ...]], list_name: str) -> None:
+    changed = cursor.execute(_CHANGED, (list_name, SAMPLE)).fetchone()
     if changed and changed[0]:
         raise CandidateImportError(
             f"{changed[0]} candidate(s) already in list {list_name!r} differ in form or "
