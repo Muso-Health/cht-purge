@@ -3,21 +3,49 @@
 from __future__ import annotations
 
 import dataclasses
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 
 from .audit import BatchRecord
+from .batch import PurgeStatus
 from .candidates import CandidateCursor, CandidateSlice
 from .pace import Pace
 from .run_mode import RunMode
 from .stop import Stop, StopReason
 
 __all__ = [
+    "BatchResult",
     "CandidateSourceChangedError",
     "Checkpoint",
     "PurgeRun",
     "RunMode",
 ]
+
+
+class BatchResult(StrEnum):
+    """What one batch came to; every batch has exactly one result."""
+
+    PURGED = "purged"
+    NOTHING_TO_PURGE = "nothing_to_purge"
+    DRY_RUN = "dry_run"
+    STOPPED_BEFORE_PURGE = "stopped_before_purge"
+    PURGE_FAILED = "purge_failed"
+
+    @classmethod
+    def of(cls, record: BatchRecord) -> BatchResult:
+        if record.purged:
+            return cls.PURGED
+        match record.purge.status:
+            case PurgeStatus.NOTHING_TO_PURGE:
+                return cls.NOTHING_TO_PURGE
+            case PurgeStatus.SKIPPED_DRY_RUN:
+                return cls.DRY_RUN
+            case PurgeStatus.NOT_ATTEMPTED:
+                return cls.STOPPED_BEFORE_PURGE
+            case _:
+                return cls.PURGE_FAILED
 
 
 class CandidateSourceChangedError(Exception):
@@ -78,6 +106,7 @@ class PurgeRun:
         self.purged = 0
         self.retries = 0
         self.paces: tuple[Pace, ...] = ()
+        self._results: Counter[BatchResult] = Counter()
         self._next_batch_number = next_batch_number
         self._cursor: CandidateCursor | None = None
         self._open: tuple[int, CandidateSlice] | None = None
@@ -138,6 +167,14 @@ class PurgeRun:
         self._open = (self._next_batch_number, candidates)
         return self._next_batch_number
 
+    @property
+    def batch_results(self) -> tuple[tuple[BatchResult, int], ...]:
+        """How many batches came to each result, in a fixed order, results never reached left
+        out."""
+        return tuple(
+            (result, self._results[result]) for result in BatchResult if self._results[result]
+        )
+
     def record(self, record: BatchRecord) -> BatchRecord:
         """Close the open batch; return its record with the stop reason the run reached, if any."""
         if self._open is None:
@@ -151,6 +188,7 @@ class PurgeRun:
         self.batches_done += 1
         self.last_record = record
         self.purged += len(record.purged)
+        self._results[BatchResult.of(record)] += 1
         self.retries += len(record.retries)
         if record.pace is not None and record.pace not in self.paces:
             self.paces = (*self.paces, record.pace)

@@ -274,3 +274,10 @@ class TestPaceOptions:
         (stop,) = of_kind(cli, "run_stopped")
         assert stop["paces"] == [{"batch_size": 3, "pause_seconds": 30.0, "fetch_concurrency": 1}]
         assert stop["pace_override"]["batch_size"] == 3
+
+
+def test_the_stop_event_counts_batches_by_result(cli: Cli) -> None:
+    assert cli("run", "--max-batches", "2", "--log-format", "json") == EXIT_OK
+    (stop,) = of_kind(cli, "run_stopped")
+    assert stop["batches"] == 2
+    assert stop["batch_results"] == {"dry_run": 2}

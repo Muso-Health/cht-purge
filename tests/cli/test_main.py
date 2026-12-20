@@ -152,6 +152,15 @@ class TestRun:
         assert "node_missing" in cli.output
         assert cli.couch.purge_requests() == []
 
+    def test_the_summary_tells_batches_apart_by_result(self, cli: Cli) -> None:
+        assert cli("run", "--max-batches", "2") == EXIT_OK
+        assert "2 batch(es) (2 dry run), 0 document(s) purged, 0 retries" in cli.output
+
+    def test_a_failed_purge_is_named_in_the_summary(self, cli: Cli) -> None:
+        cli.couch.overrides[("POST", "/medic/_purge")] = httpx.Response(500, json={"error": "x"})
+        assert cli("run", *EXECUTE) == EXIT_ALERT
+        assert "1 batch(es) (1 purge failed), 0 document(s) purged" in cli.output
+
     def test_purge_failure_is_audited(self, cli: Cli) -> None:
         cli.couch.overrides[("POST", "/medic/_purge")] = httpx.Response(500, json={"error": "x"})
         assert cli("run", "--execute", "--confirm-host", "cht.example.org") == EXIT_ALERT
@@ -371,7 +380,9 @@ class TestTimes:
     def test_the_summary_shows_the_wall_clock_time_and_its_breakdown(self, cli: Cli) -> None:
         assert cli("run", *EXECUTE, "--max-batches", "2") == EXIT_OK
         output = cli.output
-        assert "2 batch(es), 2 document(s) purged, 0 retries" in output
+        assert (
+            "2 batch(es) (1 purged, 1 nothing to purge), 2 document(s) purged, 0 retries" in output
+        )
         assert (
             "started 2026-03-01T09:00:00+00:00, ended 2026-03-01T09:00:30+00:00, "
             "wall-clock 30.0s" in output

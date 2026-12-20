@@ -48,8 +48,8 @@ def make(
 
 
 class TestReadOnlyRequests:
-    @pytest.mark.parametrize("status", [502, 503, 504])
-    def test_a_gateway_failure_is_retried(self, status: int) -> None:
+    @pytest.mark.parametrize("status", [500, 502, 503, 504])
+    def test_a_server_or_gateway_failure_is_retried(self, status: int) -> None:
         server = Scripted(httpx.Response(status, text="no backend"))
         http, recorder, sleeps = make(server)
         assert http.get("/medic/a").body == {"ok": True}
@@ -83,7 +83,22 @@ class TestReadOnlyRequests:
             http.get("/medic/a")
         assert sleeps == [0.5, 0.7]
 
-    @pytest.mark.parametrize("status", [400, 401, 404, 500])
+    def test_the_proxy_generic_server_error_is_retried(self) -> None:
+        server = Scripted(httpx.Response(500, json={"code": 500, "error": "Server error"}))
+        http, recorder, _ = make(server)
+        assert http.get("/medic/_design/medic/_info").status == 200
+        (retry,) = recorder.drain()
+        assert retry.reason == 'HTTP 500 {"code":500,"error":"Server error"}'
+
+    def test_a_persistent_server_error_raises_after_the_last_attempt(self) -> None:
+        server = Scripted(*[httpx.Response(500, text="Server error")] * 5)
+        http, recorder, _ = make(server)
+        with pytest.raises(UnexpectedResponseError, match=r"HTTP 500 Server error \(3 attempts\)"):
+            http.get("/medic/_design/medic/_info")
+        assert len(server.requests) == 3
+        assert len(recorder.drain()) == 2
+
+    @pytest.mark.parametrize("status", [400, 401, 403, 404, 501])
     def test_other_errors_are_not_retried(self, status: int) -> None:
         server = Scripted(httpx.Response(status, json={"error": "x"}))
         http, recorder, sleeps = make(server)
@@ -117,7 +132,16 @@ class TestReadOnlyRequests:
 
 
 class TestWritingRequests:
-    @pytest.mark.parametrize("failure", [httpx.Response(503), timeout])
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            httpx.Response(500),
+            httpx.Response(502),
+            httpx.Response(503),
+            httpx.Response(504),
+            timeout,
+        ],
+    )
     def test_a_post_that_writes_is_never_retried(self, failure: Step) -> None:
         server = Scripted(failure)
         http, recorder, sleeps = make(server)

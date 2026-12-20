@@ -350,12 +350,20 @@ Each batch line ends with its total duration and its phases; the run summary
 gives the start, the end, the wall-clock time and how it was spent:
 
 ```
-5 batch(es), 446 document(s) purged, 1 retries
+5 batch(es) (4 purged, 1 stopped before purging), 446 document(s) purged, 1 retries
 server purge limits: 100 document ids, 1000 revisions per request
 started 2026-03-07T09:00:00+00:00, ended 2026-03-07T09:03:32+00:00, wall-clock 3m32s
 time: fetch 20.1s (9%), purge 7.5s (4%), index catch-up 95.0s (45%), pause 40.0s (19%), state recording 3.0s (1%), health checks 46.0s (22%), other 0.4s (0%)
 rate: 7574 documents/h, 84.9 batches/h
 ```
+
+The batches are split by result: *purged* (the batch purged at least one
+document, even if the run stopped after it), *nothing to purge* (no candidate
+was eligible), *dry run*, *stopped before purging* (the run stopped during the
+batch before its purge was sent, for example on a failed index read; nothing
+was purged and its candidates stay pending), and *purge failed* (the purge was
+sent and nothing was confirmed). The `run_stopped` event carries the same split
+as `batch_results`. `status` and `report_runs` keep the total only.
 
 The phases add up to the wall-clock time. *State recording* is every write
 and read of run state (outcomes, batch records, the next candidates); *health
@@ -368,7 +376,7 @@ same figures are stored with the run (`report_runs`) and shown by `status`.
 
 **Transient failures.** Read requests (fetching revisions, index and health
 probes, database info, existence checks) are retried after a connection error,
-a timeout or HTTP 502, 503 or 504, with waits doubling from
+a timeout or HTTP 500, 502, 503 or 504, with waits doubling from
 `instance.retries.first_delay_seconds`, at most `max_attempts` attempts and
 `max_wait_seconds` of waiting per request. Each retry is logged (a `retry`
 event in JSON) and counted in the batch line, the summary and the records. A

@@ -200,6 +200,7 @@ class JsonOutput:
             abandoned_runs=list(report.abandoned),
             retries=report.retries,
             compactions=[encode_compaction(c) for c in report.compactions],
+            batch_results={result.value: count for result, count in report.batch_results},
             paces=[encode_pace(p) for p in report.paces],
             pace_override=(
                 {

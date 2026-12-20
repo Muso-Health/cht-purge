@@ -17,7 +17,7 @@ from .retries import RetryRecorder
 
 USER_AGENT = f"cht-purge/{__version__}"
 
-TRANSIENT_STATUSES = frozenset({502, 503, 504})
+TRANSIENT_STATUSES = frozenset({500, 502, 503, 504})
 
 
 @dataclass(frozen=True)
@@ -69,12 +69,12 @@ class _TransientError(Exception):
 
 
 class UnavailableError(UnexpectedResponseError):
-    """A connection failure, timeout or HTTP 502, 503 or 504 that outlasted every retry."""
+    """A connection failure, timeout or HTTP 500, 502, 503 or 504 that outlasted every retry."""
 
 
 class JsonHttp:
     """Read-only requests are retried after a transient failure (connection error, timeout,
-    HTTP 502, 503 or 504) as ``retry`` allows; a request that writes is sent once."""
+    HTTP 500, 502, 503 or 504) as ``retry`` allows; a request that writes is sent once."""
 
     def __init__(
         self,

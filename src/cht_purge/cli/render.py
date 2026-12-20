@@ -21,7 +21,7 @@ from cht_purge.domain.compaction import CompactionSighting
 from cht_purge.domain.health import ActiveTask, CompactionKind, HealthSnapshot
 from cht_purge.domain.pace import Pace, PaceOverride
 from cht_purge.domain.retry import Retry
-from cht_purge.domain.run import RunMode
+from cht_purge.domain.run import BatchResult, RunMode
 from cht_purge.domain.schedule import WindowState
 from cht_purge.domain.space import SpaceReading, space_change
 from cht_purge.domain.stop import Stop
@@ -296,8 +296,25 @@ def duration(seconds: float) -> str:
     return f"{hours}h{minutes:02d}m{rest:02d}s"
 
 
-def counts_line(batches: int, purged: int, retries: int) -> str:
-    return f"{batches} batch(es), {purged} document(s) purged, {retries} retries"
+_RESULT_NAMES = {
+    BatchResult.PURGED: "purged",
+    BatchResult.NOTHING_TO_PURGE: "nothing to purge",
+    BatchResult.DRY_RUN: "dry run",
+    BatchResult.STOPPED_BEFORE_PURGE: "stopped before purging",
+    BatchResult.PURGE_FAILED: "purge failed",
+}
+
+
+def counts_line(
+    batches: int,
+    purged: int,
+    retries: int,
+    results: tuple[tuple[BatchResult, int], ...] | None = None,
+) -> str:
+    split = ""
+    if results:
+        split = " (" + ", ".join(f"{count} {_RESULT_NAMES[r]}" for r, count in results) + ")"
+    return f"{batches} batch(es){split}, {purged} document(s) purged, {retries} retries"
 
 
 def times_lines(
@@ -345,7 +362,7 @@ def run_summary(report: RunReport) -> list[str]:
         lines.extend(f"  {s.reason}: {s.detail}" for s in report.preflight.stops)
     if report.records_error is not None:
         lines.append(f"WARNING records unavailable: {report.records_error}")
-    lines.append(counts_line(report.batches, report.purged, report.retries))
+    lines.append(counts_line(report.batches, report.purged, report.retries, report.batch_results))
     if report.server_limits is not None:
         lines.append(limits_line(report.server_limits))
     lines.extend(

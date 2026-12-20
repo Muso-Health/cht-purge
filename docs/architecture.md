@@ -109,7 +109,7 @@ PostgreSQL driver inside its adapter package.
     is left alone. Findings are recorded before any repair, and a finding is
     closed at most once.
 18. Only read requests are retried, and only after a connection failure, a
-    timeout or HTTP 502, 503 or 504, within the retry policy. A purge request is
+    timeout or HTTP 500, 502, 503 or 504, within the retry policy. A purge request is
     never retried. A failure that outlasts the retries is an alert, never a
     reason to change the method used.
 19. A run does not start when a configured batch size exceeds a known server

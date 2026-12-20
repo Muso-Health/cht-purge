@@ -1,5 +1,5 @@
 import dataclasses
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -13,11 +13,11 @@ from cht_purge.domain.candidates import PartitionLimit
 from cht_purge.domain.compaction import CompactionAction, CompactionPolicy, CompactionRule
 from cht_purge.domain.health import ActiveTask, ClusterHealth, CompactionKind, ProbeSample
 from cht_purge.domain.identifiers import CandidateId, DocumentId, Revision
-from cht_purge.domain.indexes import PollSchedule
+from cht_purge.domain.indexes import IndexState, PollSchedule, WatchedIndex
 from cht_purge.domain.outcomes import OutcomeStatus
 from cht_purge.domain.pace import Pace, PaceOverride
 from cht_purge.domain.retry import Retry
-from cht_purge.domain.run import RunMode
+from cht_purge.domain.run import BatchResult, RunMode
 from cht_purge.domain.schedule import (
     Schedule,
     TimeRange,
@@ -769,6 +769,32 @@ class TestSummaryCounts:
         report = world.runner().execute(RunMode.EXECUTE, max_batches=5)
         assert (len(report.records), report.batches, report.purged) == (1, 2, 3)
         assert report.records_error == "connection lost"
+
+    def test_a_batch_stopped_before_its_purge_is_counted_apart(self) -> None:
+        world = World()
+        append, observe = world.audit.append, world.monitor.observe
+        failing: list[bool] = []
+
+        def after_first(record: BatchRecord) -> None:
+            append(record)
+            failing.append(True)
+
+        def index_read(indexes: Sequence[WatchedIndex]) -> tuple[IndexState, ...]:
+            if failing:
+                raise UnexpectedResponseError("GET /medic/_design/medic/_info: HTTP 500")
+            return observe(indexes)
+
+        world.audit.append = after_first  # type: ignore[method-assign]
+        world.monitor.observe = index_read  # type: ignore[method-assign]
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=5)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.UNEXPECTED_RESPONSE
+        assert (report.batches, report.purged) == (2, 2)
+        assert report.batch_results == (
+            (BatchResult.PURGED, 1),
+            (BatchResult.STOPPED_BEFORE_PURGE, 1),
+        )
+        assert report.records[1].purge.status is PurgeStatus.NOT_ATTEMPTED
 
 
 class TestRoundTrips:

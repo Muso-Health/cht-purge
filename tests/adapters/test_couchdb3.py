@@ -573,6 +573,26 @@ class TestTransientFailures:
         assert state.updates_pending == 4
         assert len(recorder.drain()) == 1
 
+    def test_a_proxy_server_error_on_an_index_state_is_retried(self, couch: FakeCouch) -> None:
+        couch.failures[("GET", "/medic/_design/medic/_info")] = [
+            httpx.Response(500, json={"code": 500, "error": "Server error"})
+        ]
+        http, recorder = self.retrying(couch)
+        (state,) = CouchDB3IndexMonitor(http, "medic").observe([WatchedIndex.view("medic")])
+        assert state.updates_pending == 4
+        (retry,) = recorder.drain()
+        assert retry.operation == "GET /medic/_design/medic/_info"
+        assert retry.reason.startswith("HTTP 500")
+
+    def test_a_persistent_server_error_on_an_index_state_is_unexpected(
+        self, couch: FakeCouch
+    ) -> None:
+        couch.failures[("GET", "/medic/_design/medic/_info")] = [httpx.Response(500)] * 3
+        http, recorder = self.retrying(couch)
+        with pytest.raises(UnexpectedResponseError, match=r"HTTP 500 \(3 attempts\)"):
+            CouchDB3IndexMonitor(http, "medic").observe([WatchedIndex.view("medic")])
+        assert len(recorder.drain()) == 2
+
     def test_node_state_is_retried(self, couch: FakeCouch) -> None:
         couch.failures[("GET", "/_node/couchdb%40node1/_system")] = [httpx.Response(502)]
         http, recorder = self.retrying(couch)
@@ -580,10 +600,11 @@ class TestTransientFailures:
         assert all(node.reachable for node in health.nodes)
         assert len(recorder.drain()) == 1
 
-    def test_the_purge_request_is_never_retried(self, couch: FakeCouch) -> None:
-        couch.failures[("POST", "/medic/_purge")] = [httpx.Response(503)]
+    @pytest.mark.parametrize("status", [500, 503])
+    def test_the_purge_request_is_never_retried(self, couch: FakeCouch, status: int) -> None:
+        couch.failures[("POST", "/medic/_purge")] = [httpx.Response(status)]
         http, recorder = self.retrying(couch)
-        with pytest.raises(UnexpectedResponseError, match="HTTP 503"):
+        with pytest.raises(UnexpectedResponseError, match=f"HTTP {status}"):
             CouchDB3DocumentStore(http, "medic").purge({DocumentId("a"): (Revision("2-a"),)})
         assert len(couch.purge_requests()) == 1
         assert recorder.drain() == ()
@@ -746,6 +767,13 @@ class TestNoFallbackWhileUnavailable:
             store.fetch([DocumentId("a")])
         assert store.fetch_method == "bulk"
         assert store.fetch([DocumentId("a")])[DocumentId("a")] is not None
+
+    def test_a_server_error_keeps_bulk(self, couch: FakeCouch) -> None:
+        couch.failures[("POST", "/medic/_bulk_get")] = [httpx.Response(500)]
+        store = CouchDB3DocumentStore(http(couch), "medic")
+        with pytest.raises(UnexpectedResponseError, match="HTTP 500"):
+            store.fetch([DocumentId("a")])
+        assert store.fetch_method == "bulk"
 
     def test_presence_keeps_bulk(self, couch: FakeCouch) -> None:
         couch.failures[("POST", "/medic/_all_docs")] = [httpx.ConnectError]

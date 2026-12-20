@@ -236,3 +236,23 @@ Deliberately left out, or unresolved.
   for `NOTICE`, `CITATION.cff` and `pyproject.toml`.
 - Publish the package and add the repository URL to `CITATION.cff` and
   `pyproject.toml`.
+
+## Questions to decide
+
+- **Pacing instead of stopping.** Should a run that finds the application slow
+  or the server busy (response time, Sentinel backlog, an index slow to catch
+  up) wait and resume by itself, within its window and maximum duration,
+  instead of stopping? A scheduled job would then pace itself; the open
+  question is which conditions stay alarms that stop the run.
+- **Archiving task documents.** After the reports, should task documents be
+  purged too: tasks in a terminal state whose end date is more than 60 days
+  ago, checked on the document at purge time? That needs an eligibility rule
+  on a date stored in the document relative to the time of the purge, and a
+  decision on which states count as terminal.
+- **Naming.** "purge" is CHT's scheduled server-side purge, "_purge" is the
+  CouchDB operation this tool runs, and "archiving" is the project. The
+  command, the package and many identifiers still say "purge". Decide whether
+  to rename, and to what, before the repository is published.
+- **Batch results in records.** The run summary and the `run_stopped` event
+  split batches by result; `status`, `report_runs` and the dashboard keep the
+  total only. Decide whether to store the split with the run.

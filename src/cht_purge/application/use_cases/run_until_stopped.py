@@ -26,7 +26,7 @@ from cht_purge.domain.candidates import CandidateSlice, PartitionLimit
 from cht_purge.domain.compaction import CompactionLog, CompactionSighting
 from cht_purge.domain.health import ActiveTask, CompactionKind, HealthSnapshot
 from cht_purge.domain.pace import Pace, PaceOverride
-from cht_purge.domain.run import CandidateSourceChangedError, PurgeRun, RunMode
+from cht_purge.domain.run import BatchResult, CandidateSourceChangedError, PurgeRun, RunMode
 from cht_purge.domain.schedule import Proceed, WaitUntil, WhenClosed, WindowSpan, gate
 from cht_purge.domain.space import SpaceReading
 from cht_purge.domain.stop import Stop, StopReason
@@ -58,6 +58,8 @@ class RunReport:
     batches: int = 0
     """Every batch the run made, its record kept or not."""
     purged: int = 0
+    batch_results: tuple[tuple[BatchResult, int], ...] = ()
+    """How many of those batches came to each result."""
     started_at: datetime | None = None
     finished_at: datetime | None = None
     timing: RunTiming | None = None
@@ -170,6 +172,7 @@ class RunUntilStopped:
                 run.retries,
                 batches=run.batches_done,
                 purged=run.purged,
+                batch_results=run.batch_results,
                 started_at=started.started_at,
                 finished_at=finished.finished_at,
                 timing=finished.timing,

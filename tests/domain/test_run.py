@@ -1,6 +1,6 @@
 import pytest
 
-from cht_purge.domain.batch import BatchSize
+from cht_purge.domain.batch import BatchSize, PurgeStatus
 from cht_purge.domain.candidates import (
     Candidate,
     CandidateCursor,
@@ -10,6 +10,7 @@ from cht_purge.domain.candidates import (
 from cht_purge.domain.identifiers import CandidateId
 from cht_purge.domain.pace import Pace
 from cht_purge.domain.run import (
+    BatchResult,
     CandidateSourceChangedError,
     Checkpoint,
     PurgeRun,
@@ -153,6 +154,54 @@ class TestPurgeRun:
         }
         for reason in StopReason:
             assert reason.is_alert is (reason not in normal)
+
+
+class TestBatchResults:
+    @pytest.mark.parametrize(
+        ("purged", "status", "stop", "result"),
+        [
+            (2, PurgeStatus.COMPLETED, None, BatchResult.PURGED),
+            (1, PurgeStatus.PARTIAL, Stop(StopReason.PARTIAL_PURGE, "x"), BatchResult.PURGED),
+            (
+                2,
+                PurgeStatus.COMPLETED,
+                Stop(StopReason.INDEX_CATCH_UP_TIMEOUT, "x"),
+                BatchResult.PURGED,
+            ),
+            (0, PurgeStatus.NOTHING_TO_PURGE, None, BatchResult.NOTHING_TO_PURGE),
+            (0, PurgeStatus.SKIPPED_DRY_RUN, None, BatchResult.DRY_RUN),
+            (
+                0,
+                PurgeStatus.NOT_ATTEMPTED,
+                Stop(StopReason.UNEXPECTED_RESPONSE, "x"),
+                BatchResult.STOPPED_BEFORE_PURGE,
+            ),
+            (0, PurgeStatus.FAILED, Stop(StopReason.PURGE_FAILED, "x"), BatchResult.PURGE_FAILED),
+            (0, PurgeStatus.PARTIAL, Stop(StopReason.PARTIAL_PURGE, "x"), BatchResult.PURGE_FAILED),
+        ],
+    )
+    def test_each_batch_has_one_result(
+        self, purged: int, status: PurgeStatus, stop: Stop | None, result: BatchResult
+    ) -> None:
+        assert BatchResult.of(record(purged=purged, status=status, stop=stop)) is result
+
+    def test_a_run_counts_its_batches_by_result(self) -> None:
+        run = start()
+        for number in range(1, 4):
+            run.begin(slice_of("a", "b"))
+            run.record(
+                record(
+                    number=number,
+                    purged=2 if number < 3 else 0,
+                    status=PurgeStatus.COMPLETED if number < 3 else PurgeStatus.NOT_ATTEMPTED,
+                    stop=None if number < 3 else Stop(StopReason.UNEXPECTED_RESPONSE, "HTTP 500"),
+                )
+            )
+        assert run.batch_results == (
+            (BatchResult.PURGED, 2),
+            (BatchResult.STOPPED_BEFORE_PURGE, 1),
+        )
+        assert (run.batches_done, run.purged) == (3, 4)
 
 
 class TestPace:
