@@ -31,9 +31,9 @@ from cht_purge.domain.candidate_files import (
 from cht_purge.domain.candidates import Candidate, CandidateCursor, CandidateSlice
 from cht_purge.domain.documents import StoredDocument
 from cht_purge.domain.health import (
+    ActiveTask,
     ApplicationHealth,
     ClusterHealth,
-    IndexerTask,
     NodeHealth,
     ProbeSample,
 )
@@ -479,12 +479,12 @@ class InMemoryClusterHealth:
         cluster_nodes: tuple[str, ...],
         all_nodes: tuple[str, ...],
         unreachable: tuple[str, ...] = (),
-        indexer_tasks: tuple[IndexerTask, ...] = (),
+        active_tasks: tuple[ActiveTask, ...] = (),
     ) -> None:
         self.cluster_nodes = cluster_nodes
         self.all_nodes = all_nodes
         self.unreachable = unreachable
-        self.indexer_tasks = indexer_tasks
+        self.active_tasks = active_tasks
         self.error: UnexpectedResponseError | None = None
         self.calls = 0
 
@@ -503,7 +503,7 @@ class InMemoryClusterHealth:
                 NodeHealth(name, name not in self.unreachable, 1, 100, 1_000_000)
                 for name in self.all_nodes
             ),
-            indexer_tasks=self.indexer_tasks,
+            active_tasks=self.active_tasks,
         )
 
 

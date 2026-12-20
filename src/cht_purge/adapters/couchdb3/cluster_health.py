@@ -1,16 +1,16 @@
 from __future__ import annotations
 
 from cht_purge.adapters.http import JsonHttp
-from cht_purge.adapters.json_values import as_int, as_list, as_object, as_str, field, optional_int
+from cht_purge.adapters.json_values import as_list, as_object, as_str, field, optional_int
 from cht_purge.adapters.parallel import probe_pool
 from cht_purge.application.ports import UnexpectedResponseError
-from cht_purge.domain.health import ClusterHealth, IndexerTask, NodeHealth
+from cht_purge.domain.health import ActiveTask, ClusterHealth, NodeHealth
 
 from .document_store import segment
 
 
 class CouchDB3ClusterHealth:
-    """Membership, per-node system state and running indexer tasks."""
+    """Membership, per-node system state and active tasks."""
 
     def __init__(self, http: JsonHttp) -> None:
         self._http = http
@@ -21,13 +21,13 @@ class CouchDB3ClusterHealth:
         cluster_nodes = self._names(field(membership, "cluster_nodes", "_membership"))
         known = tuple(dict.fromkeys(all_nodes + cluster_nodes))
         with probe_pool(len(known) + 1) as pool:
-            tasks = pool.submit(self._indexer_tasks)
+            tasks = pool.submit(self._active_tasks)
             nodes = tuple(pool.map(self._node, known))
             return ClusterHealth(
                 cluster_nodes=cluster_nodes,
                 all_nodes=all_nodes,
                 nodes=nodes,
-                indexer_tasks=tasks.result(),
+                active_tasks=tasks.result(),
             )
 
     @staticmethod
@@ -52,19 +52,31 @@ class CouchDB3ClusterHealth:
             else None,
         )
 
-    def _indexer_tasks(self) -> tuple[IndexerTask, ...]:
-        tasks: list[IndexerTask] = []
-        for item in as_list(self._http.get("/_active_tasks").body, "_active_tasks"):
-            task = as_object(item, "_active_tasks entry")
-            if "design_document" not in task or "total_changes" not in task:
-                continue
-            tasks.append(
-                IndexerTask(
-                    database=as_str(field(task, "database", "task"), "task database"),
-                    design_document=as_str(task["design_document"], "task design_document"),
-                    progress=optional_int(task, "progress"),
-                    changes_done=optional_int(task, "changes_done") or 0,
-                    total_changes=as_int(task["total_changes"], "task total_changes"),
-                )
-            )
-        return tuple(tasks)
+    def _active_tasks(self) -> tuple[ActiveTask, ...]:
+        """Every task, of any type, read leniently: an odd field is dropped, never fatal."""
+        return tuple(
+            _task(as_object(item, "_active_tasks entry"))
+            for item in as_list(self._http.get("/_active_tasks").body, "_active_tasks")
+        )
+
+
+def _text(task: dict[str, object], key: str) -> str | None:
+    value = task.get(key)
+    return value if isinstance(value, str) else None
+
+
+def _task(task: dict[str, object]) -> ActiveTask:
+    source, target = _text(task, "source"), _text(task, "target")
+    detail = f"source {source} -> target {target}" if source and target else None
+    return ActiveTask(
+        type=_text(task, "type") or "unknown",
+        database=_text(task, "database"),
+        design_document=_text(task, "design_document"),
+        index=_text(task, "index"),
+        phase=_text(task, "phase"),
+        progress=optional_int(task, "progress"),
+        changes_done=optional_int(task, "changes_done"),
+        total_changes=optional_int(task, "total_changes"),
+        node=_text(task, "node"),
+        detail=detail,
+    )

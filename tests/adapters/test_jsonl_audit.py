@@ -11,10 +11,10 @@ from cht_purge.application.ports import AuditLogBusyError
 from cht_purge.domain.audit import BatchRecord, IndexCatchUp, PurgeOutcome, RunRecord
 from cht_purge.domain.batch import Discarded, DiscardKind, PurgeStatus
 from cht_purge.domain.health import (
+    ActiveTask,
     ApplicationHealth,
     ClusterHealth,
     HealthSnapshot,
-    IndexerTask,
     NodeHealth,
     ProbeSample,
 )
@@ -61,7 +61,20 @@ def full_record(number: int = 1) -> BatchRecord:
                 cluster_nodes=("n1",),
                 all_nodes=("n1",),
                 nodes=(NodeHealth("n1", True, 2, 900, 123),),
-                indexer_tasks=(IndexerTask("shards/x/medic.1", "_design/medic", 50, 5, 10),),
+                active_tasks=(
+                    ActiveTask(
+                        "indexer", "shards/x/medic.1", "_design/medic", None, None, 50, 5, 10
+                    ),
+                    ActiveTask(
+                        "search_indexer",
+                        "shards/x/medic.1",
+                        "_design/medic",
+                        index="contacts",
+                        node="n1",
+                    ),
+                    ActiveTask("view_compaction", "shards/x/medic.1", "_design/m", phase="ids"),
+                    ActiveTask("replication", None, detail="source a -> target b"),
+                ),
             ),
             application=ApplicationHealth(
                 samples=(ProbeSample("/api/info", 42.0, True, "HTTP 200"),),
@@ -216,3 +229,30 @@ def test_reads_schema_version_1_batches_and_null_offsets(tmp_path: Path) -> None
     path.write_text(json.dumps(data) + "\n")
     (record,) = JsonlAuditLog(path).records()
     assert record.offset is None
+
+
+def test_reads_indexer_tasks_of_earlier_records_as_tasks_of_unknown_type(tmp_path: Path) -> None:
+    path = tmp_path / "run.jsonl"
+    JsonlAuditLog(path).append(full_record())
+    data = json.loads(path.read_text())
+    cluster = data["health"]["cluster"]
+    del cluster["active_tasks"]
+    cluster["indexer_tasks"] = [
+        {
+            "database": "shards/x/medic.1",
+            "design_document": "_design/medic-client",
+            "progress": 0,
+            "changes_done": 347604,
+            "total_changes": 55988339,
+        }
+    ]
+    path.write_text(json.dumps(data) + "\n")
+    (record,) = JsonlAuditLog(path).records()
+    assert record.health is not None
+    (task,) = record.health.cluster.active_tasks
+    assert (task.type, task.design_document, task.total_changes) == (
+        "unknown",
+        "_design/medic-client",
+        55988339,
+    )
+    assert not task.builds_index

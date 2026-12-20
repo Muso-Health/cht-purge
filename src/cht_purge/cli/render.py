@@ -405,11 +405,7 @@ def health(report: HealthReport) -> list[str]:
                 f"  {node.name}: {state}, run_queue {node.run_queue}, "
                 f"processes {node.process_count}"
             )
-        lines.extend(
-            f"  indexer {t.design_document} on {t.database}: "
-            f"{t.changes_done}/{t.total_changes} changes"
-            for t in cluster.indexer_tasks
-        )
+        lines.extend(f"  task: {t.describe()}" for t in cluster.active_tasks)
         app = snapshot.application
         latency = f"{app.median_latency_ms:.0f} ms" if app.median_latency_ms is not None else "n/a"
         backlog = app.sentinel_backlog if app.sentinel_backlog is not None else "n/a"

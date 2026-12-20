@@ -12,10 +12,10 @@ from typing import Any
 from cht_purge.domain.audit import BatchRecord, IndexCatchUp, PurgeOutcome, RunRecord
 from cht_purge.domain.batch import Discarded, DiscardKind, PurgeStatus
 from cht_purge.domain.health import (
+    ActiveTask,
     ApplicationHealth,
     ClusterHealth,
     HealthSnapshot,
-    IndexerTask,
     NodeHealth,
     ProbeSample,
 )
@@ -226,15 +226,20 @@ def _encode_health(snapshot: HealthSnapshot | None) -> dict[str, Any] | None:
                 }
                 for n in cluster.nodes
             ],
-            "indexer_tasks": [
+            "active_tasks": [
                 {
+                    "type": t.type,
                     "database": t.database,
                     "design_document": t.design_document,
+                    "index": t.index,
+                    "phase": t.phase,
                     "progress": t.progress,
                     "changes_done": t.changes_done,
                     "total_changes": t.total_changes,
+                    "node": t.node,
+                    "detail": t.detail,
                 }
-                for t in cluster.indexer_tasks
+                for t in cluster.active_tasks
             ],
         },
         "application": {
@@ -313,6 +318,26 @@ def _decode_database(data: dict[str, Any] | None) -> DatabaseInfo | None:
     )
 
 
+def _decode_tasks(cluster: dict[str, Any]) -> tuple[ActiveTask, ...]:
+    """Records written before every task type was kept list ``indexer_tasks`` without a type."""
+    tasks = cluster.get("active_tasks", cluster.get("indexer_tasks", ()))
+    return tuple(
+        ActiveTask(
+            type=t.get("type", "unknown"),
+            database=t.get("database"),
+            design_document=t.get("design_document"),
+            index=t.get("index"),
+            phase=t.get("phase"),
+            progress=t.get("progress"),
+            changes_done=t.get("changes_done"),
+            total_changes=t.get("total_changes"),
+            node=t.get("node"),
+            detail=t.get("detail"),
+        )
+        for t in tasks
+    )
+
+
 def _decode_health(data: dict[str, Any] | None) -> HealthSnapshot | None:
     if data is None:
         return None
@@ -332,16 +357,7 @@ def _decode_health(data: dict[str, Any] | None) -> HealthSnapshot | None:
                 )
                 for n in cluster["nodes"]
             ),
-            indexer_tasks=tuple(
-                IndexerTask(
-                    t["database"],
-                    t["design_document"],
-                    t["progress"],
-                    t["changes_done"],
-                    t["total_changes"],
-                )
-                for t in cluster["indexer_tasks"]
-            ),
+            active_tasks=_decode_tasks(cluster),
         ),
         application=ApplicationHealth(
             samples=tuple(

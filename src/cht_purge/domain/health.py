@@ -5,6 +5,7 @@ from __future__ import annotations
 import statistics
 from dataclasses import dataclass
 from datetime import datetime
+from enum import StrEnum
 
 from .stop import Stop, StopReason
 
@@ -18,19 +19,93 @@ class NodeHealth:
     memory_processes_bytes: int | None
 
 
-@dataclass(frozen=True)
-class IndexerTask:
-    """A running indexer task; ``database`` is a shard name such as ``shards/<range>/<db>.<ts>``."""
+class TaskKind(StrEnum):
+    """Types of active task the server reports; anything else is ``OTHER``."""
 
-    database: str
-    design_document: str
-    progress: int | None
-    changes_done: int
-    total_changes: int
+    INDEXER = "indexer"
+    SEARCH_INDEXER = "search_indexer"
+    VIEW_COMPACTION = "view_compaction"
+    DATABASE_COMPACTION = "database_compaction"
+    REPLICATION = "replication"
+    OTHER = "other"
+
+
+class CompactionKind(StrEnum):
+    INDEX = "index"
+    DATABASE = "database"
+
+
+_COMPACTIONS = {
+    TaskKind.VIEW_COMPACTION: CompactionKind.INDEX,
+    TaskKind.DATABASE_COMPACTION: CompactionKind.DATABASE,
+}
+
+
+@dataclass(frozen=True)
+class ActiveTask:
+    """A task the server reported as running, as it reported it.
+
+    ``type`` is the reported type, kept even when unknown; ``database`` is a shard name such as
+    ``shards/<range>/<db>.<ts>``; ``index`` names a Nouveau index.
+    """
+
+    type: str
+    database: str | None
+    design_document: str | None = None
+    index: str | None = None
+    phase: str | None = None
+    progress: int | None = None
+    changes_done: int | None = None
+    total_changes: int | None = None
+    node: str | None = None
+    detail: str | None = None
+
+    @property
+    def kind(self) -> TaskKind:
+        try:
+            return TaskKind(self.type)
+        except ValueError:
+            return TaskKind.OTHER
+
+    @property
+    def builds_index(self) -> bool:
+        return self.kind in (TaskKind.INDEXER, TaskKind.SEARCH_INDEXER)
+
+    @property
+    def compaction(self) -> CompactionKind | None:
+        return _COMPACTIONS.get(self.kind)
 
     def concerns(self, database: str) -> bool:
+        if self.database is None:
+            return False
         shard_db = self.database.rsplit("/", 1)[-1]
         return shard_db == database or shard_db.rsplit(".", 1)[0] == database
+
+    @property
+    def subject(self) -> str:
+        """What the task works on, such as ``_design/medic index search``."""
+        parts = [p for p in (self.design_document, self.index and f"index {self.index}") if p]
+        return " ".join(parts)
+
+    def describe(self) -> str:
+        head = self.type
+        if self.compaction is not None and self.subject:
+            head += f" of {self.subject}"
+        elif self.subject:
+            head += f" {self.subject}"
+        if self.database is not None:
+            head += f" on {self.database}"
+        parts = [head]
+        if self.phase:
+            parts.append(f"phase {self.phase}")
+        if self.total_changes is not None:
+            changes = f"{self.changes_done or 0}/{self.total_changes} changes"
+            if self.progress is not None:
+                changes += f" ({self.progress}%)"
+            parts.append(changes)
+        if self.detail:
+            parts.append(self.detail)
+        return ", ".join(parts)
 
 
 @dataclass(frozen=True)
@@ -38,13 +113,16 @@ class ClusterHealth:
     cluster_nodes: tuple[str, ...]
     all_nodes: tuple[str, ...]
     nodes: tuple[NodeHealth, ...]
-    indexer_tasks: tuple[IndexerTask, ...]
+    active_tasks: tuple[ActiveTask, ...]
 
     @property
     def missing_nodes(self) -> tuple[str, ...]:
         unreachable = {node.name for node in self.nodes if not node.reachable}
         absent = set(self.cluster_nodes) - set(self.all_nodes)
         return tuple(sorted(unreachable | absent))
+
+    def tasks_on(self, database: str) -> tuple[ActiveTask, ...]:
+        return tuple(task for task in self.active_tasks if task.concerns(database))
 
 
 @dataclass(frozen=True)
@@ -115,13 +193,13 @@ def assess_health(
                 f"{len(cluster.all_nodes)} node(s) up, {thresholds.expected_nodes} expected",
             )
         )
-    for task in cluster.indexer_tasks:
-        if task.concerns(database) and task.total_changes > thresholds.rebuild_pending_changes:
+    for task in cluster.tasks_on(database):
+        total = task.total_changes
+        if task.builds_index and total is not None and total > thresholds.rebuild_pending_changes:
             stops.append(
                 Stop(
                     StopReason.INDEX_REBUILD_ALARM,
-                    f"indexer {task.design_document} on {task.database} has "
-                    f"{task.total_changes} changes to process",
+                    f"{task.type} {task.subject} on {task.database} has {total} changes to process",
                 )
             )
             break

@@ -17,6 +17,7 @@ from cht_purge.adapters.http import POOL_LIMITS, JsonHttp, make_client
 from cht_purge.adapters.retries import RetryRecorder
 from cht_purge.application.ports import UnexpectedResponseError
 from cht_purge.domain.batch import PurgeLimits
+from cht_purge.domain.health import TaskKind
 from cht_purge.domain.identifiers import DocumentId, Revision
 from cht_purge.domain.indexes import WatchedIndex
 from cht_purge.domain.pace import MAX_FETCH_CONCURRENCY
@@ -207,30 +208,133 @@ class TestClusterHealth:
         health = CouchDB3ClusterHealth(http(couch)).cluster_health()
         assert health.missing_nodes == ("couchdb@node2",)
 
-    def test_indexer_tasks(self, couch: FakeCouch) -> None:
-        couch.active_tasks = [
-            {
-                "type": "indexer",
-                "database": "shards/00000000-1fffffff/medic.1700000000",
-                "design_document": "_design/medic",
-                "progress": 10,
-                "changes_done": 100,
-                "total_changes": 1000,
-            },
-            {"type": "replication", "source": "x"},
+    def test_active_tasks_of_every_shape(self, couch: FakeCouch) -> None:
+        couch.active_tasks = list(COUCHDB3_ACTIVE_TASKS)
+        tasks = CouchDB3ClusterHealth(http(couch)).cluster_health().active_tasks
+        assert [(t.type, t.kind) for t in tasks] == [
+            ("indexer", TaskKind.INDEXER),
+            ("search_indexer", TaskKind.SEARCH_INDEXER),
+            ("view_compaction", TaskKind.VIEW_COMPACTION),
+            ("database_compaction", TaskKind.DATABASE_COMPACTION),
+            ("replication", TaskKind.REPLICATION),
+            ("reshard_job", TaskKind.OTHER),
         ]
-        health = CouchDB3ClusterHealth(http(couch)).cluster_health()
-        (task,) = health.indexer_tasks
-        assert (task.design_document, task.total_changes, task.progress) == (
+        indexer, search, view, database, replication, other = tasks
+        assert (indexer.design_document, indexer.total_changes, indexer.progress) == (
             "_design/medic",
             1000,
             10,
         )
+        assert indexer.node == "couchdb@node1"
+        assert (search.design_document, search.index) == ("_design/medic", "contacts_by_freetext")
+        assert (view.design_document, view.phase, view.changes_done, view.total_changes) == (
+            "_design/medic-client",
+            "ids",
+            347_604,
+            55_988_339,
+        )
+        assert (database.database, database.phase, database.design_document) == (
+            "shards/00000000-1fffffff/medic.1700000000",
+            "document_copy",
+            None,
+        )
+        assert replication.database is None
+        assert replication.detail == "source http://a/x -> target http://b/y"
+        assert other.database == "shards/00000000-1fffffff/medic.1700000000"
+
+    def test_odd_task_fields_never_fail_the_probe(self, couch: FakeCouch) -> None:
+        couch.active_tasks = [
+            {"database": 3, "total_changes": "many", "phase": ["x"]},
+            {"type": "indexer", "design_document": None, "progress": True},
+        ]
+        tasks = CouchDB3ClusterHealth(http(couch)).cluster_health().active_tasks
+        assert [(t.type, t.database, t.total_changes, t.phase) for t in tasks] == [
+            ("unknown", None, None, None),
+            ("indexer", None, None, None),
+        ]
+        assert tasks[1].progress is None
 
     def test_membership_failure_is_unexpected(self, couch: FakeCouch) -> None:
         couch.overrides[("GET", "/_membership")] = httpx.Response(503, text="down")
         with pytest.raises(UnexpectedResponseError, match="503"):
             CouchDB3ClusterHealth(http(couch)).cluster_health()
+
+
+COUCHDB3_ACTIVE_TASKS = (
+    {
+        "node": "couchdb@node1",
+        "pid": "<0.1.0>",
+        "type": "indexer",
+        "database": "shards/00000000-1fffffff/medic.1700000000",
+        "design_document": "_design/medic",
+        "indexer_pid": "<0.2.0>",
+        "progress": 10,
+        "changes_done": 100,
+        "total_changes": 1000,
+        "started_on": 1700000000,
+        "updated_on": 1700000010,
+    },
+    {
+        "node": "couchdb@node1",
+        "pid": "<0.3.0>",
+        "type": "search_indexer",
+        "database": "shards/00000000-1fffffff/medic.1700000000",
+        "design_document": "_design/medic",
+        "index": "contacts_by_freetext",
+        "progress": 0,
+        "changes_done": 0,
+        "total_changes": 12,
+        "started_on": 1700000000,
+        "updated_on": 1700000000,
+    },
+    {
+        "node": "couchdb@node2",
+        "pid": "<0.4.0>",
+        "type": "view_compaction",
+        "database": "shards/e0000000-ffffffff/medic.1700000000",
+        "design_document": "_design/medic-client",
+        "phase": "ids",
+        "progress": 0,
+        "changes_done": 347604,
+        "total_changes": 55988339,
+        "started_on": 1700000000,
+        "updated_on": 1700000100,
+    },
+    {
+        "node": "couchdb@node2",
+        "pid": "<0.5.0>",
+        "type": "database_compaction",
+        "database": "shards/00000000-1fffffff/medic.1700000000",
+        "phase": "document_copy",
+        "progress": 42,
+        "changes_done": 4200,
+        "total_changes": 10000,
+        "started_on": 1700000000,
+        "updated_on": 1700000100,
+    },
+    {
+        "node": "couchdb@node1",
+        "pid": "<0.6.0>",
+        "type": "replication",
+        "replication_id": "abc+continuous",
+        "doc_id": "rep1",
+        "source": "http://a/x",
+        "target": "http://b/y",
+        "continuous": True,
+        "docs_read": 5,
+        "changes_pending": 0,
+        "started_on": 1700000000,
+        "updated_on": 1700000100,
+    },
+    {
+        "node": "couchdb@node1",
+        "pid": "<0.7.0>",
+        "type": "reshard_job",
+        "database": "shards/00000000-1fffffff/medic.1700000000",
+        "started_on": 1700000000,
+        "updated_on": 1700000100,
+    },
+)
 
 
 class TestJsonHttp:

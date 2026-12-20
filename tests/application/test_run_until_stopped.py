@@ -9,7 +9,7 @@ from cht_purge.application.settings import PurgeSettings
 from cht_purge.domain.audit import BatchRecord, RunRecord
 from cht_purge.domain.batch import BatchSize, DiscardKind, PurgeLimits, PurgeRequest, PurgeStatus
 from cht_purge.domain.candidates import PartitionLimit
-from cht_purge.domain.health import ClusterHealth, ProbeSample
+from cht_purge.domain.health import ActiveTask, ClusterHealth, ProbeSample
 from cht_purge.domain.identifiers import CandidateId, DocumentId, Revision
 from cht_purge.domain.indexes import PollSchedule
 from cht_purge.domain.outcomes import OutcomeStatus
@@ -251,6 +251,44 @@ class TestStopConditions:
         report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
         assert report.stop is not None
         assert report.stop.reason is StopReason.INDEX_REBUILD_ALARM
+        assert world.store.purge_calls == []
+
+    def test_a_large_view_compaction_is_not_a_rebuild(self) -> None:
+        world = World()
+        world.cluster.active_tasks = (
+            ActiveTask(
+                type="view_compaction",
+                database="shards/e0000000-ffffffff/medic.1700000000",
+                design_document="_design/medic-client",
+                phase="ids",
+                changes_done=347_604,
+                total_changes=55_988_339,
+            ),
+            ActiveTask(
+                type="database_compaction",
+                database="shards/00000000-1fffffff/medic.1700000000",
+                total_changes=55_988_339,
+            ),
+        )
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=2)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.MAX_BATCHES_REACHED
+        assert len(world.store.purge_calls) == 2
+
+    def test_an_indexer_with_a_large_backlog_is_a_rebuild(self) -> None:
+        world = World()
+        world.cluster.active_tasks = (
+            ActiveTask(
+                type="indexer",
+                database="shards/e0000000-ffffffff/medic.1700000000",
+                design_document="_design/medic-client",
+                total_changes=55_988_339,
+            ),
+        )
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.INDEX_REBUILD_ALARM
+        assert report.stop.detail.startswith("indexer _design/medic-client on shards/")
         assert world.store.purge_calls == []
 
     def test_slow_application_after_batch_stops_the_run(self) -> None:
