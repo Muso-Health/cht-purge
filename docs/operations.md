@@ -310,6 +310,8 @@ their state; it never queries a view.
 The tool runs as a Cloud Run Job started by Cloud Scheduler, with PostgreSQL on
 Cloud SQL and everything secret in Secret Manager. `release.sh` does each
 release; the one-time setup below is yours.
+[`runbooks/test-environment.md`](runbooks/test-environment.md) is a complete
+worked example, from an empty project to a first pilot with two targets.
 
 ### One-time setup
 

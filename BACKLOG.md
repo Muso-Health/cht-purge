@@ -67,6 +67,13 @@ Deliberately left out, or unresolved.
   the previous ones; disable or destroy them as you see fit.
 - **Other platforms.** Only Google Cloud is scripted. The image runs anywhere
   a container can be scheduled, given the same environment variables and file.
+- **Reading an execution's output.** The runbook reads job output with
+  `gcloud logging read`, filtered on the latest execution; a `release.sh`
+  subcommand, or `run jobs execute` printing the logs, would be simpler.
+- **A schedule per target.** A file holding several targets deploys one job,
+  whose own arguments (and so the schedule) run `JOB_TARGET`; the other targets
+  are run by hand with `--args`. A schedule per target, or a run that takes
+  the targets in order, would automate the related documents too.
 - **Alerting.** Failed executions are visible on the platform; alert policies
   and notification channels are left to the operator.
 
@@ -152,6 +159,10 @@ Deliberately left out, or unresolved.
 
 ## Operation
 
+- **Limiting a run to chosen partitions.** A run takes the earliest pending
+  partition first; a pilot over chosen years relies on that order, checked
+  with `plan`. A `--partition` option for `run`, as `verify` has, would make
+  the scope explicit.
 - **Windows across several time zones.** A schedule has a single time zone.
 - **Daylight-saving gaps.** A window boundary inside a skipped or repeated
   local hour follows Python's `zoneinfo` resolution; avoid such boundaries.
