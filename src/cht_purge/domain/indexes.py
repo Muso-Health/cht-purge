@@ -116,3 +116,32 @@ class CatchUpPolicy:
 
 def laggards(lags: Iterable[IndexLag], policy: CatchUpPolicy) -> tuple[IndexLag, ...]:
     return tuple(lag for lag in lags if not policy.is_caught_up(lag))
+
+
+MIN_POLL_SECONDS = 0.1
+
+
+@dataclass(frozen=True)
+class PollSchedule:
+    """Waits between two observations of the indexes: ``first_seconds``, then ``factor`` times
+    longer each time, never longer than ``max_seconds``. Short at first, so a wait ends soon
+    after the indexes catch up; longer later, so a slow catch-up is not polled hard."""
+
+    first_seconds: float = 0.5
+    max_seconds: float = 5.0
+    factor: float = 1.5
+
+    def __post_init__(self) -> None:
+        if self.first_seconds < MIN_POLL_SECONDS:
+            raise ValueError(f"first_seconds must be at least {MIN_POLL_SECONDS}")
+        if self.max_seconds < self.first_seconds:
+            raise ValueError("max_seconds must not be shorter than first_seconds")
+        if self.factor < 1:
+            raise ValueError("factor must be at least 1")
+
+    @classmethod
+    def fixed(cls, seconds: float) -> PollSchedule:
+        return cls(seconds, seconds, 1.0)
+
+    def delay(self, polls_done: int) -> float:
+        return min(self.first_seconds * self.factor**polls_done, self.max_seconds)

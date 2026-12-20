@@ -168,7 +168,13 @@ indexes:
   nouveau:
     - design_doc: example-ddoc
       index: example_index
-  # How often index state is polled while waiting.
+  # While waiting, index state is polled first after first_poll_interval_seconds,
+  # then poll_backoff times later each time, never more than poll_interval_seconds
+  # apart: a wait ends soon after the indexes catch up, and a long catch-up is not
+  # polled hard. One poll reads every watched index at once. For a fixed interval,
+  # give the same value to both intervals.
+  first_poll_interval_seconds: 0.5
+  poll_backoff: 1.5
   poll_interval_seconds: 5
   # Stop if any watched index has not caught up within this time.
   catch_up_timeout_seconds: 900

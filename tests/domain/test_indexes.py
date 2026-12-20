@@ -6,6 +6,7 @@ from cht_purge.domain.indexes import (
     DatabaseInfo,
     IndexKind,
     IndexState,
+    PollSchedule,
     WatchedIndex,
     lag_of,
     laggards,
@@ -95,3 +96,27 @@ class TestCatchUpPolicy:
             CatchUpPolicy(tolerance=-1, compare_purge_seq=True, rebuild_threshold=10)
         with pytest.raises(ValueError, match="rebuild_threshold"):
             CatchUpPolicy(tolerance=10, compare_purge_seq=True, rebuild_threshold=10)
+
+
+class TestPollSchedule:
+    def test_waits_grow_from_the_first_to_the_longest(self) -> None:
+        schedule = PollSchedule(first_seconds=0.5, max_seconds=5.0, factor=2.0)
+        assert [schedule.delay(n) for n in range(6)] == [0.5, 1.0, 2.0, 4.0, 5.0, 5.0]
+
+    def test_a_fixed_interval(self) -> None:
+        schedule = PollSchedule.fixed(5.0)
+        assert {schedule.delay(n) for n in range(10)} == {5.0}
+
+    @pytest.mark.parametrize(
+        ("values", "message"),
+        [
+            ({"first_seconds": 0.05}, "at least 0.1"),
+            ({"first_seconds": 6.0, "max_seconds": 5.0}, "max_seconds"),
+            ({"factor": 0.9}, "factor"),
+        ],
+    )
+    def test_rejects_schedules_that_would_flood_or_never_grow(
+        self, values: dict[str, float], message: str
+    ) -> None:
+        with pytest.raises(ValueError, match=message):
+            PollSchedule(**values)

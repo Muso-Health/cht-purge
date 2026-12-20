@@ -28,7 +28,12 @@ from cht_purge.domain.eligibility import (
 )
 from cht_purge.domain.health import HealthThresholds
 from cht_purge.domain.identifiers import DocumentIdTemplate
-from cht_purge.domain.indexes import CatchUpPolicy, WatchedIndex
+from cht_purge.domain.indexes import (
+    MIN_POLL_SECONDS,
+    CatchUpPolicy,
+    PollSchedule,
+    WatchedIndex,
+)
 from cht_purge.domain.pace import MAX_FETCH_CONCURRENCY, Pace
 from cht_purge.domain.retry import RetryPolicy
 from cht_purge.domain.schedule import (
@@ -690,7 +695,7 @@ def _audit(
 @dataclass(frozen=True)
 class _IndexOptions:
     indexes: tuple[WatchedIndex, ...]
-    poll_interval_seconds: float
+    polling: PollSchedule | None
     catch_up_timeout_seconds: float
     tolerance: int
     compare_purge_seq: bool
@@ -698,9 +703,24 @@ class _IndexOptions:
 
 def _index_options(owner: _Section) -> _IndexOptions:
     section = owner.section("indexes")
+    default = PollSchedule()
+    longest = section.number("poll_interval_seconds", default.max_seconds, positive=True)
+    first = section.number(
+        "first_poll_interval_seconds", min(default.first_seconds, longest), positive=True
+    )
+    backoff = section.number("poll_backoff", default.factor, positive=True)
+    polling: PollSchedule | None = None
+    if first < MIN_POLL_SECONDS:
+        section.error("first_poll_interval_seconds", f"must be at least {MIN_POLL_SECONDS}")
+    elif first > longest:
+        section.error("first_poll_interval_seconds", "must not exceed poll_interval_seconds")
+    elif backoff < 1:
+        section.error("poll_backoff", "must be at least 1")
+    else:
+        polling = PollSchedule(first, longest, backoff)
     options = _IndexOptions(
         indexes=_indexes(section),
-        poll_interval_seconds=section.number("poll_interval_seconds", 5.0, positive=True),
+        polling=polling,
         catch_up_timeout_seconds=section.number("catch_up_timeout_seconds", 900.0, positive=True),
         tolerance=section.integer("caught_up_tolerance", 0),
         compare_purge_seq=section.flag("compare_purge_seq", True),
@@ -874,7 +894,7 @@ def _settings(
     target, policy = part.target, part.policy
     if target is None or policy is None or pace is None or thresholds is None:
         return None
-    if catch_up is None:
+    if catch_up is None or options.polling is None:
         return None
     return _guard(
         errors,
@@ -886,7 +906,7 @@ def _settings(
             pace=pace,
             indexes=options.indexes,
             catch_up=catch_up,
-            poll_interval_seconds=options.poll_interval_seconds,
+            polling=options.polling,
             catch_up_timeout_seconds=options.catch_up_timeout_seconds,
             health=thresholds,
             schedule=schedule.schedule,

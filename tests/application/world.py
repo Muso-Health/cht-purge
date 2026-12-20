@@ -33,7 +33,7 @@ from cht_purge.domain.documents import Leaf, StoredDocument
 from cht_purge.domain.eligibility import EligibilityPolicy, FieldEquals
 from cht_purge.domain.health import HealthThresholds
 from cht_purge.domain.identifiers import CandidateId, DocumentId, DocumentIdTemplate, Revision
-from cht_purge.domain.indexes import CatchUpPolicy, WatchedIndex
+from cht_purge.domain.indexes import CatchUpPolicy, PollSchedule, WatchedIndex
 from cht_purge.domain.outcomes import Outcome, OutcomeStatus
 from cht_purge.domain.pace import Pace
 from cht_purge.domain.run import RunMode
@@ -64,7 +64,7 @@ def settings(**overrides: Any) -> PurgeSettings:
         pace=Pace(BatchSize(2), 30.0, 1),
         indexes=(VIEW, NOUVEAU),
         catch_up=CatchUpPolicy(tolerance=0, compare_purge_seq=True, rebuild_threshold=1000),
-        poll_interval_seconds=5.0,
+        polling=PollSchedule.fixed(5.0),
         catch_up_timeout_seconds=60.0,
         health=HealthThresholds(
             max_response_time_ms=1000,

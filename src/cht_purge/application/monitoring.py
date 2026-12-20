@@ -70,6 +70,7 @@ def wait_for_indexes(
     started = clock.monotonic()
     caught_at: dict[int, float] = {}
     first: DatabaseInfo | None = None
+    polls = 0
     while True:
         observation = observe_lags(store, monitor, settings)
         lags = observation.lags
@@ -106,7 +107,8 @@ def wait_for_indexes(
                 ),
                 first,
             )
-        clock.sleep(settings.poll_interval_seconds)
+        clock.sleep(settings.polling.delay(polls))
+        polls += 1
 
 
 def take_snapshot(

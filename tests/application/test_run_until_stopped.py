@@ -11,6 +11,7 @@ from cht_purge.domain.batch import BatchSize, DiscardKind, PurgeStatus
 from cht_purge.domain.candidates import PartitionLimit
 from cht_purge.domain.health import ClusterHealth, ProbeSample
 from cht_purge.domain.identifiers import CandidateId, DocumentId, Revision
+from cht_purge.domain.indexes import PollSchedule
 from cht_purge.domain.outcomes import OutcomeStatus
 from cht_purge.domain.pace import Pace
 from cht_purge.domain.retry import Retry
@@ -745,3 +746,18 @@ class TestRoundTrips:
         assert record.database_after is not None
         assert record.database_after.purge_seq.number == 1
         assert world.store.info_calls == 1 + 2 + 3
+
+
+class TestPolling:
+    def test_polls_soon_then_less_often(self) -> None:
+        world = World(config=settings(polling=PollSchedule(0.5, 5.0, 2.0)))
+        world.monitor.polls_to_catch_up = 5
+        (record,) = world.execute_batch_once()
+        assert world.clock.sleeps[:5] == [0.5, 1.0, 2.0, 4.0, 5.0]
+        assert record.catch_up[0].seconds == 12.5
+
+    def test_the_schedule_starts_again_at_each_wait(self) -> None:
+        world = World(config=settings(polling=PollSchedule(0.5, 5.0, 2.0)))
+        world.monitor.polls_to_catch_up = 2
+        world.runner().execute(RunMode.EXECUTE, max_batches=2)
+        assert world.clock.sleeps == [0.5, 1.0, 30.0, 0.5, 1.0]

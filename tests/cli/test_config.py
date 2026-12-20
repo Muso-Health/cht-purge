@@ -24,7 +24,7 @@ from cht_purge.domain.batch import BatchSize
 from cht_purge.domain.candidate_files import CandidateFields, FileFormat
 from cht_purge.domain.eligibility import DateBefore, DateFormat, FieldEquals, FieldIn
 from cht_purge.domain.identifiers import DocumentIdTemplate
-from cht_purge.domain.indexes import WatchedIndex
+from cht_purge.domain.indexes import PollSchedule, WatchedIndex
 from cht_purge.domain.pace import Pace
 from cht_purge.domain.retry import RetryPolicy
 from cht_purge.domain.schedule import (
@@ -590,3 +590,34 @@ class TestRetries:
         assert "instance.retries.max_attempts" in message
         assert "instance.retries.max_wait_seconds" in message
         assert "instance.retries.x" in message
+
+
+class TestPolling:
+    def test_defaults_poll_soon_then_every_five_seconds(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["indexes"] = {"views": ["medic"]}
+        assert load(tmp_path, data).settings.polling == PollSchedule(0.5, 5.0, 1.5)
+
+    def test_read_from_the_indexes_section(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["indexes"].update(
+            first_poll_interval_seconds=1, poll_interval_seconds=10, poll_backoff=2
+        )
+        assert load(tmp_path, data).settings.polling == PollSchedule(1.0, 10.0, 2.0)
+
+    def test_a_short_longest_interval_shortens_the_first(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["indexes"]["poll_interval_seconds"] = 0.2
+        assert load(tmp_path, data).settings.polling == PollSchedule(0.2, 0.2, 1.5)
+
+    def test_invalid_polling(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["indexes"].update(first_poll_interval_seconds=0.01)
+        with pytest.raises(ConfigError, match=r"first_poll_interval_seconds: must be at least"):
+            load(tmp_path, data)
+        data["indexes"].update(first_poll_interval_seconds=9)
+        with pytest.raises(ConfigError, match="must not exceed poll_interval_seconds"):
+            load(tmp_path, data)
+        data["indexes"].update(first_poll_interval_seconds=1, poll_backoff=0.5)
+        with pytest.raises(ConfigError, match=r"indexes.poll_backoff: must be at least 1"):
+            load(tmp_path, data)
