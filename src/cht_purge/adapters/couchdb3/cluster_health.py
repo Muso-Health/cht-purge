@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from cht_purge.adapters.http import JsonHttp
 from cht_purge.adapters.json_values import as_int, as_list, as_object, as_str, field, optional_int
+from cht_purge.adapters.parallel import probe_pool
 from cht_purge.application.ports import UnexpectedResponseError
 from cht_purge.domain.health import ClusterHealth, IndexerTask, NodeHealth
 
@@ -19,12 +20,15 @@ class CouchDB3ClusterHealth:
         all_nodes = self._names(field(membership, "all_nodes", "_membership"))
         cluster_nodes = self._names(field(membership, "cluster_nodes", "_membership"))
         known = tuple(dict.fromkeys(all_nodes + cluster_nodes))
-        return ClusterHealth(
-            cluster_nodes=cluster_nodes,
-            all_nodes=all_nodes,
-            nodes=tuple(self._node(name) for name in known),
-            indexer_tasks=self._indexer_tasks(),
-        )
+        with probe_pool(len(known) + 1) as pool:
+            tasks = pool.submit(self._indexer_tasks)
+            nodes = tuple(pool.map(self._node, known))
+            return ClusterHealth(
+                cluster_nodes=cluster_nodes,
+                all_nodes=all_nodes,
+                nodes=nodes,
+                indexer_tasks=tasks.result(),
+            )
 
     @staticmethod
     def _names(value: object) -> tuple[str, ...]:

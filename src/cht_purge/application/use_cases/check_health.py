@@ -55,8 +55,8 @@ class CheckHealth:
         lags: tuple[IndexLag, ...] = ()
         try:
             snapshot = take_snapshot(self._cluster, self._application, self._clock)
-            database = self._store.database_info()
-            lags = observe_lags(self._store, self._monitor, self._settings)
+            observation = observe_lags(self._store, self._monitor, self._settings)
+            database, lags = observation.database, observation.lags
         except UnexpectedResponseError as error:
             return HealthReport(
                 snapshot, database, lags, (), (Stop(StopReason.UNEXPECTED_RESPONSE, str(error)),)

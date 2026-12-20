@@ -139,3 +139,10 @@ class TestReportStatus:
 
     def test_no_window_without_schedule(self) -> None:
         assert World().status().execute().window is None
+
+
+def test_a_health_check_reads_database_info_once() -> None:
+    world = World()
+    report = world.check_health().execute()
+    assert report.database is not None
+    assert world.store.info_calls == 1

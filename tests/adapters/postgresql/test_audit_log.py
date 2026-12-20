@@ -1,5 +1,6 @@
 import dataclasses
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -203,3 +204,57 @@ def test_run_times_are_queryable(audit: PostgresAuditLog, database: Database) ->
         " documents_per_hour, batches_per_hour FROM report_runs"
     ).fetchall()
     assert row == (300.0, 95.0, 40.0, 145.0, 14400.0, 144.0)
+
+
+class _Counting:
+    """A connection that counts the statements sent through it."""
+
+    def __init__(self, inner: Any, counter: list[str]) -> None:
+        self._inner = inner
+        self._counter = counter
+
+    def execute(self, query: Any, *args: Any, **kwargs: Any) -> Any:
+        self._counter.append(str(query)[:40])
+        return self._inner.execute(query, *args, **kwargs)
+
+    def transaction(self) -> Any:
+        self._counter.extend(["BEGIN", "COMMIT"])
+        return self._inner.transaction()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def test_a_batch_is_recorded_in_one_round_trip(
+    audit: PostgresAuditLog, database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    audit.start_run(started())
+    sent: list[str] = []
+    run = database.run
+    monkeypatch.setattr(database, "run", lambda work: run(lambda c: work(_Counting(c, sent))))
+    audit.append(full_record(1))
+    assert len(sent) == 1
+    monkeypatch.undo()
+    assert audit.latest_run_batches(10) == (full_record(1),)
+    counts = database.connection.execute(
+        "SELECT (SELECT count(*) FROM batch_index_catch_up), (SELECT count(*) FROM health_snapshot)"
+    ).fetchone()
+    assert counts == (2, 1)
+
+
+def test_recording_a_batch_twice_keeps_one_copy_of_everything(audit: PostgresAuditLog) -> None:
+    audit.start_run(started())
+    audit.append(full_record(1))
+    audit.append(full_record(1))
+    assert audit.latest_run_batches(10) == (full_record(1),)
+
+
+def test_a_batch_without_health_or_catch_up(audit: PostgresAuditLog, database: Database) -> None:
+    audit.start_run(started())
+    record = dataclasses.replace(full_record(1), health=None, catch_up=())
+    audit.append(record)
+    assert audit.latest_run_batches(10) == (record,)
+    counts = database.connection.execute(
+        "SELECT (SELECT count(*) FROM batch_index_catch_up), (SELECT count(*) FROM health_snapshot)"
+    ).fetchone()
+    assert counts == (0, 0)

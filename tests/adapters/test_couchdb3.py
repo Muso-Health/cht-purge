@@ -20,6 +20,7 @@ from cht_purge.domain.pace import MAX_FETCH_CONCURRENCY
 from cht_purge.domain.retry import RetryPolicy
 from cht_purge.domain.verification import MAX_CHECK_SIZE, Presence
 
+from .concurrency import Overlap
 from .fake_couch import FakeCouch, FakeLeaf
 
 
@@ -456,3 +457,39 @@ class TestTransientFailures:
             CouchDB3DocumentStore(http, "medic").purge({DocumentId("a"): (Revision("2-a"),)})
         assert len(couch.purge_requests()) == 1
         assert recorder.drain() == ()
+
+
+class TestParallelProbes:
+    """Index states and node states are read in parallel, and reported in their own order."""
+
+    def test_index_states_are_read_at_once(self, couch: FakeCouch) -> None:
+        couch.views = {name: {} for name in ("a", "b", "c", "d")}
+        server = Overlap(couch.handle)
+        client = httpx.Client(
+            base_url="https://cht.example.org",
+            auth=("purger", "s3cret"),
+            transport=httpx.MockTransport(server.handle),
+        )
+        indexes = [WatchedIndex.view(name) for name in ("a", "b", "c", "d")]
+        indexes.append(WatchedIndex.nouveau("medic", "contacts"))
+        states = CouchDB3IndexMonitor(JsonHttp(client), "medic").observe(indexes)
+        assert [state.index for state in states] == indexes
+        assert server.peak == 5
+
+    def test_a_failed_index_read_fails_the_observation(self, couch: FakeCouch) -> None:
+        couch.overrides[("GET", "/medic/_design/medic/_info")] = httpx.Response(500)
+        monitor = CouchDB3IndexMonitor(http(couch), "medic")
+        with pytest.raises(UnexpectedResponseError, match="HTTP 500"):
+            monitor.observe([WatchedIndex.nouveau("medic", "contacts"), WatchedIndex.view("medic")])
+
+    def test_nodes_and_tasks_are_read_at_once(self, couch: FakeCouch) -> None:
+        couch.all_nodes = couch.cluster_nodes = ["couchdb@n1", "couchdb@n2", "couchdb@n3"]
+        server = Overlap(couch.handle)
+        client = httpx.Client(
+            base_url="https://cht.example.org",
+            auth=("purger", "s3cret"),
+            transport=httpx.MockTransport(server.handle),
+        )
+        health = CouchDB3ClusterHealth(JsonHttp(client)).cluster_health()
+        assert [node.name for node in health.nodes] == couch.all_nodes
+        assert server.peak == 4

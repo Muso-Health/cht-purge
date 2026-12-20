@@ -7,7 +7,7 @@ from datetime import datetime
 
 from cht_purge.domain.audit import IndexCatchUp
 from cht_purge.domain.health import HealthSnapshot, assess_health
-from cht_purge.domain.indexes import CatchUpPolicy, IndexLag, lag_of, laggards
+from cht_purge.domain.indexes import CatchUpPolicy, DatabaseInfo, IndexLag, lag_of, laggards
 from cht_purge.domain.stop import Stop, StopReason
 
 from .ports import (
@@ -23,18 +23,28 @@ from .settings import PurgeSettings
 
 @dataclass(frozen=True)
 class CatchUpResult:
+    """``database`` is the database as the first observation of the wait found it."""
+
     catch_up: tuple[IndexCatchUp, ...]
     stop: Stop | None
+    database: DatabaseInfo
+
+
+@dataclass(frozen=True)
+class Observation:
+    database: DatabaseInfo
+    lags: tuple[IndexLag, ...]
 
 
 def observe_lags(
     store: DocumentStore, monitor: IndexMonitor, settings: PurgeSettings
-) -> tuple[IndexLag, ...]:
+) -> Observation:
+    """The database first, then its indexes: an index read later can only look further ahead."""
     database = store.database_info()
     states = monitor.observe(settings.indexes)
     if tuple(state.index for state in states) != settings.indexes:
         raise UnexpectedResponseError("index monitor did not report every watched index")
-    return tuple(lag_of(state, database) for state in states)
+    return Observation(database, tuple(lag_of(state, database) for state in states))
 
 
 def _catch_up(
@@ -59,8 +69,11 @@ def wait_for_indexes(
     policy = settings.catch_up
     started = clock.monotonic()
     caught_at: dict[int, float] = {}
+    first: DatabaseInfo | None = None
     while True:
-        lags = observe_lags(store, monitor, settings)
+        observation = observe_lags(store, monitor, settings)
+        lags = observation.lags
+        first = first or observation.database
         elapsed = clock.monotonic() - started
         for position, lag in enumerate(lags):
             if policy.is_caught_up(lag):
@@ -72,11 +85,13 @@ def wait_for_indexes(
                 f"{lag.index.label} has {lag.pending_changes} pending" for lag in alarms
             )
             return CatchUpResult(
-                _catch_up(lags, policy, caught_at), Stop(StopReason.INDEX_REBUILD_ALARM, detail)
+                _catch_up(lags, policy, caught_at),
+                Stop(StopReason.INDEX_REBUILD_ALARM, detail),
+                first,
             )
         behind = laggards(lags, policy)
         if not behind:
-            return CatchUpResult(_catch_up(lags, policy, caught_at), None)
+            return CatchUpResult(_catch_up(lags, policy, caught_at), None, first)
         if elapsed >= settings.catch_up_timeout_seconds:
             detail = ", ".join(
                 f"{lag.index.label} ({lag.pending_changes} pending, "
@@ -89,6 +104,7 @@ def wait_for_indexes(
                     StopReason.INDEX_CATCH_UP_TIMEOUT,
                     f"not caught up after {settings.catch_up_timeout_seconds:g}s: {detail}",
                 ),
+                first,
             )
         clock.sleep(settings.poll_interval_seconds)
 

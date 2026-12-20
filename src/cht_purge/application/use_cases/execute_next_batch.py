@@ -138,8 +138,8 @@ class ExecuteNextBatch:
         ids = candidates.ids
         timer = progress.timer
         with timer.measure(Phase.CATCH_UP):
-            progress.database_before = self._store.database_info()
             ready = wait_for_indexes(self._store, self._monitor, self._clock, self._settings)
+        progress.database_before = ready.database
         progress.catch_up = ready.catch_up
         if ready.stop is not None:
             progress.stop = ready.stop
@@ -204,8 +204,8 @@ class ExecuteNextBatch:
         progress.consumed = len(ids)
 
         with timer.measure(Phase.CATCH_UP):
-            progress.database_after = self._store.database_info()
             caught_up = wait_for_indexes(self._store, self._monitor, self._clock, self._settings)
+        progress.database_after = caught_up.database
         progress.catch_up = caught_up.catch_up
         progress.stop = caught_up.stop
 

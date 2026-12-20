@@ -27,6 +27,7 @@ from cht_purge.application.use_cases import (
     RunUntilStopped,
     VerifyPurged,
 )
+from cht_purge.domain.audit import BatchRecord
 from cht_purge.domain.batch import BatchSize
 from cht_purge.domain.documents import Leaf, StoredDocument
 from cht_purge.domain.eligibility import EligibilityPolicy, FieldEquals
@@ -35,6 +36,7 @@ from cht_purge.domain.identifiers import CandidateId, DocumentId, DocumentIdTemp
 from cht_purge.domain.indexes import CatchUpPolicy, WatchedIndex
 from cht_purge.domain.outcomes import Outcome, OutcomeStatus
 from cht_purge.domain.pace import Pace
+from cht_purge.domain.run import RunMode
 from cht_purge.domain.targets import Target
 
 DOCUMENT = Target("document", "medic", DocumentIdTemplate("{candidate_id}"))
@@ -147,6 +149,9 @@ class World:
             execute_batch=self.execute_batch(),
             retries=self.retries,
         )
+
+    def execute_batch_once(self) -> tuple[BatchRecord, ...]:
+        return self.runner().execute(RunMode.EXECUTE, max_batches=1).records
 
     def mark_purged(self, ids: list[str], target: Target = DOCUMENT) -> None:
         self.source.record_outcomes(

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
-from typing import Any
+from typing import Any, LiteralString
 
 from psycopg.types.json import Jsonb
 
@@ -18,7 +18,6 @@ from cht_purge.domain.schedule import WindowSpan
 from cht_purge.domain.stop import Stop, StopReason, abandoned
 from cht_purge.domain.timing import Phase, PhaseTimes, RunTiming
 
-from .connection import Connection
 from .database import Database
 from .errors import record_keeping
 
@@ -77,6 +76,42 @@ def _batch_phases(record: BatchRecord) -> dict[str, float | None]:
         f"{phase.value}_seconds": phases[phase] if known else None
         for phase in (Phase.PURGE, Phase.CATCH_UP, Phase.HEALTH, Phase.STATE, Phase.OTHER)
     }
+
+
+_APPEND: LiteralString = """
+    WITH added AS (
+        INSERT INTO batch (list, target, run_id, batch_number, mode, partition, window_name,
+            started_at, finished_at, requested, purged, discarded, consumed, purge_status,
+            purge_http_status, purge_latency_ms, fetch_seconds, doc_count_before,
+            doc_count_after, update_seq_before, update_seq_after, purge_seq_before,
+            purge_seq_after, stop_reason, stop_detail, alert, retries, duration_seconds,
+            purge_seconds, catch_up_seconds, health_seconds, state_seconds, other_seconds,
+            record)
+        VALUES (%(list)s, %(target)s, %(run_id)s, %(batch_number)s, %(mode)s, %(partition)s,
+            %(window)s, %(started_at)s, %(finished_at)s, %(requested)s, %(purged)s,
+            %(discarded)s, %(consumed)s, %(purge_status)s, %(http_status)s, %(latency)s,
+            %(fetch_seconds)s, %(doc_before)s, %(doc_after)s, %(update_before)s,
+            %(update_after)s, %(purge_before)s, %(purge_after)s, %(reason)s, %(detail)s,
+            %(alert)s, %(retries)s, %(duration)s, %(purge_seconds)s, %(catch_up_seconds)s,
+            %(health_seconds)s, %(state_seconds)s, %(other_seconds)s, %(record)s)
+        ON CONFLICT DO NOTHING
+        RETURNING list, target, run_id, batch_number
+    ),
+    catch_up AS (
+        INSERT INTO batch_index_catch_up (list, target, run_id, batch_number, index_label,
+            seconds, caught_up)
+        SELECT a.list, a.target, a.run_id, a.batch_number, u.label, u.seconds, u.caught_up
+        FROM added a,
+             unnest(%(labels)s::text[], %(catch_up_seconds_each)s::double precision[],
+                    %(caught_up_each)s::boolean[]) AS u(label, seconds, caught_up)
+    )
+    INSERT INTO health_snapshot (list, target, run_id, batch_number, taken_at,
+        median_latency_ms, error_rate, sentinel_backlog, nodes_expected, nodes_missing,
+        nodes_unreachable, snapshot)
+    SELECT a.list, a.target, a.run_id, a.batch_number, %(taken_at)s, %(median)s,
+        %(error_rate)s, %(backlog)s, %(expected)s, %(missing)s, %(unreachable)s, %(snapshot)s
+    FROM added a WHERE %(has_health)s
+"""
 
 
 class PostgresAuditLog:
@@ -156,101 +191,72 @@ class PostgresAuditLog:
 
     @record_keeping
     def append(self, record: BatchRecord) -> None:
-        self._database.run(lambda connection: self._append(connection, record))
+        """The batch, its catch-up times and its health snapshot, in one statement: one round
+        trip, all or nothing, and nothing added when the batch was already recorded."""
+        parameters = {**self._batch_parameters(record), **self._health_parameters(record)}
+        self._database.run(lambda connection: connection.execute(_APPEND, parameters))
 
-    def _append(self, connection: Connection, record: BatchRecord) -> None:
-        key = {**self._key(), "run_id": record.run_id, "batch_number": record.batch_number}
+    def _batch_parameters(self, record: BatchRecord) -> dict[str, Any]:
         before, after, stop = record.database_before, record.database_after, record.stop
-        with connection.transaction():
-            inserted = connection.execute(
-                "INSERT INTO batch (list, target, run_id, batch_number, mode, partition,"
-                " window_name, started_at, finished_at, requested, purged, discarded, consumed,"
-                " purge_status, purge_http_status, purge_latency_ms, fetch_seconds,"
-                " doc_count_before, doc_count_after, update_seq_before, update_seq_after,"
-                " purge_seq_before, purge_seq_after, stop_reason, stop_detail, alert, retries,"
-                " duration_seconds, purge_seconds, catch_up_seconds, health_seconds,"
-                " state_seconds, other_seconds, record)"
-                " VALUES ("
-                " %(list)s, %(target)s, %(run_id)s, %(batch_number)s, %(mode)s, %(partition)s,"
-                " %(window)s, %(started_at)s, %(finished_at)s, %(requested)s, %(purged)s,"
-                " %(discarded)s, %(consumed)s, %(purge_status)s, %(http_status)s,"
-                " %(latency)s, %(fetch_seconds)s, %(doc_before)s, %(doc_after)s, %(update_before)s,"
-                " %(update_after)s, %(purge_before)s, %(purge_after)s, %(reason)s,"
-                " %(detail)s, %(alert)s, %(retries)s, %(duration)s, %(purge_seconds)s,"
-                " %(catch_up_seconds)s, %(health_seconds)s, %(state_seconds)s,"
-                " %(other_seconds)s, %(record)s)"
-                " ON CONFLICT DO NOTHING RETURNING 1",
-                {
-                    **key,
-                    "mode": record.mode.value,
-                    "partition": record.partition,
-                    "window": record.window,
-                    "started_at": record.started_at,
-                    "finished_at": record.finished_at,
-                    "requested": len(record.requested),
-                    "purged": len(record.purged),
-                    "discarded": len(record.discarded),
-                    "consumed": record.consumed,
-                    "purge_status": record.purge.status.value,
-                    "http_status": record.purge.http_status,
-                    "latency": record.purge.latency_ms,
-                    "fetch_seconds": record.fetch_seconds,
-                    "doc_before": before.doc_count if before else None,
-                    "doc_after": after.doc_count if after else None,
-                    "update_before": before.update_seq.raw if before else None,
-                    "update_after": after.update_seq.raw if after else None,
-                    "purge_before": before.purge_seq.raw if before else None,
-                    "purge_after": after.purge_seq.raw if after else None,
-                    "reason": stop.reason.value if stop else None,
-                    "detail": stop.detail if stop else None,
-                    "alert": bool(stop and stop.reason.is_alert),
-                    "retries": len(record.retries),
-                    "duration": record.duration_seconds,
-                    **_batch_phases(record),
-                    "record": Jsonb(encode(record)),
-                },
-            ).fetchone()
-            if inserted is None:
-                return
-            for catch_up in record.catch_up:
-                connection.execute(
-                    "INSERT INTO batch_index_catch_up (list, target, run_id, batch_number,"
-                    " index_label, seconds, caught_up) VALUES (%(list)s, %(target)s,"
-                    " %(run_id)s, %(batch_number)s, %(label)s, %(seconds)s, %(caught_up)s)",
-                    {
-                        **key,
-                        "label": catch_up.index.label,
-                        "seconds": catch_up.seconds,
-                        "caught_up": catch_up.caught_up,
-                    },
-                )
-            if record.health is not None:
-                self._insert_health(connection, key, record)
+        return {
+            **self._key(),
+            "run_id": record.run_id,
+            "batch_number": record.batch_number,
+            "mode": record.mode.value,
+            "partition": record.partition,
+            "window": record.window,
+            "started_at": record.started_at,
+            "finished_at": record.finished_at,
+            "requested": len(record.requested),
+            "purged": len(record.purged),
+            "discarded": len(record.discarded),
+            "consumed": record.consumed,
+            "purge_status": record.purge.status.value,
+            "http_status": record.purge.http_status,
+            "latency": record.purge.latency_ms,
+            "fetch_seconds": record.fetch_seconds,
+            "doc_before": before.doc_count if before else None,
+            "doc_after": after.doc_count if after else None,
+            "update_before": before.update_seq.raw if before else None,
+            "update_after": after.update_seq.raw if after else None,
+            "purge_before": before.purge_seq.raw if before else None,
+            "purge_after": after.purge_seq.raw if after else None,
+            "reason": stop.reason.value if stop else None,
+            "detail": stop.detail if stop else None,
+            "alert": bool(stop and stop.reason.is_alert),
+            "retries": len(record.retries),
+            "duration": record.duration_seconds,
+            **_batch_phases(record),
+            "record": Jsonb(encode(record)),
+            "labels": [c.index.label for c in record.catch_up],
+            "catch_up_seconds_each": [c.seconds for c in record.catch_up],
+            "caught_up_each": [c.caught_up for c in record.catch_up],
+        }
 
-    def _insert_health(
-        self, connection: Connection, key: dict[str, Any], record: BatchRecord
-    ) -> None:
+    @staticmethod
+    def _health_parameters(record: BatchRecord) -> dict[str, Any]:
         health = record.health
-        assert health is not None
+        if health is None:
+            return {
+                "has_health": False,
+                **dict.fromkeys(
+                    ("taken_at", "median", "error_rate", "backlog", "expected", "missing"), None
+                ),
+                "unreachable": None,
+                "snapshot": None,
+            }
         cluster, application = health.cluster, health.application
-        connection.execute(
-            "INSERT INTO health_snapshot (list, target, run_id, batch_number, taken_at,"
-            " median_latency_ms, error_rate, sentinel_backlog, nodes_expected, nodes_missing,"
-            " nodes_unreachable, snapshot) VALUES (%(list)s, %(target)s, %(run_id)s,"
-            " %(batch_number)s, %(taken_at)s, %(latency)s, %(error_rate)s, %(backlog)s,"
-            " %(expected)s, %(missing)s, %(unreachable)s, %(snapshot)s)",
-            {
-                **key,
-                "taken_at": health.taken_at,
-                "latency": application.median_latency_ms,
-                "error_rate": application.error_rate,
-                "backlog": application.sentinel_backlog,
-                "expected": len(cluster.cluster_nodes),
-                "missing": len(cluster.missing_nodes),
-                "unreachable": sum(1 for node in cluster.nodes if not node.reachable),
-                "snapshot": Jsonb(encode(record)["health"]),
-            },
-        )
+        return {
+            "has_health": True,
+            "taken_at": health.taken_at,
+            "median": application.median_latency_ms,
+            "error_rate": application.error_rate,
+            "backlog": application.sentinel_backlog,
+            "expected": len(cluster.cluster_nodes),
+            "missing": len(cluster.missing_nodes),
+            "unreachable": sum(1 for node in cluster.nodes if not node.reachable),
+            "snapshot": Jsonb(encode(record)["health"]),
+        }
 
     @record_keeping
     def last_batch_number(self) -> int:

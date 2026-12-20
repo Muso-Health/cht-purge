@@ -4,6 +4,7 @@ from collections.abc import Sequence
 
 from cht_purge.adapters.http import JsonHttp
 from cht_purge.adapters.json_values import as_int, as_object, field, optional_int
+from cht_purge.adapters.parallel import probe_pool
 from cht_purge.application.ports import UnexpectedResponseError
 from cht_purge.domain.identifiers import SequenceNumber
 from cht_purge.domain.indexes import IndexKind, IndexState, WatchedIndex
@@ -26,7 +27,9 @@ class CouchDB3IndexMonitor:
         self._root = f"/{segment(database)}"
 
     def observe(self, indexes: Sequence[WatchedIndex]) -> tuple[IndexState, ...]:
-        return tuple(self._observe(index) for index in indexes)
+        """Every index at once: one round trip, not one per index."""
+        with probe_pool(len(indexes)) as pool:
+            return tuple(pool.map(self._observe, indexes))
 
     def _observe(self, index: WatchedIndex) -> IndexState:
         design = f"{self._root}/_design/{segment(index.design_doc)}"

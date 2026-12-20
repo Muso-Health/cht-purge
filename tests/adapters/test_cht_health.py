@@ -3,6 +3,7 @@ import httpx
 from cht_purge.adapters.cht import CHTApplicationHealth
 from cht_purge.adapters.http import JsonHttp
 
+from .concurrency import Overlap
 from .fake_couch import FakeCouch
 
 
@@ -68,3 +69,24 @@ def test_transport_error_is_a_failed_sample() -> None:
     health = CHTApplicationHealth(JsonHttp(client), ("/api/info",), 1).application_health()
     assert health.error_rate == 1.0
     assert "timed out" in health.samples[1].detail
+
+
+def test_the_monitoring_endpoint_and_probes_are_sampled_at_once() -> None:
+    couch = FakeCouch()
+    server = Overlap(couch.handle)
+    client = httpx.Client(
+        base_url="https://cht.example.org",
+        auth=("purger", "s3cret"),
+        transport=httpx.MockTransport(server.handle),
+    )
+    health = CHTApplicationHealth(
+        JsonHttp(client), probe_paths=("/api/info", "/"), probes_per_path=2
+    ).application_health()
+    assert [s.target for s in health.samples] == [
+        "/api/v2/monitoring",
+        "/api/info",
+        "/api/info",
+        "/",
+        "/",
+    ]
+    assert server.peak == 5

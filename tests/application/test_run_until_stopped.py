@@ -726,3 +726,22 @@ class TestSummaryCounts:
         report = world.runner().execute(RunMode.EXECUTE, max_batches=5)
         assert (len(report.records), report.batches, report.purged) == (1, 2, 3)
         assert report.records_error == "connection lost"
+
+
+class TestRoundTrips:
+    def test_database_info_comes_from_each_index_wait(self) -> None:
+        world = World()
+        (record,) = world.execute_batch_once()
+        assert world.store.info_calls == 1 + 2
+        assert record.database_before is not None
+        assert record.database_after is not None
+        assert record.database_before.purge_seq.number == 0
+        assert record.database_after.purge_seq.number == 1
+
+    def test_database_after_is_read_right_after_the_purge(self) -> None:
+        world = World()
+        world.monitor.polls_to_catch_up = 3
+        (record,) = world.execute_batch_once()
+        assert record.database_after is not None
+        assert record.database_after.purge_seq.number == 1
+        assert world.store.info_calls == 1 + 2 + 3

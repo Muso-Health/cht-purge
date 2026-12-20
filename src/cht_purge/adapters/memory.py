@@ -341,6 +341,7 @@ class InMemoryDocumentStore:
         self.presence_calls: list[list[DocumentId]] = []
         self.presence_error: UnexpectedResponseError | None = None
         self.before_presence: Callable[[Sequence[DocumentId]], None] | None = None
+        self.info_calls = 0
 
     @property
     def update_seq(self) -> int:
@@ -361,6 +362,7 @@ class InMemoryDocumentStore:
         return tuple(self._documents)
 
     def database_info(self) -> DatabaseInfo:
+        self.info_calls += 1
         if self.info_error is not None:
             raise self.info_error
         return DatabaseInfo(
