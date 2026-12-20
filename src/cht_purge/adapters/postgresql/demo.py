@@ -41,6 +41,7 @@ from cht_purge.domain.outcomes import Outcome, OutcomeStatus
 from cht_purge.domain.pace import Pace
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import Schedule, TimeRange, Weekday, Window
+from cht_purge.domain.space import SpaceReading, StoredSize
 from cht_purge.domain.stop import Stop, StopReason
 from cht_purge.domain.targets import Target
 from cht_purge.domain.timing import Phase, PhaseTimes, RunTiming
@@ -136,6 +137,32 @@ class _History:
     settled: list[tuple[str, str]] = field(default_factory=list)
     phases: PhaseTimes = field(default_factory=PhaseTimes)
     run_purged: int = 0
+    free_bytes: int = 15_000_000_000
+    """Space in the database file no live document uses; database compaction gives it back."""
+    index_bytes: dict[str, int] = field(
+        default_factory=lambda: {
+            "view:medic": 30_000_000_000,
+            "view:medic-client": 52_000_000_000,
+            "nouveau:medic/contacts": 9_000_000_000,
+        }
+    )
+
+    def space(self, at: datetime) -> SpaceReading:
+        active = self.doc_count * 4_000
+        return SpaceReading(
+            at,
+            (
+                StoredSize(f"database:{self.target.database}", active + self.free_bytes, active),
+                *(
+                    StoredSize(
+                        subject,
+                        size,
+                        None if subject.startswith("nouveau") else size * 7 // 10,
+                    )
+                    for subject, size in self.index_bytes.items()
+                ),
+            ),
+        )
 
     def begin_run(self) -> None:
         self.phases, self.run_purged = PhaseTimes(), 0
@@ -349,6 +376,7 @@ def _night(
         begin,
         f"postgresql:{LIST}",
         window_outlook=SCHEDULE.outlook(begin),
+        space_start=history.space(begin),
     )
     history.audit.start_run(run)
     history.begin_run()
@@ -374,6 +402,14 @@ def _night(
         moment += history.pause(240 + rng.uniform(-5, 5))
     if stop is None:
         stop = Stop(StopReason.CANDIDATES_EXHAUSTED, "no pending candidate left")
+    compactions = _compactions(night, begin, moment)
+    history.free_bytes += 4_000 * history.run_purged
+    history.index_bytes["nouveau:medic/contacts"] -= 900 * history.run_purged
+    for sighting in compactions:
+        if sighting.kind is CompactionKind.DATABASE:
+            history.free_bytes //= 4
+        else:
+            history.index_bytes["view:medic-client"] -= 2_500_000_000
     history.audit.finish_run(
         replace(
             run,
@@ -381,7 +417,8 @@ def _night(
             stop=stop,
             batches=done,
             window_outlook=SCHEDULE.outlook(moment),
-            compactions=_compactions(night, begin, moment),
+            compactions=compactions,
+            space_end=history.space(moment),
             **history.ended(run, moment),
         )
     )

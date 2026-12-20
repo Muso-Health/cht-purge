@@ -27,6 +27,7 @@ QUESTIONS = (
     "Is it getting slower",
     "Which index is the bottleneck",
     "What is the server compacting",
+    "How much space came back",
     "Are users affected",
     "What stopped and why",
     "Did purged documents come back",

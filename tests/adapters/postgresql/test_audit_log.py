@@ -17,7 +17,14 @@ from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WindowSpan
 from cht_purge.domain.stop import Stop, StopReason
 from cht_purge.domain.targets import Target
-from tests.adapters.test_jsonl_audit import COMPACTIONS, RUN_TIMING, T0, full_record
+from tests.adapters.test_jsonl_audit import (
+    COMPACTIONS,
+    RUN_TIMING,
+    SPACE_END,
+    SPACE_START,
+    T0,
+    full_record,
+)
 from tests.postgresql import load_csv
 
 LIST = "old-reports"
@@ -294,3 +301,28 @@ def test_a_run_without_compactions(audit: PostgresAuditLog) -> None:
     last = audit.last_run()
     assert last is not None
     assert last.compactions == ()
+
+
+def test_sizes_at_the_start_and_the_end_are_kept(
+    audit: PostgresAuditLog, database: Database
+) -> None:
+    run = dataclasses.replace(started(), space_start=SPACE_START)
+    audit.start_run(run)
+    assert audit.last_run() == run
+    finished = dataclasses.replace(run, finished_at=T0.replace(minute=9), space_end=SPACE_END)
+    audit.finish_run(finished)
+    audit.finish_run(finished)
+    assert audit.last_run() == finished
+    reclaimed = database.connection.execute(
+        "SELECT subject, kind, file_bytes_reclaimed, active_bytes_reclaimed"
+        " FROM report_space_reclaimed ORDER BY subject"
+    ).fetchall()
+    assert reclaimed == [
+        ("database:medic", "database", 0, 1_000_000),
+        ("nouveau:medic/contacts", "nouveau", 192, None),
+        ("view:medic", "view", 0, 148),
+    ]
+    series = database.connection.execute(
+        "SELECT moment, reclaimable_bytes FROM report_sizes WHERE kind = 'database' ORDER BY time"
+    ).fetchall()
+    assert series == [("start", 3_000_000), ("end", 4_000_000)]

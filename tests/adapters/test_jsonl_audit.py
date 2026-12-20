@@ -25,6 +25,7 @@ from cht_purge.domain.indexes import DatabaseInfo, WatchedIndex
 from cht_purge.domain.retry import Retry
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WindowSpan
+from cht_purge.domain.space import SpaceReading, StoredSize
 from cht_purge.domain.stop import Stop, StopReason
 from cht_purge.domain.timing import Phase, PhaseTimes, RunTiming
 
@@ -56,9 +57,29 @@ COMPACTIONS = (
 )
 
 
+SPACE_START = SpaceReading(
+    T0,
+    (
+        StoredSize("database:medic", 9_000_000, 6_000_000),
+        StoredSize("view:medic", 4096, 2048),
+        StoredSize("nouveau:medic/contacts", 8192, None),
+    ),
+)
+SPACE_END = SpaceReading(
+    T0.replace(minute=9),
+    (
+        StoredSize("database:medic", 9_000_000, 5_000_000),
+        StoredSize("view:medic", 4096, 1900),
+        StoredSize("nouveau:medic/contacts", 8000, None),
+    ),
+)
+
+
 def full_record(number: int = 1) -> BatchRecord:
     db_before = DatabaseInfo(10, 1, SequenceNumber.parse("100-abc"), SequenceNumber.parse("5-def"))
-    db_after = DatabaseInfo(8, 1, SequenceNumber.parse("101-abc"), SequenceNumber.parse("6-def"))
+    db_after = DatabaseInfo(
+        8, 1, SequenceNumber.parse("101-abc"), SequenceNumber.parse("6-def"), 9000, 6000
+    )
     return BatchRecord(
         run_id="20260301T090000000000Z",
         mode=RunMode.EXECUTE,
@@ -230,6 +251,8 @@ def test_runs_are_recorded_and_the_latest_state_wins(tmp_path: Path) -> None:
         purged=446,
         timing=RUN_TIMING,
         compactions=COMPACTIONS,
+        space_start=SPACE_START,
+        space_end=SPACE_END,
     )
     log.finish_run(finished)
     assert JsonlAuditLog(log.path).runs() == (finished,)

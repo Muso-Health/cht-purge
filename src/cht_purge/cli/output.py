@@ -11,7 +11,12 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Protocol, TextIO
 
-from cht_purge.adapters.audit_codec import encode, encode_compaction, encode_phases
+from cht_purge.adapters.audit_codec import (
+    encode,
+    encode_compaction,
+    encode_phases,
+    encode_space,
+)
 from cht_purge.application.use_cases.check_health import HealthReport
 from cht_purge.application.use_cases.run_until_stopped import RunReport
 from cht_purge.application.use_cases.verify_purged import VerificationReport
@@ -19,6 +24,7 @@ from cht_purge.domain.audit import BatchRecord
 from cht_purge.domain.candidate_files import FileImport, ImportResult, ImportSummary
 from cht_purge.domain.health import ActiveTask
 from cht_purge.domain.retry import Retry
+from cht_purge.domain.space import space_change
 from cht_purge.domain.stop import RunEnd
 from cht_purge.domain.verification import VerificationBatch
 
@@ -193,6 +199,16 @@ class JsonOutput:
             abandoned_runs=list(report.abandoned),
             retries=report.retries,
             compactions=[encode_compaction(c) for c in report.compactions],
+            space_start=encode_space(report.space_start),
+            space_end=encode_space(report.space_end),
+            space_change=[
+                {
+                    "subject": c.subject,
+                    "file_bytes_change": c.file_change,
+                    "active_bytes_change": c.active_change,
+                }
+                for c in space_change(report.space_start, report.space_end)
+            ],
             exit_code=exit_code,
         )
 

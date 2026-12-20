@@ -15,6 +15,8 @@ class DatabaseInfo:
     doc_del_count: int
     update_seq: SequenceNumber
     purge_seq: SequenceNumber
+    file_bytes: int | None = None
+    active_bytes: int | None = None
 
 
 class IndexKind(StrEnum):
@@ -64,6 +66,7 @@ class IndexState:
     purge_seq: int
     size_bytes: int | None = None
     updater_running: bool | None = None
+    active_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if self.updates_pending is None and self.update_seq is None:

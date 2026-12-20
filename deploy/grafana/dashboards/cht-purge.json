@@ -1084,7 +1084,7 @@
     {
       "type": "row",
       "id": 22,
-      "title": "Are users affected",
+      "title": "How much space came back",
       "collapsed": false,
       "gridPos": {
         "h": 1,
@@ -1095,8 +1095,411 @@
       "panels": []
     },
     {
-      "type": "timeseries",
+      "type": "stat",
       "id": 23,
+      "title": "Database file given back",
+      "description": "How much smaller the database file was at the end of runs than at their start, over the range. Only a compaction shrinks the file.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 62
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT sum(file_bytes_reclaimed) AS file_bytes FROM report_space_reclaimed WHERE $__timeFilter(time) AND list = '${list}' AND target = '${target}' AND kind = 'database'"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "textMode": "value",
+        "orientation": "auto"
+      }
+    },
+    {
+      "type": "stat",
+      "id": 24,
+      "title": "Live data removed",
+      "description": "Drop in the database's live data across runs, over the range.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 62
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT sum(active_bytes_reclaimed) AS active_bytes FROM report_space_reclaimed WHERE $__timeFilter(time) AND list = '${list}' AND target = '${target}' AND kind = 'database'"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "textMode": "value",
+        "orientation": "auto"
+      }
+    },
+    {
+      "type": "stat",
+      "id": 25,
+      "title": "Reclaimable now",
+      "description": "File size minus live data at the latest reading: what a database compaction can give back.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 62
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT time, reclaimable_bytes FROM report_sizes WHERE $__timeFilter(time) AND list = '${list}' AND target = '${target}' AND kind = 'database' ORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "textMode": "value",
+        "orientation": "auto"
+      }
+    },
+    {
+      "type": "stat",
+      "id": 26,
+      "title": "Index files given back",
+      "description": "",
+      "datasource": {
+        "type": "postgres",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 62
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT sum(file_bytes_reclaimed) AS file_bytes FROM report_space_reclaimed WHERE $__timeFilter(time) AND list = '${list}' AND target = '${target}' AND kind <> 'database'"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "textMode": "value",
+        "orientation": "auto"
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 27,
+      "title": "Database file and live data",
+      "description": "Sizes read at the start and the end of every run.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 66
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT time, file_bytes AS \"File\", active_bytes AS \"Live data\" FROM report_sizes WHERE $__timeFilter(time) AND list = '${list}' AND target = '${target}' AND kind = 'database' ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "interval": "5m"
+    },
+    {
+      "type": "timeseries",
+      "id": 28,
+      "title": "Index file sizes",
+      "description": "File size of each watched index, read at the start and the end of runs.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 66
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT time, subject AS metric, file_bytes FROM report_sizes WHERE $__timeFilter(time) AND list = '${list}' AND target = '${target}' AND kind <> 'database' ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "interval": "5m"
+    },
+    {
+      "type": "table",
+      "id": 29,
+      "title": "Space given back per run",
+      "description": "",
+      "datasource": {
+        "type": "postgres",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 74
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT time AS \"Run ended\", subject AS \"Object\", file_bytes_reclaimed AS \"File\", active_bytes_reclaimed AS \"Live data\", run_id AS \"Run\" FROM report_space_reclaimed WHERE $__timeFilter(time) AND list = '${list}' AND target = '${target}' ORDER BY time DESC, subject LIMIT 300"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "File"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Live data"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "type": "row",
+      "id": 30,
+      "title": "Are users affected",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 82
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "id": 31,
       "title": "Application response time",
       "description": "Median response time of the CHT probes, after each batch.",
       "datasource": {
@@ -1107,7 +1510,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 62
+        "y": 83
       },
       "targets": [
         {
@@ -1154,7 +1557,7 @@
     },
     {
       "type": "timeseries",
-      "id": 24,
+      "id": 32,
       "title": "Sentinel backlog",
       "description": "Changes Sentinel has not processed yet.",
       "datasource": {
@@ -1165,7 +1568,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 62
+        "y": 83
       },
       "targets": [
         {
@@ -1211,7 +1614,7 @@
     },
     {
       "type": "timeseries",
-      "id": 25,
+      "id": 33,
       "title": "Probe error rate",
       "description": "",
       "datasource": {
@@ -1222,7 +1625,7 @@
         "h": 6,
         "w": 12,
         "x": 0,
-        "y": 70
+        "y": 91
       },
       "targets": [
         {
@@ -1269,7 +1672,7 @@
     },
     {
       "type": "timeseries",
-      "id": 26,
+      "id": 34,
       "title": "Cluster nodes missing or unreachable",
       "description": "",
       "datasource": {
@@ -1280,7 +1683,7 @@
         "h": 6,
         "w": 12,
         "x": 12,
-        "y": 70
+        "y": 91
       },
       "targets": [
         {
@@ -1326,20 +1729,20 @@
     },
     {
       "type": "row",
-      "id": 27,
+      "id": 35,
       "title": "What stopped and why",
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 76
+        "y": 97
       },
       "panels": []
     },
     {
       "type": "table",
-      "id": 28,
+      "id": 36,
       "title": "Now",
       "description": "",
       "datasource": {
@@ -1350,7 +1753,7 @@
         "h": 4,
         "w": 24,
         "x": 0,
-        "y": 77
+        "y": 98
       },
       "targets": [
         {
@@ -1417,7 +1820,7 @@
     },
     {
       "type": "table",
-      "id": 29,
+      "id": 37,
       "title": "Stops",
       "description": "",
       "datasource": {
@@ -1428,7 +1831,7 @@
         "h": 10,
         "w": 12,
         "x": 0,
-        "y": 81
+        "y": 102
       },
       "targets": [
         {
@@ -1495,7 +1898,7 @@
     },
     {
       "type": "table",
-      "id": 30,
+      "id": 38,
       "title": "Runs",
       "description": "",
       "datasource": {
@@ -1506,7 +1909,7 @@
         "h": 10,
         "w": 12,
         "x": 12,
-        "y": 81
+        "y": 102
       },
       "targets": [
         {
@@ -1585,20 +1988,20 @@
     },
     {
       "type": "row",
-      "id": 31,
+      "id": 39,
       "title": "Did purged documents come back",
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 91
+        "y": 112
       },
       "panels": []
     },
     {
       "type": "stat",
-      "id": 32,
+      "id": 40,
       "title": "Open reappeared documents",
       "description": "Documents the last verification pass found again and that were neither purged again nor left alone. Run verify --repair to handle them.",
       "datasource": {
@@ -1609,7 +2012,7 @@
         "h": 4,
         "w": 6,
         "x": 0,
-        "y": 92
+        "y": 113
       },
       "targets": [
         {
@@ -1663,7 +2066,7 @@
     },
     {
       "type": "stat",
-      "id": 33,
+      "id": 41,
       "title": "Last verification pass",
       "description": "Counts of the latest verification pass of the target, complete or not.",
       "datasource": {
@@ -1674,7 +2077,7 @@
         "h": 4,
         "w": 18,
         "x": 6,
-        "y": 92
+        "y": 113
       },
       "targets": [
         {
@@ -1716,7 +2119,7 @@
     },
     {
       "type": "timeseries",
-      "id": 34,
+      "id": 42,
       "title": "Reappeared documents found",
       "description": "Purged documents found in the database again, at the time a pass found them.",
       "datasource": {
@@ -1727,7 +2130,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 96
+        "y": 117
       },
       "targets": [
         {
@@ -1775,7 +2178,7 @@
     },
     {
       "type": "timeseries",
-      "id": 35,
+      "id": 43,
       "title": "Candidates checked",
       "description": "",
       "datasource": {
@@ -1786,7 +2189,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 96
+        "y": 117
       },
       "targets": [
         {
@@ -1858,7 +2261,7 @@
     },
     {
       "type": "table",
-      "id": 36,
+      "id": 44,
       "title": "Verification passes",
       "description": "",
       "datasource": {
@@ -1869,7 +2272,7 @@
         "h": 8,
         "w": 16,
         "x": 0,
-        "y": 104
+        "y": 125
       },
       "targets": [
         {
@@ -1895,7 +2298,7 @@
     },
     {
       "type": "table",
-      "id": 37,
+      "id": 45,
       "title": "Reappeared per partition (last pass)",
       "description": "",
       "datasource": {
@@ -1906,7 +2309,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 104
+        "y": 125
       },
       "targets": [
         {
@@ -1932,7 +2335,7 @@
     },
     {
       "type": "table",
-      "id": 38,
+      "id": 46,
       "title": "Reappeared documents",
       "description": "",
       "datasource": {
@@ -1943,7 +2346,7 @@
         "h": 9,
         "w": 14,
         "x": 0,
-        "y": 112
+        "y": 133
       },
       "targets": [
         {
@@ -2006,7 +2409,7 @@
     },
     {
       "type": "table",
-      "id": 39,
+      "id": 47,
       "title": "Verification runs",
       "description": "",
       "datasource": {
@@ -2017,7 +2420,7 @@
         "h": 9,
         "w": 10,
         "x": 14,
-        "y": 112
+        "y": 133
       },
       "targets": [
         {

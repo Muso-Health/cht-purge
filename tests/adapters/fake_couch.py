@@ -52,6 +52,9 @@ class FakeCouch:
     cluster_nodes: list[str] = field(default_factory=lambda: ["couchdb@node1", "couchdb@node2"])
     down_nodes: set[str] = field(default_factory=set)
     active_tasks: list[dict[str, Any]] = field(default_factory=list)
+    database_sizes: dict[str, int] = field(
+        default_factory=lambda: {"file": 9000, "external": 5000, "active": 6000}
+    )
     monitoring: dict[str, Any] = field(
         default_factory=lambda: {
             "version": {"app": "5.3.3", "node": "v20", "couchdb": "3.5.3"},
@@ -177,7 +180,7 @@ class FakeCouch:
                         "doc_del_count": len(self.documents) - live,
                         "update_seq": f"{self.update_seq}-g1AAAAJbeJzLYWBg",
                         "purge_seq": f"{self.purge_seq}-g1AAAAJbeJzLYWBg",
-                        "sizes": {"file": 1, "external": 1, "active": 1},
+                        "sizes": dict(self.database_sizes),
                         "cluster": {"q": 8, "n": 1, "w": 1, "r": 1},
                     },
                 }

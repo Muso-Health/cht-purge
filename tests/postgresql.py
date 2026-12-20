@@ -119,6 +119,15 @@ INSERT INTO run_compaction (list, target, run_id, kind, shard, design_document, 
     SELECT 'big', 'document', run_id, 'index', 'shards/e0000000-ffffffff/medic.1700000000',
            '_design/medic-client', started_at, finished_at, 'ids', 40, 400, 1000
     FROM run WHERE list = 'big';
+INSERT INTO run_size (list, target, run_id, moment, subject, position, taken_at, file_bytes,
+                      active_bytes)
+    SELECT 'big', 'document', run_id, m.moment, o.subject, o.position,
+           CASE m.moment WHEN 'start' THEN started_at ELSE finished_at END,
+           100000000000, 60000000000
+    FROM run, (VALUES ('start'), ('end')) m (moment),
+         (VALUES ('database:medic', 1), ('view:medic', 2), ('nouveau:medic/search', 3))
+             o (subject, position)
+    WHERE list = 'big';
 UPDATE target SET purged_total = 90 * %(batches)s, consumed_total = 100 * %(batches)s;
 INSERT INTO batch_index_catch_up
     SELECT list, target, run_id, batch_number, i, 3 + batch_number %% 7, true

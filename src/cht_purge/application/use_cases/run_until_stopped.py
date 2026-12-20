@@ -6,13 +6,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from cht_purge.application.monitoring import sleep_until
+from cht_purge.application.monitoring import read_space, sleep_until
 from cht_purge.application.ports import (
     AuditLog,
     AuditLogUnavailableError,
     CandidateSource,
     Clock,
     ClusterHealthProbe,
+    DocumentStore,
+    IndexMonitor,
     RetryCounter,
     UnexpectedResponseError,
 )
@@ -26,6 +28,7 @@ from cht_purge.domain.health import ActiveTask, CompactionKind, HealthSnapshot
 from cht_purge.domain.pace import Pace
 from cht_purge.domain.run import CandidateSourceChangedError, PurgeRun, RunMode
 from cht_purge.domain.schedule import Proceed, WaitUntil, WhenClosed, WindowSpan, gate
+from cht_purge.domain.space import SpaceReading
 from cht_purge.domain.stop import Stop, StopReason
 from cht_purge.domain.timing import Phase, RunTiming
 
@@ -62,6 +65,8 @@ class RunReport:
     """Why a batch or the run could no longer be recorded, if that happened."""
     server_limits: PurgeLimits | None = None
     compactions: tuple[CompactionSighting, ...] = ()
+    space_start: SpaceReading | None = None
+    space_end: SpaceReading | None = None
 
 
 class RunUntilStopped:
@@ -81,9 +86,13 @@ class RunUntilStopped:
         settings: PurgeSettings,
         *,
         cluster: ClusterHealthProbe,
+        store: DocumentStore,
+        monitor: IndexMonitor,
         retries: RetryCounter | None = None,
     ) -> None:
         self._cluster = cluster
+        self._store = store
+        self._monitor = monitor
         self._compactions = CompactionLog(settings.database)
         self._retries = retries
         self._plan = plan
@@ -118,8 +127,10 @@ class RunUntilStopped:
             except CandidateSourceChangedError as error:
                 stop = Stop(StopReason.CANDIDATE_SOURCE_CHANGED, str(error))
                 return RunReport(None, mode, (), stop, None, abandoned, server_limits=limits)
-            now = self._clock.now()
             timer = PhaseTimer(self._clock)
+            with timer.measure(Phase.HEALTH):
+                space_start = self._read_space()
+            now = self._clock.now()
             started = RunRecord(
                 run_id=run.run_id,
                 target=run.target,
@@ -128,6 +139,7 @@ class RunUntilStopped:
                 started_at=now,
                 source_fingerprint=run.source_fingerprint,
                 window_outlook=self._outlook(now),
+                space_start=space_start,
             )
             with timer.measure(Phase.STATE):
                 self._audit.start_run(started)
@@ -161,6 +173,8 @@ class RunUntilStopped:
                 records_error=records_error,
                 server_limits=limits,
                 compactions=finished.compactions,
+                space_start=finished.space_start,
+                space_end=finished.space_end,
             )
 
     def _loop(
@@ -330,8 +344,13 @@ class RunUntilStopped:
         schedule = self._settings.schedule
         return schedule.outlook(moment) if schedule is not None else None
 
+    def _read_space(self) -> SpaceReading | None:
+        return read_space(self._store, self._monitor, self._clock, self._settings)
+
     def _finish(self, started: RunRecord, run: PurgeRun, timer: PhaseTimer) -> RunRecord:
         """If the end cannot be recorded, the next run of the target records it as abandoned."""
+        with timer.measure(Phase.HEALTH):
+            space_end = self._read_space()
         now = self._clock.now()
         self._count_retries(run)
         finished = dataclasses.replace(
@@ -344,6 +363,7 @@ class RunUntilStopped:
             timing=RunTiming.of(timer.elapsed, timer.times),
             window_outlook=self._outlook(now),
             compactions=self._compactions.sightings,
+            space_end=space_end,
         )
         with contextlib.suppress(AuditLogUnavailableError):
             self._audit.finish_run(finished)

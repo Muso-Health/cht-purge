@@ -7,7 +7,15 @@ from datetime import datetime
 
 from cht_purge.domain.audit import IndexCatchUp
 from cht_purge.domain.health import HealthSnapshot, assess_health
-from cht_purge.domain.indexes import CatchUpPolicy, DatabaseInfo, IndexLag, lag_of, laggards
+from cht_purge.domain.indexes import (
+    CatchUpPolicy,
+    DatabaseInfo,
+    IndexLag,
+    IndexState,
+    lag_of,
+    laggards,
+)
+from cht_purge.domain.space import SpaceReading
 from cht_purge.domain.stop import Stop, StopReason
 
 from .ports import (
@@ -34,6 +42,7 @@ class CatchUpResult:
 class Observation:
     database: DatabaseInfo
     lags: tuple[IndexLag, ...]
+    states: tuple[IndexState, ...] = ()
 
 
 def observe_lags(
@@ -44,7 +53,7 @@ def observe_lags(
     states = monitor.observe(settings.indexes)
     if tuple(state.index for state in states) != settings.indexes:
         raise UnexpectedResponseError("index monitor did not report every watched index")
-    return Observation(database, tuple(lag_of(state, database) for state in states))
+    return Observation(database, tuple(lag_of(state, database) for state in states), states)
 
 
 def _catch_up(
@@ -109,6 +118,18 @@ def wait_for_indexes(
             )
         clock.sleep(settings.polling.delay(polls))
         polls += 1
+
+
+def read_space(
+    store: DocumentStore, monitor: IndexMonitor, clock: Clock, settings: PurgeSettings
+) -> SpaceReading | None:
+    """Sizes of the database and its watched indexes; ``None`` when they cannot be read, since
+    a size is never a reason to stop."""
+    try:
+        observation = observe_lags(store, monitor, settings)
+    except UnexpectedResponseError:
+        return None
+    return SpaceReading.of(clock.now(), settings.database, observation.database, observation.states)
 
 
 def take_snapshot(

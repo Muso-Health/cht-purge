@@ -51,6 +51,7 @@ class CouchDB3IndexMonitor:
             purge_seq=_sequence(field(view_index, "purge_seq", what), what),
             size_bytes=optional_int(sizes, "file") if isinstance(sizes, dict) else None,
             updater_running=running if isinstance(running, bool) else None,
+            active_bytes=optional_int(sizes, "active") if isinstance(sizes, dict) else None,
         )
 
     def _nouveau(self, index: WatchedIndex, design: str) -> IndexState:

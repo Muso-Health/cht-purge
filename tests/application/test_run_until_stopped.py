@@ -31,6 +31,8 @@ from cht_purge.domain.timing import Phase, PhaseTimes
 
 from .world import INFO, NOUVEAU, VIEW, World, eligible, ineligible, settings
 
+SIZE_READINGS = 2
+
 
 class TestDryRun:
     def test_never_purges_and_reports_the_skip(self) -> None:
@@ -771,9 +773,10 @@ class TestSummaryCounts:
 
 class TestRoundTrips:
     def test_database_info_comes_from_each_index_wait(self) -> None:
+        """Besides the sizes read once at the start and once at the end of the run."""
         world = World()
         (record,) = world.execute_batch_once()
-        assert world.store.info_calls == 1 + 2
+        assert world.store.info_calls == SIZE_READINGS + 1 + 2
         assert record.database_before is not None
         assert record.database_after is not None
         assert record.database_before.purge_seq.number == 0
@@ -785,7 +788,7 @@ class TestRoundTrips:
         (record,) = world.execute_batch_once()
         assert record.database_after is not None
         assert record.database_after.purge_seq.number == 1
-        assert world.store.info_calls == 1 + 2 + 3
+        assert world.store.info_calls == SIZE_READINGS + 1 + 2 + 3
 
 
 class TestPolling:
@@ -1004,3 +1007,46 @@ class TestCompactions:
         seen: list[tuple[ActiveTask, ...]] = []
         world.runner().execute(RunMode.EXECUTE, max_batches=1, on_compaction=seen.append)
         assert seen == [(compacting_view(),)]
+
+
+class TestSpace:
+    def test_sizes_are_read_at_the_start_and_the_end_of_a_run(self) -> None:
+        world = World()
+        start_file = world.store.file_bytes
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=2)
+        assert report.space_start is not None
+        assert report.space_end is not None
+        assert [s.subject for s in report.space_start.sizes] == [
+            "database:medic",
+            VIEW.label,
+            NOUVEAU.label,
+        ]
+        database_start, database_end = report.space_start.sizes[0], report.space_end.sizes[0]
+        assert database_start.file_bytes == start_file
+        assert database_end.active_bytes is not None
+        assert database_start.active_bytes is not None
+        assert database_end.active_bytes < database_start.active_bytes
+        (run,) = world.audit.runs
+        assert (run.space_start, run.space_end) == (report.space_start, report.space_end)
+
+    def test_a_dry_run_reads_sizes_too(self) -> None:
+        world = World()
+        report = world.runner().execute(RunMode.DRY_RUN, max_batches=1)
+        assert report.space_start is not None
+        assert report.space_end is not None
+
+    def test_an_unreadable_size_never_stops_a_run(self) -> None:
+        world = World()
+        world.store.info_error = UnexpectedResponseError("_dbs_info: HTTP 500")
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.space_start is None
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.UNEXPECTED_RESPONSE
+        assert report.space_end is None
+
+    def test_a_refused_run_reads_no_size(self) -> None:
+        world = World()
+        world.store.limits = PurgeLimits(1, 1000)
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.space_start is None
+        assert world.store.info_calls == 0

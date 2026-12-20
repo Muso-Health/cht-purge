@@ -53,8 +53,14 @@ class TestDocumentStore:
         assert (info.doc_count, info.doc_del_count) == (2, 1)
         assert info.update_seq.number == 100
         assert info.purge_seq.number == 0
+        assert (info.file_bytes, info.active_bytes) == (9000, 6000)
         request = couch.requests[-1]
         assert (request.method, request.url.path) == ("POST", "/_dbs_info")
+
+    def test_database_sizes_are_optional(self, couch: FakeCouch) -> None:
+        couch.database_sizes = {"file": 9000}
+        info = CouchDB3DocumentStore(http(couch), "medic").database_info()
+        assert (info.file_bytes, info.active_bytes) == (9000, None)
 
     def test_missing_database_is_unexpected(self, couch: FakeCouch) -> None:
         with pytest.raises(UnexpectedResponseError, match="not_found"):
@@ -156,6 +162,7 @@ class TestIndexMonitor:
         (state,) = CouchDB3IndexMonitor(http(couch), "medic").observe([WatchedIndex.view("medic")])
         assert (state.updates_pending, state.update_seq, state.purge_seq) == (4, None, 7)
         assert (state.size_bytes, state.updater_running) == (4096, True)
+        assert state.active_bytes == 2048
         assert couch.requests[-1].url.path == "/medic/_design/medic/_info"
 
     def test_nouveau_state_from_nouveau_info(self, couch: FakeCouch) -> None:

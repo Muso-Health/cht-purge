@@ -44,6 +44,8 @@ REPORTING_VIEWS = (
     "report_verification_runs",
     "report_verification_status",
     "report_compactions",
+    "report_sizes",
+    "report_space_reclaimed",
 )
 LARGE_TABLES = {
     "candidate",
@@ -219,6 +221,26 @@ class TestOnGeneratedHistory:
             assert (compaction["design_document"] is None) == (compaction["kind"] == "database")
         runs = {r["run_id"] for r in rows(demo_database, "SELECT run_id FROM report_runs")}
         assert {c["run_id"] for c in seen} <= runs
+
+    def test_sizes_are_charted_and_space_reclaimed_per_run(self, demo_database: Database) -> None:
+        sizes = rows(
+            demo_database,
+            "SELECT * FROM report_sizes WHERE list = %s AND target = 'document'"
+            " AND kind = 'database' ORDER BY time",
+            LIST,
+        )
+        assert sizes
+        assert {s["moment"] for s in sizes} == {"start", "end"}
+        assert sizes[-1]["active_bytes"] < sizes[0]["active_bytes"]
+        reclaimed = rows(
+            demo_database,
+            "SELECT * FROM report_space_reclaimed WHERE list = %s AND target = 'document'",
+            LIST,
+        )
+        assert {r["kind"] for r in reclaimed} == {"database", "view", "nouveau"}
+        database = [r for r in reclaimed if r["kind"] == "database"]
+        assert all(r["active_bytes_reclaimed"] > 0 for r in database)
+        assert any(r["file_bytes_reclaimed"] > 0 for r in database)
 
     def test_targets_are_listed_with_their_prerequisite(self, demo_database: Database) -> None:
         targets = rows(
@@ -412,6 +434,8 @@ SCALE_QUERIES = {
             "report_application_health",
             "report_database",
             "report_stops",
+            "report_sizes",
+            "report_space_reclaimed",
         )
     },
     "report_runs": (

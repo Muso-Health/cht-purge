@@ -238,6 +238,8 @@ def run_until_stopped(
         clock,
         settings,
         cluster=ports.cluster,
+        store=ports.store,
+        monitor=ports.monitor,
         retries=ports.retries,
     )
 

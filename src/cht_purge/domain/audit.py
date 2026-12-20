@@ -13,6 +13,7 @@ from .indexes import DatabaseInfo, WatchedIndex
 from .retry import Retry
 from .run_mode import RunMode
 from .schedule import WindowSpan
+from .space import SpaceReading
 from .stop import Stop
 from .timing import PhaseTimes, RunTiming
 
@@ -94,3 +95,6 @@ class RunRecord:
     timing: RunTiming | None = None
     compactions: tuple[CompactionSighting, ...] = ()
     """Compactions of the target database seen during the run."""
+    space_start: SpaceReading | None = None
+    space_end: SpaceReading | None = None
+    """Sizes of the database and its watched indexes when the run started and ended."""

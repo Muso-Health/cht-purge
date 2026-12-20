@@ -26,6 +26,7 @@ from cht_purge.domain.indexes import DatabaseInfo, IndexKind, WatchedIndex
 from cht_purge.domain.retry import Retry
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WindowSpan
+from cht_purge.domain.space import SpaceReading, StoredSize
 from cht_purge.domain.stop import Stop, StopReason, run_end
 from cht_purge.domain.timing import Phase, PhaseTimes, RunTiming
 
@@ -125,7 +126,32 @@ def encode_run(run: RunRecord) -> dict[str, Any]:
         "purged": run.purged,
         "timing": _encode_timing(run.timing),
         "compactions": [encode_compaction(c) for c in run.compactions],
+        "space_start": encode_space(run.space_start),
+        "space_end": encode_space(run.space_end),
     }
+
+
+def encode_space(reading: SpaceReading | None) -> dict[str, Any] | None:
+    if reading is None:
+        return None
+    return {
+        "taken_at": reading.taken_at.isoformat(),
+        "sizes": [
+            {"subject": s.subject, "file_bytes": s.file_bytes, "active_bytes": s.active_bytes}
+            for s in reading.sizes
+        ],
+    }
+
+
+def _decode_space(data: dict[str, Any] | None) -> SpaceReading | None:
+    if data is None:
+        return None
+    return SpaceReading(
+        datetime.fromisoformat(data["taken_at"]),
+        tuple(
+            StoredSize(str(s["subject"]), s["file_bytes"], s["active_bytes"]) for s in data["sizes"]
+        ),
+    )
 
 
 def encode_compaction(sighting: CompactionSighting) -> dict[str, Any]:
@@ -214,6 +240,8 @@ def decode_run(data: dict[str, Any]) -> RunRecord:
         purged=int(data.get("purged", 0)),
         timing=_decode_timing(data.get("timing")),
         compactions=tuple(_decode_compaction(c) for c in data.get("compactions", ())),
+        space_start=_decode_space(data.get("space_start")),
+        space_end=_decode_space(data.get("space_end")),
     )
 
 
@@ -235,6 +263,8 @@ def _encode_database(info: DatabaseInfo | None) -> dict[str, Any] | None:
         "doc_del_count": info.doc_del_count,
         "update_seq": info.update_seq.raw,
         "purge_seq": info.purge_seq.raw,
+        "file_bytes": info.file_bytes,
+        "active_bytes": info.active_bytes,
     }
 
 
@@ -347,6 +377,8 @@ def _decode_database(data: dict[str, Any] | None) -> DatabaseInfo | None:
         doc_del_count=int(data["doc_del_count"]),
         update_seq=SequenceNumber.parse(data["update_seq"]),
         purge_seq=SequenceNumber.parse(data["purge_seq"]),
+        file_bytes=data.get("file_bytes"),
+        active_bytes=data.get("active_bytes"),
     )
 
 

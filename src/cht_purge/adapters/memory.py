@@ -343,6 +343,8 @@ class InMemoryDocumentStore:
         self.before_presence: Callable[[Sequence[DocumentId]], None] | None = None
         self.info_calls = 0
         self.limits = COUCHDB_PURGE_DEFAULTS
+        self.file_bytes = 1_000_000
+        """Live documents take 1000 bytes each; the file only shrinks when set."""
 
     @property
     def update_seq(self) -> int:
@@ -371,6 +373,8 @@ class InMemoryDocumentStore:
             doc_del_count=sum(1 for d in self._documents.values() if d.is_deleted),
             update_seq=SequenceNumber(self._update_seq, f"{self._update_seq}-memory"),
             purge_seq=SequenceNumber(self._purge_seq, f"{self._purge_seq}-memory"),
+            file_bytes=self.file_bytes,
+            active_bytes=1000 * len(self._documents),
         )
 
     def fetch(
@@ -441,6 +445,7 @@ class InMemoryIndexMonitor:
         self._seen: dict[WatchedIndex, tuple[int, int]] = {}
         self._lagging_polls: dict[WatchedIndex, int] = {}
         self._initial = (store.update_seq, store.purge_seq)
+        self.sizes: dict[WatchedIndex, int] = {}
 
     def observe(self, indexes: Sequence[WatchedIndex]) -> tuple[IndexState, ...]:
         return tuple(self._observe(index) for index in indexes)
@@ -458,13 +463,22 @@ class InMemoryIndexMonitor:
             self._seen[index] = current
         update_seq, purge_seq = current
         pending = self.pending.get(index, 0) + (self._store.update_seq - update_seq)
+        size = self.sizes.get(index, 4096)
         if index.kind is IndexKind.VIEW:
-            return IndexState(index, updates_pending=pending, update_seq=None, purge_seq=purge_seq)
+            return IndexState(
+                index,
+                updates_pending=pending,
+                update_seq=None,
+                purge_seq=purge_seq,
+                size_bytes=size,
+                active_bytes=size // 2,
+            )
         return IndexState(
             index,
             updates_pending=None,
             update_seq=self._store.update_seq - pending,
             purge_seq=purge_seq,
+            size_bytes=size,
         )
 
     def max_purge_seq_behind(self) -> int:

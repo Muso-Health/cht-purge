@@ -128,6 +128,8 @@ class World:
             self.clock,
             self.config,
             cluster=self.cluster,
+            store=self.store,
+            monitor=self.monitor,
             retries=self.retries,
         )
 

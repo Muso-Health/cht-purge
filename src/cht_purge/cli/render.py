@@ -22,6 +22,7 @@ from cht_purge.domain.health import ActiveTask, CompactionKind, HealthSnapshot
 from cht_purge.domain.retry import Retry
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WindowState
+from cht_purge.domain.space import SpaceReading, space_change
 from cht_purge.domain.stop import Stop
 from cht_purge.domain.timing import Phase, RunTiming
 from cht_purge.domain.verification import VerificationBatch, VerificationPass, VerificationScope
@@ -205,6 +206,50 @@ def compaction_lines(sightings: tuple[CompactionSighting, ...]) -> list[str]:
     ]
 
 
+_UNITS = ("kB", "MB", "GB", "TB", "PB")
+
+
+def size_text(size: int) -> str:
+    if abs(size) < 1000:
+        return f"{size} B"
+    value = float(size)
+    for unit in _UNITS:
+        value /= 1000
+        if abs(value) < 1000 or unit == _UNITS[-1]:
+            break
+    decimals = 0 if abs(value) >= 100 else 1 if abs(value) >= 10 else 2
+    return f"{value:.{decimals}f} {unit}"
+
+
+def signed_size(change: int) -> str:
+    return ("-" if change < 0 else "+") + size_text(abs(change))
+
+
+def _size_part(label: str, after: int | None, change: int | None) -> str | None:
+    if after is None:
+        return None
+    moved = signed_size(change) if change is not None else "change unknown"
+    return f"{label} {size_text(after)} ({moved})"
+
+
+def space_lines(start: SpaceReading | None, end: SpaceReading | None) -> list[str]:
+    changes = space_change(start, end)
+    if not changes:
+        return [] if start is None and end is None else ["space: read only at one end of the run"]
+    lines = ["space at the end against the start:"]
+    for change in changes:
+        parts = [
+            part
+            for part in (
+                _size_part("file", change.file_after, change.file_change),
+                _size_part("live data", change.active_after, change.active_change),
+            )
+            if part
+        ]
+        lines.append(f"  {change.subject}: {', '.join(parts) or 'not reported'}")
+    return lines
+
+
 def waiting_line(moment: datetime) -> str:
     return f"outside operating windows; waiting for the next window at {_when(moment)}"
 
@@ -287,6 +332,7 @@ def run_summary(report: RunReport) -> list[str]:
         )
     )
     lines.extend(compaction_lines(report.compactions))
+    lines.extend(space_lines(report.space_start, report.space_end))
     lines.append(stop_line(report.stop))
     return lines
 
@@ -300,6 +346,7 @@ def last_run(run: RunRecord) -> list[str]:
         )
     )
     lines.extend(f"  {line}" for line in compaction_lines(run.compactions))
+    lines.extend(f"  {line}" for line in space_lines(run.space_start, run.space_end))
     return lines
 
 

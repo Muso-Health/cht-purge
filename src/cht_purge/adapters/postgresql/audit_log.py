@@ -18,6 +18,7 @@ from cht_purge.domain.health import CompactionKind
 from cht_purge.domain.progress import Alert
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WindowSpan
+from cht_purge.domain.space import SpaceReading, StoredSize
 from cht_purge.domain.stop import Stop, StopReason, abandoned
 from cht_purge.domain.timing import Phase, PhaseTimes, RunTiming
 
@@ -84,6 +85,38 @@ _COMPACTIONS = (
     " last_seen = excluded.last_seen, phase = excluded.phase, progress = excluded.progress,"
     " changes_done = excluded.changes_done, total_changes = excluded.total_changes"
 )
+
+
+_SIZES = (
+    "INSERT INTO run_size (list, target, run_id, moment, subject, position, taken_at,"
+    " file_bytes, active_bytes)"
+    " SELECT r.list, r.target, r.run_id, %(s_moment)s, s.subject, s.position, %(s_taken_at)s,"
+    " s.file_bytes, s.active_bytes FROM run_row r, unnest("
+    "%(s_subject)s::text[], %(s_file)s::bigint[], %(s_active)s::bigint[])"
+    " WITH ORDINALITY AS s (subject, file_bytes, active_bytes, position)"
+    " ON CONFLICT DO NOTHING"
+)
+
+
+def _size_columns(moment: str, reading: SpaceReading | None) -> dict[str, Any]:
+    sizes = reading.sizes if reading else ()
+    return {
+        "s_moment": moment,
+        "s_taken_at": reading.taken_at if reading else None,
+        "s_subject": [s.subject for s in sizes],
+        "s_file": [s.file_bytes for s in sizes],
+        "s_active": [s.active_bytes for s in sizes],
+    }
+
+
+def _space(rows: list[tuple[Any, ...]], moment: str) -> SpaceReading | None:
+    chosen = [row for row in rows if row[0] == moment]
+    if not chosen:
+        return None
+    return SpaceReading(
+        chosen[0][1],
+        tuple(StoredSize(subject, file, active) for _, _, subject, file, active in chosen),
+    )
 
 
 def _compaction_columns(sightings: tuple[CompactionSighting, ...]) -> dict[str, list[Any]]:
@@ -175,13 +208,16 @@ class PostgresAuditLog:
 
     @record_keeping
     def start_run(self, run: RunRecord) -> None:
+        """The run and the sizes read at its start, in one statement."""
         self._execute(
-            "INSERT INTO run (list, target, run_id, mode, max_batches, started_at,"
-            " source_fingerprint, outlook_window, outlook_opens_at, outlook_closes_at)"
+            "WITH run_row AS (INSERT INTO run (list, target, run_id, mode, max_batches,"
+            " started_at, source_fingerprint, outlook_window, outlook_opens_at,"
+            " outlook_closes_at)"
             " VALUES (%(list)s, %(target)s, %(run_id)s, %(mode)s,"
             " %(max_batches)s, %(started_at)s, %(fingerprint)s, %(window)s, %(opens_at)s,"
-            " %(closes_at)s) ON CONFLICT DO NOTHING",
+            " %(closes_at)s) ON CONFLICT DO NOTHING RETURNING list, target, run_id) " + _SIZES,
             {
+                **_size_columns("start", run.space_start),
                 **self._key(),
                 **_outlook(run.window_outlook),
                 "run_id": run.run_id,
@@ -207,8 +243,11 @@ class PostgresAuditLog:
             " health_seconds = %(health_seconds)s, waiting_seconds = %(waiting_seconds)s,"
             " other_seconds = %(other_seconds)s"
             " WHERE list = %(list)s AND target = %(target)s AND run_id = %(run_id)s"
-            " RETURNING list, target, run_id) " + _COMPACTIONS,
+            " RETURNING list, target, run_id),"
+            " run_row AS (SELECT * FROM finished),"
+            " sized AS (" + _SIZES + ") " + _COMPACTIONS,
             {
+                **_size_columns("end", run.space_end),
                 **self._key(),
                 **_outlook(run.window_outlook),
                 "run_id": run.run_id,
@@ -357,8 +396,16 @@ class PostgresAuditLog:
             " ORDER BY first_seen, kind DESC, shard, design_document",
             {**self._key(), "run_id": run.run_id},
         )
+        sizes = self._all(
+            "SELECT moment, taken_at, subject, file_bytes, active_bytes FROM run_size"
+            " WHERE list = %(list)s AND target = %(target)s AND run_id = %(run_id)s"
+            " ORDER BY moment DESC, position",
+            {**self._key(), "run_id": run.run_id},
+        )
         return dataclasses.replace(
             run,
+            space_start=_space(sizes, "start"),
+            space_end=_space(sizes, "end"),
             compactions=tuple(
                 CompactionSighting(CompactionKind(kind), shard, ddoc or None, first, last, *rest)
                 for kind, shard, ddoc, first, last, *rest in compactions

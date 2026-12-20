@@ -5,6 +5,7 @@ from typing import Any
 import httpx
 import pytest
 
+from cht_purge.cli import render
 from cht_purge.cli.main import EXIT_ALERT, EXIT_ERROR, EXIT_OK
 from tests.adapters.fake_couch import PASSWORD
 from tests.cli.test_main import Cli
@@ -169,3 +170,47 @@ class TestCompactions:
         assert stop["stop_reason"] == "compaction_wait_exceeded"
         assert stop["end"] == "stopped"
         assert cli.couch.purge_requests() == []
+
+
+class TestSpace:
+    def test_the_summary_shows_how_each_size_changed(self, cli: Cli) -> None:
+        cli.couch.database_sizes = {"file": 9_000_000_000, "active": 6_000_000_000}
+        assert cli("run", *EXECUTE, "--max-batches", "1") == EXIT_OK
+        text = cli.out.getvalue()
+        assert "space at the end against the start:" in text
+        assert "  database:medic: file 9.00 GB (+0 B), live data 6.00 GB (+0 B)" in text
+        assert "  view:medic: file 4.10 kB (+0 B), live data 2.05 kB (+0 B)" in text
+        assert "  nouveau:medic/contacts: file 8.19 kB (+0 B)" in text
+
+    def test_status_shows_the_space_of_the_last_run(self, cli: Cli) -> None:
+        cli("run", *EXECUTE, "--max-batches", "1")
+        cli.out.truncate(0)
+        assert cli("status") == EXIT_OK
+        assert "  space at the end against the start:" in cli.out.getvalue()
+
+    def test_the_stop_event_carries_both_readings(self, cli: Cli) -> None:
+        assert cli("run", *EXECUTE, "--max-batches", "1", "--log-format", "json") == EXIT_OK
+        (stop,) = of_kind(cli, "run_stopped")
+        start, end = stop["space_start"], stop["space_end"]
+        assert start["sizes"][0] == {
+            "subject": "database:medic",
+            "file_bytes": 9000,
+            "active_bytes": 6000,
+        }
+        assert end["taken_at"] >= start["taken_at"]
+        (change,) = [c for c in stop["space_change"] if c["subject"] == "database:medic"]
+        assert change == {
+            "subject": "database:medic",
+            "file_bytes_change": 0,
+            "active_bytes_change": 0,
+        }
+
+
+def test_sizes_are_written_in_decimal_units() -> None:
+    assert render.size_text(0) == "0 B"
+    assert render.size_text(999) == "999 B"
+    assert render.size_text(1_234) == "1.23 kB"
+    assert render.size_text(52_000_000_000) == "52.0 GB"
+    assert render.size_text(1_500_000_000_000) == "1.50 TB"
+    assert render.signed_size(-2_500_000) == "-2.50 MB"
+    assert render.signed_size(0) == "+0 B"

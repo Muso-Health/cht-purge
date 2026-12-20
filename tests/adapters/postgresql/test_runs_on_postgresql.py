@@ -56,6 +56,8 @@ class Records:
             world.clock,
             self.config,
             cluster=world.cluster,
+            store=world.store,
+            monitor=world.monitor,
         ).execute(mode, max_batches)
 
     def status(self) -> ReportStatus:

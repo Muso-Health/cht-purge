@@ -432,6 +432,79 @@ def what_is_the_server_compacting(layout: Layout) -> None:
     layout.end_row()
 
 
+def how_much_space_came_back(layout: Layout) -> None:
+    sizes = f"FROM report_sizes WHERE {IN_RANGE} AND {TARGET}"
+    reclaimed = f"FROM report_space_reclaimed WHERE {IN_RANGE} AND {TARGET}"
+    bytes_overrides = [
+        {
+            "matcher": {"id": "byName", "options": name},
+            "properties": [{"id": "unit", "value": "bytes"}],
+        }
+        for name in ("File", "Live data")
+    ]
+    layout.row("How much space came back")
+    layout.stat(
+        "Database file given back",
+        6,
+        f"SELECT sum(file_bytes_reclaimed) AS file_bytes {reclaimed} AND kind = 'database'",
+        unit="bytes",
+        description="How much smaller the database file was at the end of runs than at their"
+        " start, over the range. Only a compaction shrinks the file.",
+        defaults=TEXT_COLOR,
+    )
+    layout.stat(
+        "Live data removed",
+        6,
+        f"SELECT sum(active_bytes_reclaimed) AS active_bytes {reclaimed} AND kind = 'database'",
+        unit="bytes",
+        description="Drop in the database's live data across runs, over the range.",
+        defaults=TEXT_COLOR,
+    )
+    layout.stat(
+        "Reclaimable now",
+        6,
+        f"SELECT time, reclaimable_bytes {sizes} AND kind = 'database' ORDER BY time",
+        unit="bytes",
+        description="File size minus live data at the latest reading: what a database"
+        " compaction can give back.",
+        defaults=TEXT_COLOR,
+    )
+    layout.stat(
+        "Index files given back",
+        6,
+        f"SELECT sum(file_bytes_reclaimed) AS file_bytes {reclaimed} AND kind <> 'database'",
+        unit="bytes",
+        defaults=TEXT_COLOR,
+    )
+    layout.series(
+        "Database file and live data",
+        12,
+        8,
+        f'SELECT time, file_bytes AS "File", active_bytes AS "Live data" {sizes}'
+        " AND kind = 'database' ORDER BY 1",
+        unit="bytes",
+        description="Sizes read at the start and the end of every run.",
+    )
+    layout.series(
+        "Index file sizes",
+        12,
+        8,
+        f"SELECT time, subject AS metric, file_bytes {sizes} AND kind <> 'database' ORDER BY 1",
+        unit="bytes",
+        description="File size of each watched index, read at the start and the end of runs.",
+    )
+    layout.table(
+        "Space given back per run",
+        24,
+        8,
+        'SELECT time AS "Run ended", subject AS "Object", file_bytes_reclaimed AS "File",'
+        ' active_bytes_reclaimed AS "Live data", run_id AS "Run"'
+        f" {reclaimed} ORDER BY time DESC, subject LIMIT 300",
+        overrides=bytes_overrides,
+    )
+    layout.end_row()
+
+
 def are_users_affected(layout: Layout) -> None:
     health = f"FROM report_application_health WHERE {IN_RANGE} AND {TARGET} GROUP BY 1 ORDER BY 1"
     layout.row("Are users affected")
@@ -619,6 +692,7 @@ ROWS = (
     is_it_getting_slower,
     which_index_is_the_bottleneck,
     what_is_the_server_compacting,
+    how_much_space_came_back,
     are_users_affected,
     what_stopped_and_why,
     did_purged_documents_come_back,

@@ -6,7 +6,7 @@ from enum import StrEnum
 from urllib.parse import quote
 
 from cht_purge.adapters.http import JsonHttp, UnavailableError
-from cht_purge.adapters.json_values import as_int, as_list, as_object, as_str, field
+from cht_purge.adapters.json_values import as_int, as_list, as_object, as_str, field, optional_int
 from cht_purge.adapters.parallel import probe_pool
 from cht_purge.application.ports import PresenceCheck, PurgeResponse, UnexpectedResponseError
 from cht_purge.domain.batch import (
@@ -82,12 +82,16 @@ class CouchDB3DocumentStore:
                 f"_dbs_info: {self._database!r} returned {row.get('error', 'no info')}"
             )
         info = as_object(row["info"], "_dbs_info info")
+        sizes = info.get("sizes")
+        sizes = sizes if isinstance(sizes, dict) else {}
         try:
             return DatabaseInfo(
                 doc_count=as_int(field(info, "doc_count", "_dbs_info"), "doc_count"),
                 doc_del_count=as_int(field(info, "doc_del_count", "_dbs_info"), "doc_del_count"),
                 update_seq=SequenceNumber.parse(field(info, "update_seq", "_dbs_info")),
                 purge_seq=SequenceNumber.parse(field(info, "purge_seq", "_dbs_info")),
+                file_bytes=optional_int(sizes, "file"),
+                active_bytes=optional_int(sizes, "active"),
             )
         except ValueError as error:
             raise UnexpectedResponseError(f"_dbs_info: {error}") from error
