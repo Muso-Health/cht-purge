@@ -17,7 +17,7 @@ from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WindowSpan
 from cht_purge.domain.stop import Stop, StopReason
 from cht_purge.domain.targets import Target
-from tests.adapters.test_jsonl_audit import RUN_TIMING, T0, full_record
+from tests.adapters.test_jsonl_audit import COMPACTIONS, RUN_TIMING, T0, full_record
 from tests.postgresql import load_csv
 
 LIST = "old-reports"
@@ -258,3 +258,39 @@ def test_a_batch_without_health_or_catch_up(audit: PostgresAuditLog, database: D
         "SELECT (SELECT count(*) FROM batch_index_catch_up), (SELECT count(*) FROM health_snapshot)"
     ).fetchone()
     assert counts == (0, 0)
+
+
+def test_compactions_seen_are_kept_with_the_run(
+    audit: PostgresAuditLog, database: Database
+) -> None:
+    run = started()
+    audit.start_run(run)
+    finished = dataclasses.replace(
+        run, finished_at=T0.replace(minute=9), stop=None, compactions=COMPACTIONS
+    )
+    audit.finish_run(finished)
+    assert audit.last_run() == finished
+    later = dataclasses.replace(
+        COMPACTIONS[0], last_seen=T0.replace(minute=8), changes_done=400_000, progress=2
+    )
+    audit.finish_run(dataclasses.replace(finished, compactions=(later, COMPACTIONS[1])))
+    last = audit.last_run()
+    assert last is not None
+    assert last.compactions == (later, COMPACTIONS[1])
+    reported = database.connection.execute(
+        "SELECT kind, design_document, seconds_seen, changes_done FROM report_compactions"
+        " ORDER BY first_seen"
+    ).fetchall()
+    assert reported == [
+        ("index", "_design/medic-client", 480.0, 400_000),
+        ("database", None, 0.0, None),
+    ]
+
+
+def test_a_run_without_compactions(audit: PostgresAuditLog) -> None:
+    run = started()
+    audit.start_run(run)
+    audit.finish_run(dataclasses.replace(run, finished_at=T0.replace(minute=9)))
+    last = audit.last_run()
+    assert last is not None
+    assert last.compactions == ()

@@ -115,3 +115,57 @@ def test_the_stop_event_carries_the_times(cli: Cli) -> None:
     assert stop["batches_per_hour"] == 240.0
     (batch, _) = of_kind(cli, "batch")
     assert batch["batch"]["duration_seconds"] == 0.0
+
+
+VIEW_COMPACTION = {
+    "node": "couchdb@node1",
+    "type": "view_compaction",
+    "database": "shards/e0000000-ffffffff/medic.1700000000",
+    "design_document": "_design/medic-client",
+    "phase": "ids",
+    "progress": 0,
+    "changes_done": 347604,
+    "total_changes": 55988339,
+}
+
+
+class TestCompactions:
+    def test_a_compaction_is_shown_in_batch_lines_and_the_summary(self, cli: Cli) -> None:
+        cli.couch.active_tasks = [VIEW_COMPACTION]
+        assert cli("run", *EXECUTE, "--max-batches", "1") == EXIT_OK
+        text = cli.out.getvalue()
+        assert "| compacting index medic _design/medic-client 0%" in text
+        assert "compactions seen: 1" in text
+        assert (
+            "  index compaction of _design/medic-client on shards/e0000000-ffffffff/"
+            "medic.1700000000, phase ids, 347604/55988339 (0%)"
+        ) in text
+        (run,) = cli.runs()[-1:]
+        assert run["compactions"][0]["design_document"] == "_design/medic-client"
+
+    def test_status_shows_the_compactions_of_the_last_run(self, cli: Cli) -> None:
+        cli.couch.active_tasks = [VIEW_COMPACTION]
+        cli("run", *EXECUTE, "--max-batches", "1")
+        cli.out.truncate(0)
+        assert cli("status") == EXIT_OK
+        assert "  compactions seen: 1" in cli.out.getvalue()
+
+    def test_the_stop_event_lists_compactions(self, cli: Cli) -> None:
+        cli.couch.active_tasks = [VIEW_COMPACTION]
+        assert cli("run", *EXECUTE, "--max-batches", "1", "--log-format", "json") == EXIT_OK
+        (stop,) = of_kind(cli, "run_stopped")
+        (compaction,) = stop["compactions"]
+        assert compaction["kind"] == "index"
+        assert compaction["changes_done"] == 347604
+
+    def test_waiting_for_a_compaction_is_one_event_and_ends_normally(self, cli: Cli) -> None:
+        cli.data["compaction"] = {"index": {"action": "wait", "max_wait_seconds": 60}}
+        cli.couch.active_tasks = [VIEW_COMPACTION]
+        assert cli("run", *EXECUTE, "--log-format", "json") == EXIT_OK
+        (wait,) = of_kind(cli, "compaction_wait")
+        assert wait["severity"] == "NOTICE"
+        assert wait["compactions"][0]["design_document"] == "_design/medic-client"
+        (stop,) = of_kind(cli, "run_stopped")
+        assert stop["stop_reason"] == "compaction_wait_exceeded"
+        assert stop["end"] == "stopped"
+        assert cli.couch.purge_requests() == []

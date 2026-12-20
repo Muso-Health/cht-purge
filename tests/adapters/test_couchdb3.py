@@ -17,7 +17,7 @@ from cht_purge.adapters.http import POOL_LIMITS, JsonHttp, make_client
 from cht_purge.adapters.retries import RetryRecorder
 from cht_purge.application.ports import UnexpectedResponseError
 from cht_purge.domain.batch import PurgeLimits
-from cht_purge.domain.health import TaskKind
+from cht_purge.domain.health import CompactionKind, TaskKind
 from cht_purge.domain.identifiers import DocumentId, Revision
 from cht_purge.domain.indexes import WatchedIndex
 from cht_purge.domain.pace import MAX_FETCH_CONCURRENCY
@@ -241,6 +241,12 @@ class TestClusterHealth:
         assert replication.database is None
         assert replication.detail == "source http://a/x -> target http://b/y"
         assert other.database == "shards/00000000-1fffffff/medic.1700000000"
+
+    def test_active_tasks_alone_is_one_request(self, couch: FakeCouch) -> None:
+        couch.active_tasks = list(COUCHDB3_ACTIVE_TASKS[2:3])
+        (task,) = CouchDB3ClusterHealth(http(couch)).active_tasks()
+        assert task.compaction is CompactionKind.INDEX
+        assert [r.url.path for r in couch.requests] == ["/_active_tasks"]
 
     def test_odd_task_fields_never_fail_the_probe(self, couch: FakeCouch) -> None:
         couch.active_tasks = [

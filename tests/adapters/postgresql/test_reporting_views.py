@@ -43,6 +43,7 @@ REPORTING_VIEWS = (
     "report_verification_checks",
     "report_verification_runs",
     "report_verification_status",
+    "report_compactions",
 )
 LARGE_TABLES = {
     "candidate",
@@ -204,6 +205,20 @@ class TestOnGeneratedHistory:
             demo_database, "SELECT stop_reason FROM report_stops WHERE alert AND list = %s", LIST
         )
         assert sorted(a["stop_reason"] for a in alerts) == ["abandoned", "application_slow"]
+
+    def test_compactions_seen_during_runs(self, demo_database: Database) -> None:
+        seen = rows(
+            demo_database,
+            "SELECT * FROM report_compactions WHERE list = %s ORDER BY first_seen",
+            LIST,
+        )
+        assert {c["kind"] for c in seen} == {"index", "database"}
+        assert {c["database"] for c in seen} == {"medic"}
+        for compaction in seen:
+            assert compaction["seconds_seen"] >= 0
+            assert (compaction["design_document"] is None) == (compaction["kind"] == "database")
+        runs = {r["run_id"] for r in rows(demo_database, "SELECT run_id FROM report_runs")}
+        assert {c["run_id"] for c in seen} <= runs
 
     def test_targets_are_listed_with_their_prerequisite(self, demo_database: Database) -> None:
         targets = rows(
@@ -417,6 +432,10 @@ SCALE_QUERIES = {
         " AND started_at BETWEEN now() - interval '7 days' AND now()"
     ),
     "report_verification_status": "SELECT * FROM report_verification_status WHERE list = 'big'",
+    "report_compactions": (
+        "SELECT * FROM report_compactions WHERE list = 'big' AND target = 'document'"
+        " AND first_seen BETWEEN now() - interval '2 days' AND now()"
+    ),
     **{
         view: (
             f"SELECT * FROM {view} WHERE list = 'big' AND target = 'document'"

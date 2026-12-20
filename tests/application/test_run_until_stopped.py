@@ -1,3 +1,4 @@
+import dataclasses
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -9,7 +10,8 @@ from cht_purge.application.settings import PurgeSettings
 from cht_purge.domain.audit import BatchRecord, RunRecord
 from cht_purge.domain.batch import BatchSize, DiscardKind, PurgeLimits, PurgeRequest, PurgeStatus
 from cht_purge.domain.candidates import PartitionLimit
-from cht_purge.domain.health import ActiveTask, ClusterHealth, ProbeSample
+from cht_purge.domain.compaction import CompactionAction, CompactionPolicy, CompactionRule
+from cht_purge.domain.health import ActiveTask, ClusterHealth, CompactionKind, ProbeSample
 from cht_purge.domain.identifiers import CandidateId, DocumentId, Revision
 from cht_purge.domain.indexes import PollSchedule
 from cht_purge.domain.outcomes import OutcomeStatus
@@ -255,7 +257,7 @@ class TestStopConditions:
 
     def test_a_large_view_compaction_is_not_a_rebuild(self) -> None:
         world = World()
-        world.cluster.active_tasks = (
+        world.cluster.tasks = (
             ActiveTask(
                 type="view_compaction",
                 database="shards/e0000000-ffffffff/medic.1700000000",
@@ -277,7 +279,7 @@ class TestStopConditions:
 
     def test_an_indexer_with_a_large_backlog_is_a_rebuild(self) -> None:
         world = World()
-        world.cluster.active_tasks = (
+        world.cluster.tasks = (
             ActiveTask(
                 type="indexer",
                 database="shards/e0000000-ffffffff/medic.1700000000",
@@ -865,3 +867,140 @@ class TestNoPause:
         report = world.runner().execute(RunMode.EXECUTE, max_batches=2)
         assert report.batches == 2
         assert 0.0 in world.clock.sleeps
+
+
+SHARD = "shards/e0000000-ffffffff/medic.1700000000"
+
+
+def compacting_view(done: int = 10) -> ActiveTask:
+    return ActiveTask(
+        type="view_compaction",
+        database=SHARD,
+        design_document="_design/medic-client",
+        phase="ids",
+        progress=done // 10,
+        changes_done=done,
+        total_changes=1000,
+    )
+
+
+def compacting_database() -> ActiveTask:
+    return ActiveTask(type="database_compaction", database=SHARD, total_changes=1000)
+
+
+def waiting_for(index: float | None = None, database: float | None = None) -> PurgeSettings:
+    def rule(limit: float | None) -> CompactionRule:
+        if limit is None:
+            return CompactionRule()
+        return CompactionRule(CompactionAction.WAIT, limit)
+
+    return settings(
+        compaction=CompactionPolicy(index=rule(index), database=rule(database), poll_seconds=30)
+    )
+
+
+class TestCompactions:
+    def test_continue_records_compactions_without_extra_requests(self) -> None:
+        world = World()
+        world.cluster.tasks = (compacting_view(), compacting_database())
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=2)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.MAX_BATCHES_REACHED
+        assert len(world.store.purge_calls) == 2
+        assert world.cluster.task_calls == 0
+        assert [(s.kind, s.shard) for s in report.compactions] == [
+            (CompactionKind.INDEX, SHARD),
+            (CompactionKind.DATABASE, SHARD),
+        ]
+        (run,) = world.audit.runs
+        assert run.compactions == report.compactions
+
+    def test_compactions_first_and_last_seen_across_batches(self) -> None:
+        world = World()
+        world.cluster.tasks = (compacting_view(10),)
+
+        def progress(_: Mapping[DocumentId, tuple[Revision, ...]]) -> None:
+            world.cluster.tasks = (compacting_view(500),)
+
+        world.store.before_purge = progress
+        start = world.clock.now()
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=2)
+        (sighting,) = report.compactions
+        assert sighting.first_seen == start
+        assert sighting.last_seen > start
+        assert sighting.changes_done == 500
+
+    def test_wait_until_the_compaction_ends_then_check_health_and_purge(self) -> None:
+        world = World(config=waiting_for(index=3600))
+        world.cluster.task_script = [(compacting_view(10),), (compacting_view(900),), ()]
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.MAX_BATCHES_REACHED
+        assert len(world.store.purge_calls) == 1
+        assert world.clock.sleeps[:2] == [30, 30]
+        assert report.timing is not None
+        assert report.timing.phases[Phase.WAITING] == 60
+        (sighting,) = report.compactions
+        assert sighting.changes_done == 900
+        assert sighting.seconds_seen == 30
+
+    def test_a_wait_longer_than_the_maximum_stops_normally(self) -> None:
+        world = World(config=waiting_for(index=60))
+        world.cluster.task_script = [(compacting_view(),)] * 10
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.COMPACTION_WAIT_EXCEEDED
+        assert not report.stop.reason.is_alert
+        assert report.stop.detail == (
+            "index compaction of _design/medic-client on " + SHARD + " still running "
+            "after waiting 60s"
+        )
+        assert world.store.purge_calls == []
+        assert report.records == ()
+
+    def test_each_kind_has_its_own_rule(self) -> None:
+        world = World(config=waiting_for(index=60))
+        world.cluster.task_script = [(compacting_database(),)] * 10
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.MAX_BATCHES_REACHED
+        assert len(world.store.purge_calls) == 1
+
+        world = World(config=waiting_for(database=60))
+        world.cluster.task_script = [(compacting_database(),)] * 10
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.COMPACTION_WAIT_EXCEEDED
+        assert report.stop.detail.startswith("database compaction on ")
+
+    def test_a_compaction_starting_between_batches_holds_the_next_batch(self) -> None:
+        world = World(config=waiting_for(index=3600))
+        world.cluster.task_script = [(), (compacting_view(),), ()]
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=2)
+        assert len(world.store.purge_calls) == 2
+        assert world.cluster.task_calls == 4
+        assert report.timing is not None
+        assert report.timing.phases[Phase.WAITING] == 30
+
+    def test_the_run_deadline_ends_a_wait(self) -> None:
+        world = World(config=dataclasses.replace(waiting_for(index=36_000), max_run_seconds=100))
+        world.cluster.task_script = [(compacting_view(),)] * 100
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.MAX_DURATION_REACHED
+        assert world.store.purge_calls == []
+
+    def test_an_unreadable_task_list_stops_the_run(self) -> None:
+        world = World(config=waiting_for(index=60))
+        world.cluster.task_error = UnexpectedResponseError("GET /_active_tasks: HTTP 500")
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.UNEXPECTED_RESPONSE
+        assert world.store.purge_calls == []
+
+    def test_waiting_is_reported(self) -> None:
+        world = World(config=waiting_for(index=3600))
+        world.cluster.task_script = [(compacting_view(),), ()]
+        seen: list[tuple[ActiveTask, ...]] = []
+        world.runner().execute(RunMode.EXECUTE, max_batches=1, on_compaction=seen.append)
+        assert seen == [(compacting_view(),)]

@@ -149,6 +149,7 @@ class TestPurgeRun:
             StopReason.MAX_DURATION_REACHED,
             StopReason.INTERRUPTED,
             StopReason.PARTITION_LIMIT_REACHED,
+            StopReason.COMPACTION_WAIT_EXCEEDED,
         }
         for reason in StopReason:
             assert reason.is_alert is (reason not in normal)

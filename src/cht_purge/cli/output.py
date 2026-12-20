@@ -11,12 +11,13 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Protocol, TextIO
 
-from cht_purge.adapters.audit_codec import encode, encode_phases
+from cht_purge.adapters.audit_codec import encode, encode_compaction, encode_phases
 from cht_purge.application.use_cases.check_health import HealthReport
 from cht_purge.application.use_cases.run_until_stopped import RunReport
 from cht_purge.application.use_cases.verify_purged import VerificationReport
 from cht_purge.domain.audit import BatchRecord
 from cht_purge.domain.candidate_files import FileImport, ImportResult, ImportSummary
+from cht_purge.domain.health import ActiveTask
 from cht_purge.domain.retry import Retry
 from cht_purge.domain.stop import RunEnd
 from cht_purge.domain.verification import VerificationBatch
@@ -35,6 +36,8 @@ class Output(Protocol):
     def batch(self, record: BatchRecord) -> None: ...
 
     def retry(self, retry: Retry) -> None: ...
+
+    def compaction_wait(self, tasks: tuple[ActiveTask, ...]) -> None: ...
 
     def stopped(self, report: RunReport, end: RunEnd, exit_code: int) -> None: ...
 
@@ -74,6 +77,9 @@ class TextOutput:
 
     def retry(self, retry: Retry) -> None:
         self.line(render.retry_line(retry))
+
+    def compaction_wait(self, tasks: tuple[ActiveTask, ...]) -> None:
+        self.line(render.compaction_wait_line(tasks))
 
     def stopped(self, report: RunReport, end: RunEnd, exit_code: int) -> None:
         for text in render.run_summary(report):
@@ -131,6 +137,26 @@ class JsonOutput:
             wait_seconds=retry.wait_seconds,
         )
 
+    def compaction_wait(self, tasks: tuple[ActiveTask, ...]) -> None:
+        self._emit(
+            self._out,
+            "NOTICE",
+            "compaction_wait",
+            render.compaction_wait_line(tasks),
+            compactions=[
+                {
+                    "type": t.type,
+                    "database": t.database,
+                    "design_document": t.design_document,
+                    "phase": t.phase,
+                    "progress": t.progress,
+                    "changes_done": t.changes_done,
+                    "total_changes": t.total_changes,
+                }
+                for t in tasks
+            ],
+        )
+
     def stopped(self, report: RunReport, end: RunEnd, exit_code: int) -> None:
         stop, preflight, timing = report.stop, report.preflight, report.timing
         self._emit(
@@ -166,6 +192,7 @@ class JsonOutput:
             ],
             abandoned_runs=list(report.abandoned),
             retries=report.retries,
+            compactions=[encode_compaction(c) for c in report.compactions],
             exit_code=exit_code,
         )
 

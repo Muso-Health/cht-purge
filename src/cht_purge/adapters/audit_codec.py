@@ -11,10 +11,12 @@ from typing import Any
 
 from cht_purge.domain.audit import BatchRecord, IndexCatchUp, PurgeOutcome, RunRecord
 from cht_purge.domain.batch import Discarded, DiscardKind, PurgeStatus
+from cht_purge.domain.compaction import CompactionSighting
 from cht_purge.domain.health import (
     ActiveTask,
     ApplicationHealth,
     ClusterHealth,
+    CompactionKind,
     HealthSnapshot,
     NodeHealth,
     ProbeSample,
@@ -122,7 +124,36 @@ def encode_run(run: RunRecord) -> dict[str, Any]:
         "retries": run.retries,
         "purged": run.purged,
         "timing": _encode_timing(run.timing),
+        "compactions": [encode_compaction(c) for c in run.compactions],
     }
+
+
+def encode_compaction(sighting: CompactionSighting) -> dict[str, Any]:
+    return {
+        "kind": sighting.kind.value,
+        "shard": sighting.shard,
+        "design_document": sighting.design_document,
+        "first_seen": sighting.first_seen.isoformat(),
+        "last_seen": sighting.last_seen.isoformat(),
+        "phase": sighting.phase,
+        "progress": sighting.progress,
+        "changes_done": sighting.changes_done,
+        "total_changes": sighting.total_changes,
+    }
+
+
+def _decode_compaction(data: dict[str, Any]) -> CompactionSighting:
+    return CompactionSighting(
+        kind=CompactionKind(data["kind"]),
+        shard=str(data["shard"]),
+        design_document=data["design_document"],
+        first_seen=datetime.fromisoformat(data["first_seen"]),
+        last_seen=datetime.fromisoformat(data["last_seen"]),
+        phase=data["phase"],
+        progress=data["progress"],
+        changes_done=data["changes_done"],
+        total_changes=data["total_changes"],
+    )
 
 
 def encode_phases(phases: PhaseTimes) -> dict[str, float]:
@@ -182,6 +213,7 @@ def decode_run(data: dict[str, Any]) -> RunRecord:
         retries=int(data.get("retries", 0)),
         purged=int(data.get("purged", 0)),
         timing=_decode_timing(data.get("timing")),
+        compactions=tuple(_decode_compaction(c) for c in data.get("compactions", ())),
     )
 
 

@@ -127,6 +127,7 @@ class World:
             self.audit,
             self.clock,
             self.config,
+            cluster=self.cluster,
             retries=self.retries,
         )
 

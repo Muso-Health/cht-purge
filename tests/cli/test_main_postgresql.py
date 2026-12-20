@@ -9,6 +9,7 @@ import pytest
 
 from cht_purge.cli.main import EXIT_ERROR, EXIT_OK
 from tests.adapters.fake_couch import FakeLeaf
+from tests.adapters.postgresql.test_reporting_views import REPORTING_VIEWS
 from tests.cli.sample_config import several_targets_data
 from tests.cli.test_main import ENV, Cli, eligible
 
@@ -215,7 +216,7 @@ def test_grant_reporting_needs_an_existing_role(cli: Cli) -> None:
 def test_grant_reporting_to_a_dashboard_role(cli: Cli, role: tuple[str, str]) -> None:
     ready(cli)
     assert cli("grant-reporting", "--role", role[0]) == EXIT_OK
-    assert f"role {role[0]} can read 18 reporting views" in cli.output
+    assert f"role {role[0]} can read {len(REPORTING_VIEWS)} reporting views" in cli.output
 
 
 PURGE_ALL = ("run", "--execute", "--confirm-host", "cht.example.org", "--max-batches", "unlimited")

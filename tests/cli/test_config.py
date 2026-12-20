@@ -22,6 +22,7 @@ from cht_purge.cli.config import (
 )
 from cht_purge.domain.batch import BatchSize
 from cht_purge.domain.candidate_files import CandidateFields, FileFormat
+from cht_purge.domain.compaction import CompactionAction, CompactionPolicy, CompactionRule
 from cht_purge.domain.eligibility import DateBefore, DateFormat, FieldEquals, FieldIn
 from cht_purge.domain.identifiers import DocumentIdTemplate
 from cht_purge.domain.indexes import PollSchedule, WatchedIndex
@@ -644,3 +645,40 @@ class TestLargeBatches:
         data["instance"]["fetch_revisions"] = "magic"
         with pytest.raises(ConfigError, match=r"instance\.fetch_revisions: must be one of"):
             load(tmp_path, data)
+
+
+class TestCompactionPolicy:
+    def test_continue_by_default(self, tmp_path: Path) -> None:
+        assert load(tmp_path, config_data()).settings.compaction == CompactionPolicy()
+
+    def test_wait_for_index_and_database_compactions_separately(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["compaction"] = {
+            "poll_interval_seconds": 60,
+            "index": {"action": "wait", "max_wait_seconds": 7200},
+            "database": {"action": "continue"},
+        }
+        assert load(tmp_path, data).settings.compaction == CompactionPolicy(
+            index=CompactionRule(CompactionAction.WAIT, 7200),
+            database=CompactionRule(CompactionAction.CONTINUE, 3600),
+            poll_seconds=60,
+        )
+
+    def test_applies_to_every_target(self, tmp_path: Path) -> None:
+        data = several_targets_data()
+        data["compaction"] = {"database": {"action": "wait"}}
+        configs = load_config_file(write_config(tmp_path, data)).configs
+        assert {c.settings.compaction.database.action for c in configs} == {CompactionAction.WAIT}
+
+    def test_invalid_policy(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["compaction"] = {
+            "poll_interval_seconds": 0,
+            "index": {"action": "pause", "max_wait_seconds": 0},
+            "database": {"color": "red"},
+        }
+        errors = errors_of(tmp_path, data)
+        assert "compaction.poll_interval_seconds: must be greater than 0" in errors
+        assert "compaction.index.action: must be one of continue, wait" in errors
+        assert "compaction.index.max_wait_seconds: must be greater than 0" in errors
+        assert "compaction.database.color: unknown key" in errors

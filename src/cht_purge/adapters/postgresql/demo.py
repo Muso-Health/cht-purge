@@ -20,9 +20,11 @@ from cht_purge.domain.audit import BatchRecord, IndexCatchUp, PurgeOutcome, RunR
 from cht_purge.domain.batch import BatchSize, Discarded, DiscardKind, PurgeStatus
 from cht_purge.domain.candidate_files import CandidateFile, ImportSummary
 from cht_purge.domain.candidates import Candidate
+from cht_purge.domain.compaction import CompactionSighting
 from cht_purge.domain.health import (
     ApplicationHealth,
     ClusterHealth,
+    CompactionKind,
     HealthSnapshot,
     NodeHealth,
     ProbeSample,
@@ -145,6 +147,9 @@ class _History:
     def ended(self, run: RunRecord, finished: datetime) -> dict[str, Any]:
         wall = (finished - run.started_at).total_seconds()
         return {"purged": self.run_purged, "timing": RunTiming.of(wall, self.phases)}
+
+
+SHARD_RANGES = ("00000000-1fffffff", "20000000-3fffffff", "e0000000-ffffffff")
 
 
 def load_demo(
@@ -376,9 +381,45 @@ def _night(
             stop=stop,
             batches=done,
             window_outlook=SCHEDULE.outlook(moment),
+            compactions=_compactions(night, begin, moment),
             **history.ended(run, moment),
         )
     )
+
+
+def _compactions(night: int, begin: datetime, end: datetime) -> tuple[CompactionSighting, ...]:
+    """An index compaction every third night, a database compaction every fifth."""
+    first = min(begin + timedelta(minutes=12), end)
+    sightings = []
+    if night % 3 == 0:
+        sightings.append(
+            CompactionSighting(
+                CompactionKind.INDEX,
+                f"shards/{SHARD_RANGES[night % len(SHARD_RANGES)]}/medic.1700000000",
+                "_design/medic-client",
+                first,
+                min(first + timedelta(hours=2), end),
+                "ids",
+                35,
+                19_600_000,
+                56_000_000,
+            )
+        )
+    if night % 5 == 1:
+        sightings.append(
+            CompactionSighting(
+                CompactionKind.DATABASE,
+                f"shards/{SHARD_RANGES[0]}/medic.1700000000",
+                None,
+                first,
+                min(first + timedelta(minutes=40), end),
+                "document_copy",
+                80,
+                4_000_000,
+                5_000_000,
+            )
+        )
+    return tuple(sightings)
 
 
 def _related(history: _History, at: datetime) -> None:

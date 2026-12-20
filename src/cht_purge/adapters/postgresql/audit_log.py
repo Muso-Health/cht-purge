@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
@@ -12,6 +13,8 @@ from psycopg.types.json import Jsonb
 from cht_purge.adapters.audit_codec import decode, encode
 from cht_purge.application.ports import AuditLogBusyError
 from cht_purge.domain.audit import BatchRecord, RunRecord
+from cht_purge.domain.compaction import CompactionSighting
+from cht_purge.domain.health import CompactionKind
 from cht_purge.domain.progress import Alert
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WindowSpan
@@ -66,6 +69,34 @@ def _outlook(span: WindowSpan | None) -> dict[str, Any]:
         "window": span.name if span else None,
         "opens_at": span.opens_at if span else None,
         "closes_at": span.closes_at if span else None,
+    }
+
+
+_COMPACTIONS = (
+    "INSERT INTO run_compaction (list, target, run_id, kind, shard, design_document,"
+    " first_seen, last_seen, phase, progress, changes_done, total_changes)"
+    " SELECT f.list, f.target, f.run_id, c.* FROM finished f, unnest("
+    "%(c_kind)s::text[], %(c_shard)s::text[], %(c_ddoc)s::text[], %(c_first)s::timestamptz[],"
+    " %(c_last)s::timestamptz[], %(c_phase)s::text[], %(c_progress)s::integer[],"
+    " %(c_done)s::bigint[], %(c_total)s::bigint[]) AS c"
+    " ON CONFLICT (list, target, run_id, kind, shard, design_document) DO UPDATE SET"
+    " first_seen = least(run_compaction.first_seen, excluded.first_seen),"
+    " last_seen = excluded.last_seen, phase = excluded.phase, progress = excluded.progress,"
+    " changes_done = excluded.changes_done, total_changes = excluded.total_changes"
+)
+
+
+def _compaction_columns(sightings: tuple[CompactionSighting, ...]) -> dict[str, list[Any]]:
+    return {
+        "c_kind": [s.kind.value for s in sightings],
+        "c_shard": [s.shard for s in sightings],
+        "c_ddoc": [s.design_document or "" for s in sightings],
+        "c_first": [s.first_seen for s in sightings],
+        "c_last": [s.last_seen for s in sightings],
+        "c_phase": [s.phase for s in sightings],
+        "c_progress": [s.progress for s in sightings],
+        "c_done": [s.changes_done for s in sightings],
+        "c_total": [s.total_changes for s in sightings],
     }
 
 
@@ -163,8 +194,10 @@ class PostgresAuditLog:
 
     @record_keeping
     def finish_run(self, run: RunRecord) -> None:
+        """The run's end and the compactions it saw, in one statement."""
         self._execute(
-            "UPDATE run SET finished_at = %(finished_at)s, stop_reason = %(reason)s,"
+            "WITH finished AS (UPDATE run SET finished_at = %(finished_at)s,"
+            " stop_reason = %(reason)s,"
             " stop_detail = %(detail)s, alert = %(alert)s, batches = %(batches)s,"
             " outlook_window = %(window)s, outlook_opens_at = %(opens_at)s,"
             " outlook_closes_at = %(closes_at)s, retries = %(retries)s, purged = %(purged)s,"
@@ -173,7 +206,8 @@ class PostgresAuditLog:
             " pause_seconds = %(pause_seconds)s, state_seconds = %(state_seconds)s,"
             " health_seconds = %(health_seconds)s, waiting_seconds = %(waiting_seconds)s,"
             " other_seconds = %(other_seconds)s"
-            " WHERE list = %(list)s AND target = %(target)s AND run_id = %(run_id)s",
+            " WHERE list = %(list)s AND target = %(target)s AND run_id = %(run_id)s"
+            " RETURNING list, target, run_id) " + _COMPACTIONS,
             {
                 **self._key(),
                 **_outlook(run.window_outlook),
@@ -186,6 +220,7 @@ class PostgresAuditLog:
                 "retries": run.retries,
                 "purged": run.purged,
                 **_timing_columns(run.timing),
+                **_compaction_columns(run.compactions),
             },
         )
 
@@ -312,7 +347,23 @@ class PostgresAuditLog:
             " ORDER BY started_at DESC, run_id DESC LIMIT 1",
             self._key(),
         )
-        return self._run(row) if row else None
+        if not row:
+            return None
+        run = self._run(row)
+        compactions = self._all(
+            "SELECT kind, shard, design_document, first_seen, last_seen, phase, progress,"
+            " changes_done, total_changes FROM run_compaction"
+            " WHERE list = %(list)s AND target = %(target)s AND run_id = %(run_id)s"
+            " ORDER BY first_seen, kind DESC, shard, design_document",
+            {**self._key(), "run_id": run.run_id},
+        )
+        return dataclasses.replace(
+            run,
+            compactions=tuple(
+                CompactionSighting(CompactionKind(kind), shard, ddoc or None, first, last, *rest)
+                for kind, shard, ddoc, first, last, *rest in compactions
+            ),
+        )
 
     @record_keeping
     def abandon_unfinished(self, at: datetime) -> tuple[str, ...]:

@@ -30,7 +30,7 @@ _LABELS = {
     Phase.PAUSE: "pause",
     Phase.STATE: "state recording",
     Phase.HEALTH: "health checks",
-    Phase.WAITING: "waiting for a window",
+    Phase.WAITING: "waiting for a window or a compaction",
     Phase.OTHER: "other",
 }
 

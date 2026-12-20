@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from .batch import Discarded, PurgeStatus
+from .compaction import CompactionSighting
 from .health import HealthSnapshot
 from .identifiers import CandidateId, DocumentId
 from .indexes import DatabaseInfo, WatchedIndex
@@ -91,3 +92,5 @@ class RunRecord:
     retries: int = 0
     purged: int = 0
     timing: RunTiming | None = None
+    compactions: tuple[CompactionSighting, ...] = ()
+    """Compactions of the target database seen during the run."""

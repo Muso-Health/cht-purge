@@ -12,6 +12,7 @@ from cht_purge.application.ports import (
     AuditLogUnavailableError,
     CandidateSource,
     Clock,
+    ClusterHealthProbe,
     RetryCounter,
     UnexpectedResponseError,
 )
@@ -20,9 +21,11 @@ from cht_purge.application.timing import PhaseTimer
 from cht_purge.domain.audit import BatchRecord, RunRecord
 from cht_purge.domain.batch import PurgeLimits
 from cht_purge.domain.candidates import CandidateSlice, PartitionLimit
+from cht_purge.domain.compaction import CompactionLog, CompactionSighting
+from cht_purge.domain.health import ActiveTask, CompactionKind, HealthSnapshot
 from cht_purge.domain.pace import Pace
 from cht_purge.domain.run import CandidateSourceChangedError, PurgeRun, RunMode
-from cht_purge.domain.schedule import WaitUntil, WhenClosed, WindowSpan, gate
+from cht_purge.domain.schedule import Proceed, WaitUntil, WhenClosed, WindowSpan, gate
 from cht_purge.domain.stop import Stop, StopReason
 from cht_purge.domain.timing import Phase, RunTiming
 
@@ -37,6 +40,7 @@ class _Hooks:
     up_to: PartitionLimit | None
     on_batch: Callable[[BatchRecord], None] | None
     on_wait: Callable[[datetime], None] | None
+    on_compaction: Callable[[tuple[ActiveTask, ...]], None] | None
 
 
 @dataclass(frozen=True)
@@ -57,12 +61,14 @@ class RunReport:
     records_error: str | None = None
     """Why a batch or the run could no longer be recorded, if that happened."""
     server_limits: PurgeLimits | None = None
+    compactions: tuple[CompactionSighting, ...] = ()
 
 
 class RunUntilStopped:
     """Hold the target, then run batches inside operating windows, with a health check before the
     first batch and after every wait, and a pause between batches, until a stop. With a partition
-    limit, no batch starts in a partition beyond it."""
+    limit, no batch starts in a partition beyond it. Compactions of the target database are
+    recorded; under a waiting policy, no batch starts while one runs."""
 
     def __init__(
         self,
@@ -74,8 +80,11 @@ class RunUntilStopped:
         clock: Clock,
         settings: PurgeSettings,
         *,
+        cluster: ClusterHealthProbe,
         retries: RetryCounter | None = None,
     ) -> None:
+        self._cluster = cluster
+        self._compactions = CompactionLog(settings.database)
         self._retries = retries
         self._plan = plan
         self._execute_batch = execute_batch
@@ -94,7 +103,9 @@ class RunUntilStopped:
         when_closed: WhenClosed = WhenClosed.STOP,
         on_wait: Callable[[datetime], None] | None = None,
         up_to: PartitionLimit | None = None,
+        on_compaction: Callable[[tuple[ActiveTask, ...]], None] | None = None,
     ) -> RunReport:
+        self._compactions = CompactionLog(self._settings.database)
         with self._audit.exclusive():
             abandoned = self._audit.abandon_unfinished(self._clock.now())
             limits = self._execute_batch.read_server_limits()
@@ -123,7 +134,7 @@ class RunUntilStopped:
             records: list[BatchRecord] = []
             preflight: HealthReport | None = None
             records_error: str | None = None
-            hooks = _Hooks(when_closed, up_to, on_batch, on_wait)
+            hooks = _Hooks(when_closed, up_to, on_batch, on_wait, on_compaction)
             try:
                 preflight = self._loop(run, records, hooks, timer)
             except AuditLogUnavailableError as error:
@@ -149,6 +160,7 @@ class RunUntilStopped:
                 timing=finished.timing,
                 records_error=records_error,
                 server_limits=limits,
+                compactions=finished.compactions,
             )
 
     def _loop(
@@ -172,22 +184,19 @@ class RunUntilStopped:
                 run.halt(decision)
                 break
             if isinstance(decision, WaitUntil):
-                if hooks.on_wait is not None:
-                    hooks.on_wait(decision.moment)
-                with timer.measure(Phase.WAITING):
-                    sleep_until(self._clock, decision.moment)
+                self._wait_for_window(decision, hooks, timer)
                 preflight = None
                 continue
             with timer.measure(Phase.STATE):
                 candidates = self._next(run, decision.pace.batch_size.value, hooks.up_to)
             if candidates is None:
                 break
+            if settings.compaction.waits and self._await_compactions(run, deadline, hooks, timer):
+                preflight = None
+                continue
             if preflight is None:
-                with timer.measure(Phase.HEALTH):
-                    preflight = last_preflight = self._check_health.execute()
-                self._count_retries(run)
+                preflight = last_preflight = self._preflight(run, timer)
                 if not preflight.healthy:
-                    run.halt(preflight.stops[0])
                     break
             record = self._batch(run, candidates, decision.pace, decision.window, timer)
             records.append(record)
@@ -197,6 +206,74 @@ class RunUntilStopped:
                 with timer.measure(Phase.PAUSE):
                     self._clock.sleep(decision.pace.pause_seconds)
         return last_preflight
+
+    def _wait_for_window(self, decision: WaitUntil, hooks: _Hooks, timer: PhaseTimer) -> None:
+        if hooks.on_wait is not None:
+            hooks.on_wait(decision.moment)
+        with timer.measure(Phase.WAITING):
+            sleep_until(self._clock, decision.moment)
+
+    def _observe(self, snapshot: HealthSnapshot | None) -> None:
+        if snapshot is not None:
+            self._compactions.observe(snapshot.taken_at, snapshot.cluster.active_tasks)
+
+    def _preflight(self, run: PurgeRun, timer: PhaseTimer) -> HealthReport:
+        with timer.measure(Phase.HEALTH):
+            report = self._check_health.execute()
+        self._count_retries(run)
+        self._observe(report.snapshot)
+        if not report.healthy:
+            run.halt(report.stops[0])
+        return report
+
+    def _await_compactions(
+        self, run: PurgeRun, deadline: datetime | None, hooks: _Hooks, timer: PhaseTimer
+    ) -> bool:
+        """Hold the next batch while a compaction the policy waits for runs on the database.
+
+        True when the caller must look again before any batch: it waited, so the window and
+        the health come first, or it stopped the run. A wait of one kind longer than its
+        maximum stops the run.
+        """
+        policy = self._settings.compaction
+        since: dict[CompactionKind, float] = {}
+        waited = False
+        while True:
+            try:
+                with timer.measure(Phase.HEALTH):
+                    tasks = self._cluster.active_tasks()
+            except UnexpectedResponseError as error:
+                run.halt(Stop(StopReason.UNEXPECTED_RESPONSE, str(error)))
+                return True
+            self._compactions.observe(self._clock.now(), tasks)
+            blocking = policy.blocking(tasks, self._settings.database)
+            if not blocking:
+                return waited
+            now = self._clock.monotonic()
+            for task in blocking:
+                kind = task.compaction or CompactionKind.INDEX
+                limit = policy.rule(kind).max_wait_seconds
+                if now - since.setdefault(kind, now) >= limit:
+                    seen = CompactionSighting.of(task, self._clock.now())
+                    detail = (
+                        f"{seen.describe(progress=False)} still running after waiting {limit:g}s"
+                    )
+                    run.halt(Stop(StopReason.COMPACTION_WAIT_EXCEEDED, detail))
+                    return True
+            decision = gate(
+                self._settings.schedule,
+                self._settings.pace,
+                self._clock.now(),
+                deadline,
+                when_closed=hooks.when_closed,
+            )
+            if not isinstance(decision, Proceed):
+                return True
+            if not waited and hooks.on_compaction is not None:
+                hooks.on_compaction(blocking)
+            waited = True
+            with timer.measure(Phase.WAITING):
+                self._clock.sleep(policy.poll_seconds)
 
     def _batch(
         self,
@@ -215,6 +292,7 @@ class RunUntilStopped:
             self._account(last if last and last.batch_number == number else None, started, timer)
             raise
         self._account(record, started, timer)
+        self._observe(record.health)
         return record
 
     def _account(self, record: BatchRecord | None, started: float, timer: PhaseTimer) -> None:
@@ -265,6 +343,7 @@ class RunUntilStopped:
             purged=run.purged,
             timing=RunTiming.of(timer.elapsed, timer.times),
             window_outlook=self._outlook(now),
+            compactions=self._compactions.sightings,
         )
         with contextlib.suppress(AuditLogUnavailableError):
             self._audit.finish_run(finished)

@@ -114,6 +114,11 @@ INSERT INTO batch (list, target, run_id, batch_number, mode, partition, started_
     ORDER BY b;
 ALTER TABLE batch ENABLE TRIGGER USER;
 UPDATE run SET purged = 9000;
+INSERT INTO run_compaction (list, target, run_id, kind, shard, design_document, first_seen,
+                            last_seen, phase, progress, changes_done, total_changes)
+    SELECT 'big', 'document', run_id, 'index', 'shards/e0000000-ffffffff/medic.1700000000',
+           '_design/medic-client', started_at, finished_at, 'ids', 40, 400, 1000
+    FROM run WHERE list = 'big';
 UPDATE target SET purged_total = 90 * %(batches)s, consumed_total = 100 * %(batches)s;
 INSERT INTO batch_index_catch_up
     SELECT list, target, run_id, batch_number, i, 3 + batch_number %% 7, true

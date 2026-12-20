@@ -17,7 +17,8 @@ from cht_purge.domain.audit import BatchRecord, RunRecord
 from cht_purge.domain.batch import PurgeLimits
 from cht_purge.domain.candidate_files import FileImport, ImportResult, ImportSummary
 from cht_purge.domain.candidates import PartitionLimit
-from cht_purge.domain.health import HealthSnapshot
+from cht_purge.domain.compaction import CompactionSighting
+from cht_purge.domain.health import ActiveTask, CompactionKind, HealthSnapshot
 from cht_purge.domain.retry import Retry
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WindowState
@@ -93,6 +94,24 @@ def _span(record: BatchRecord) -> str:
     return f"{record.partition} {record.offset}-{record.offset + len(record.requested) - 1}"
 
 
+def _compacting(snapshot: HealthSnapshot | None) -> str:
+    """Compactions running on any database when the batch's health was taken."""
+    if snapshot is None:
+        return ""
+    seen: list[str] = []
+    for task in snapshot.cluster.active_tasks:
+        if task.compaction is None:
+            continue
+        what = f"{task.compaction} {task.database_name or '?'}"
+        if task.compaction is CompactionKind.INDEX and task.design_document:
+            what += f" {task.design_document}"
+        if task.progress is not None:
+            what += f" {task.progress}%"
+        if what not in seen:
+            seen.append(what)
+    return f" | compacting {', '.join(seen)}" if seen else ""
+
+
 def batch_line(record: BatchRecord) -> str:
     kinds = Counter(d.kind.value for d in record.discarded)
     discarded = f"discarded {len(record.discarded)}"
@@ -115,6 +134,7 @@ def batch_line(record: BatchRecord) -> str:
         f"batch {record.batch_number} [{_span(record)}]{window}{took} "
         f"requested {len(record.requested)}, purged {len(record.purged)}, {discarded}{fetch} | "
         f"{purge} | catch-up {catch_up or 'n/a'} | {_health_brief(record.health)}{retries}"
+        f"{_compacting(record.health)}"
     )
 
 
@@ -171,6 +191,18 @@ def reporting_grant(grant: ReportingGrant, schema: str) -> list[str]:
         )
     lines.append("run grant-reporting again after each migrate, for views added later")
     return lines
+
+
+def compaction_wait_line(tasks: tuple[ActiveTask, ...]) -> str:
+    return "waiting for compaction to end: " + "; ".join(t.describe() for t in tasks)
+
+
+def compaction_lines(sightings: tuple[CompactionSighting, ...]) -> list[str]:
+    if not sightings:
+        return []
+    return [f"compactions seen: {len(sightings)}"] + [
+        f"  {s.describe()}, seen {_when(s.first_seen)} to {_when(s.last_seen)}" for s in sightings
+    ]
 
 
 def waiting_line(moment: datetime) -> str:
@@ -254,6 +286,7 @@ def run_summary(report: RunReport) -> list[str]:
             report.started_at, report.finished_at, report.timing, report.batches, report.purged
         )
     )
+    lines.extend(compaction_lines(report.compactions))
     lines.append(stop_line(report.stop))
     return lines
 
@@ -266,6 +299,7 @@ def last_run(run: RunRecord) -> list[str]:
             run.started_at, run.finished_at, run.timing, run.batches, run.purged
         )
     )
+    lines.extend(f"  {line}" for line in compaction_lines(run.compactions))
     return lines
 
 

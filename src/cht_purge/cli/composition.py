@@ -237,6 +237,7 @@ def run_until_stopped(
         books.audit,
         clock,
         settings,
+        cluster=ports.cluster,
         retries=ports.retries,
     )
 

@@ -18,6 +18,7 @@ import yaml
 from cht_purge.application.settings import PurgeSettings, VerificationSettings
 from cht_purge.domain.batch import MAX_BATCH_SIZE, BatchSize
 from cht_purge.domain.candidate_files import CandidateFields, FileFormat
+from cht_purge.domain.compaction import CompactionAction, CompactionPolicy, CompactionRule
 from cht_purge.domain.eligibility import (
     DateBefore,
     DateFormat,
@@ -759,6 +760,30 @@ def _probes(root: _Section) -> ProbeConfig:
     return ProbeConfig(probe_paths, probes_per_path)
 
 
+def _compaction_rule(owner: _Section, key: str) -> CompactionRule:
+    section = owner.section(key, required=False)
+    default = CompactionRule()
+    action = section.text("action", default.action.value)
+    if action not in CompactionAction:
+        section.error("action", f"must be one of {', '.join(CompactionAction)}")
+        action = default.action.value
+    max_wait = section.number("max_wait_seconds", default.max_wait_seconds, positive=True)
+    section.finish()
+    return CompactionRule(CompactionAction(action), max(max_wait, 1.0))
+
+
+def _compaction(root: _Section) -> CompactionPolicy:
+    section = root.section("compaction", required=False)
+    poll = section.number("poll_interval_seconds", CompactionPolicy().poll_seconds, positive=True)
+    policy = CompactionPolicy(
+        index=_compaction_rule(section, "index"),
+        database=_compaction_rule(section, "database"),
+        poll_seconds=max(poll, 1.0),
+    )
+    section.finish()
+    return policy
+
+
 def _verification(root: _Section) -> VerificationConfig:
     section = root.section("verification", required=False)
     check_size = section.integer("check_size", 500, low=1, high=MAX_CHECK_SIZE)
@@ -849,6 +874,7 @@ def parse_config_file(data: object, base_dir: Path) -> ConfigFile:
             if part.target is not None and part.target.requires is not None
         )
     thresholds = _thresholds(root)
+    compaction = _compaction(root)
     probes = _probes(root)
     verification = _verification(root)
     audit = _audit(root, base_dir, candidates.kind)
@@ -856,7 +882,7 @@ def parse_config_file(data: object, base_dir: Path) -> ConfigFile:
     if postgresql is None and candidates.kind == "postgresql":
         errors.append("postgresql: required with postgresql candidates")
     root.finish()
-    settings = [_settings(part, pace, thresholds, schedule, errors) for part in parts]
+    settings = [_settings(part, pace, thresholds, schedule, compaction, errors) for part in parts]
     if errors or pace is None or thresholds is None:
         raise _fail(errors)
     configs: list[Config] = []
@@ -883,6 +909,7 @@ def _settings(
     pace: Pace | None,
     thresholds: HealthThresholds | None,
     schedule: _ScheduleOptions,
+    compaction: CompactionPolicy,
     errors: list[str],
 ) -> PurgeSettings | None:
     options = part.indexes
@@ -917,5 +944,6 @@ def _settings(
             health=thresholds,
             schedule=schedule.schedule,
             max_run_seconds=schedule.max_run_seconds,
+            compaction=compaction,
         ),
     )

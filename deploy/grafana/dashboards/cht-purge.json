@@ -1009,7 +1009,7 @@
     {
       "type": "row",
       "id": 20,
-      "title": "Are users affected",
+      "title": "What is the server compacting",
       "collapsed": false,
       "gridPos": {
         "h": 1,
@@ -1020,8 +1020,83 @@
       "panels": []
     },
     {
-      "type": "timeseries",
+      "type": "table",
       "id": 21,
+      "title": "Compactions seen during runs",
+      "description": "",
+      "datasource": {
+        "type": "postgres",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 53
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "postgres",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT first_seen AS \"First seen\", last_seen AS \"Last seen\", kind AS \"Kind\", design_document AS \"Design document\", shard AS \"Shard\", phase AS \"Phase\", progress AS \"Progress\", seconds_seen AS \"Seen for\", run_id AS \"Run\" FROM report_compactions WHERE list = '${list}' AND target = '${target}' AND first_seen <= $__timeTo() AND last_seen >= $__timeFrom() ORDER BY first_seen DESC LIMIT 200"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Seen for"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Progress"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "type": "row",
+      "id": 22,
+      "title": "Are users affected",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 61
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "id": 23,
       "title": "Application response time",
       "description": "Median response time of the CHT probes, after each batch.",
       "datasource": {
@@ -1032,7 +1107,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 53
+        "y": 62
       },
       "targets": [
         {
@@ -1079,7 +1154,7 @@
     },
     {
       "type": "timeseries",
-      "id": 22,
+      "id": 24,
       "title": "Sentinel backlog",
       "description": "Changes Sentinel has not processed yet.",
       "datasource": {
@@ -1090,7 +1165,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 53
+        "y": 62
       },
       "targets": [
         {
@@ -1136,7 +1211,7 @@
     },
     {
       "type": "timeseries",
-      "id": 23,
+      "id": 25,
       "title": "Probe error rate",
       "description": "",
       "datasource": {
@@ -1147,7 +1222,7 @@
         "h": 6,
         "w": 12,
         "x": 0,
-        "y": 61
+        "y": 70
       },
       "targets": [
         {
@@ -1194,7 +1269,7 @@
     },
     {
       "type": "timeseries",
-      "id": 24,
+      "id": 26,
       "title": "Cluster nodes missing or unreachable",
       "description": "",
       "datasource": {
@@ -1205,7 +1280,7 @@
         "h": 6,
         "w": 12,
         "x": 12,
-        "y": 61
+        "y": 70
       },
       "targets": [
         {
@@ -1251,20 +1326,20 @@
     },
     {
       "type": "row",
-      "id": 25,
+      "id": 27,
       "title": "What stopped and why",
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 67
+        "y": 76
       },
       "panels": []
     },
     {
       "type": "table",
-      "id": 26,
+      "id": 28,
       "title": "Now",
       "description": "",
       "datasource": {
@@ -1275,7 +1350,7 @@
         "h": 4,
         "w": 24,
         "x": 0,
-        "y": 68
+        "y": 77
       },
       "targets": [
         {
@@ -1342,7 +1417,7 @@
     },
     {
       "type": "table",
-      "id": 27,
+      "id": 29,
       "title": "Stops",
       "description": "",
       "datasource": {
@@ -1353,7 +1428,7 @@
         "h": 10,
         "w": 12,
         "x": 0,
-        "y": 72
+        "y": 81
       },
       "targets": [
         {
@@ -1420,7 +1495,7 @@
     },
     {
       "type": "table",
-      "id": 28,
+      "id": 30,
       "title": "Runs",
       "description": "",
       "datasource": {
@@ -1431,7 +1506,7 @@
         "h": 10,
         "w": 12,
         "x": 12,
-        "y": 72
+        "y": 81
       },
       "targets": [
         {
@@ -1510,20 +1585,20 @@
     },
     {
       "type": "row",
-      "id": 29,
+      "id": 31,
       "title": "Did purged documents come back",
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 82
+        "y": 91
       },
       "panels": []
     },
     {
       "type": "stat",
-      "id": 30,
+      "id": 32,
       "title": "Open reappeared documents",
       "description": "Documents the last verification pass found again and that were neither purged again nor left alone. Run verify --repair to handle them.",
       "datasource": {
@@ -1534,7 +1609,7 @@
         "h": 4,
         "w": 6,
         "x": 0,
-        "y": 83
+        "y": 92
       },
       "targets": [
         {
@@ -1588,7 +1663,7 @@
     },
     {
       "type": "stat",
-      "id": 31,
+      "id": 33,
       "title": "Last verification pass",
       "description": "Counts of the latest verification pass of the target, complete or not.",
       "datasource": {
@@ -1599,7 +1674,7 @@
         "h": 4,
         "w": 18,
         "x": 6,
-        "y": 83
+        "y": 92
       },
       "targets": [
         {
@@ -1641,7 +1716,7 @@
     },
     {
       "type": "timeseries",
-      "id": 32,
+      "id": 34,
       "title": "Reappeared documents found",
       "description": "Purged documents found in the database again, at the time a pass found them.",
       "datasource": {
@@ -1652,7 +1727,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 87
+        "y": 96
       },
       "targets": [
         {
@@ -1700,7 +1775,7 @@
     },
     {
       "type": "timeseries",
-      "id": 33,
+      "id": 35,
       "title": "Candidates checked",
       "description": "",
       "datasource": {
@@ -1711,7 +1786,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 87
+        "y": 96
       },
       "targets": [
         {
@@ -1783,7 +1858,7 @@
     },
     {
       "type": "table",
-      "id": 34,
+      "id": 36,
       "title": "Verification passes",
       "description": "",
       "datasource": {
@@ -1794,7 +1869,7 @@
         "h": 8,
         "w": 16,
         "x": 0,
-        "y": 95
+        "y": 104
       },
       "targets": [
         {
@@ -1820,7 +1895,7 @@
     },
     {
       "type": "table",
-      "id": 35,
+      "id": 37,
       "title": "Reappeared per partition (last pass)",
       "description": "",
       "datasource": {
@@ -1831,7 +1906,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 95
+        "y": 104
       },
       "targets": [
         {
@@ -1857,7 +1932,7 @@
     },
     {
       "type": "table",
-      "id": 36,
+      "id": 38,
       "title": "Reappeared documents",
       "description": "",
       "datasource": {
@@ -1868,7 +1943,7 @@
         "h": 9,
         "w": 14,
         "x": 0,
-        "y": 103
+        "y": 112
       },
       "targets": [
         {
@@ -1931,7 +2006,7 @@
     },
     {
       "type": "table",
-      "id": 37,
+      "id": 39,
       "title": "Verification runs",
       "description": "",
       "datasource": {
@@ -1942,7 +2017,7 @@
         "h": 9,
         "w": 10,
         "x": 14,
-        "y": 103
+        "y": 112
       },
       "targets": [
         {

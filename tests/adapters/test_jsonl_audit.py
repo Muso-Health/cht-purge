@@ -10,10 +10,12 @@ from cht_purge.adapters.jsonl_audit import AuditLogError, JsonlAuditLog
 from cht_purge.application.ports import AuditLogBusyError
 from cht_purge.domain.audit import BatchRecord, IndexCatchUp, PurgeOutcome, RunRecord
 from cht_purge.domain.batch import Discarded, DiscardKind, PurgeStatus
+from cht_purge.domain.compaction import CompactionSighting
 from cht_purge.domain.health import (
     ActiveTask,
     ApplicationHealth,
     ClusterHealth,
+    CompactionKind,
     HealthSnapshot,
     NodeHealth,
     ProbeSample,
@@ -29,6 +31,28 @@ from cht_purge.domain.timing import Phase, PhaseTimes, RunTiming
 T0 = datetime(2026, 3, 1, 9, 0, tzinfo=UTC)
 RUN_TIMING = RunTiming.of(
     300.0, PhaseTimes({Phase.FETCH: 20.0, Phase.CATCH_UP: 95.0, Phase.PAUSE: 40.0})
+)
+
+
+COMPACTIONS = (
+    CompactionSighting(
+        CompactionKind.INDEX,
+        "shards/e0000000-ffffffff/medic.1700000000",
+        "_design/medic-client",
+        T0,
+        T0.replace(minute=5),
+        phase="ids",
+        progress=1,
+        changes_done=347_604,
+        total_changes=55_988_339,
+    ),
+    CompactionSighting(
+        CompactionKind.DATABASE,
+        "shards/00000000-1fffffff/medic.1700000000",
+        None,
+        T0.replace(minute=2),
+        T0.replace(minute=2),
+    ),
 )
 
 
@@ -205,6 +229,7 @@ def test_runs_are_recorded_and_the_latest_state_wins(tmp_path: Path) -> None:
         retries=3,
         purged=446,
         timing=RUN_TIMING,
+        compactions=COMPACTIONS,
     )
     log.finish_run(finished)
     assert JsonlAuditLog(log.path).runs() == (finished,)

@@ -55,6 +55,7 @@ class Records:
             self.audit,
             world.clock,
             self.config,
+            cluster=world.cluster,
         ).execute(mode, max_batches)
 
     def status(self) -> ReportStatus:

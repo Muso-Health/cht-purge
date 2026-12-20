@@ -198,8 +198,9 @@ indexes:
   compare_purge_seq: true
 
 thresholds:
-  # Pending changes in one index (or one indexer task on the target database)
-  # above which a full index rebuild is assumed and the run stops.
+  # Pending changes in one index (or one indexer or search_indexer task on the
+  # target database) above which a full index rebuild is assumed and the run
+  # stops. Compaction tasks never count: compacting is not rebuilding.
   rebuild_pending_changes: 20000
   # Median response time of the application probes above which the run stops.
   max_response_time_ms: 3000
@@ -211,6 +212,22 @@ thresholds:
   # Number of CouchDB nodes that must be up. Leave empty to rely only on the
   # cluster membership reported by CouchDB.
   expected_nodes:
+
+# Optional. What a run does while the server compacts the target database
+# (database_compaction) or one of its indexes (view_compaction). Compactions are
+# recorded either way; the health thresholds above keep applying.
+compaction:
+  index:
+    # continue: keep purging; wait: start no batch while one runs.
+    action: continue
+    # Longest wait before the run stops with compaction_wait_exceeded, a normal
+    # stop. A large index compacts shard after shard, for hours.
+    max_wait_seconds: 3600
+  database:
+    action: continue
+    max_wait_seconds: 3600
+  # While waiting, how often the running tasks are read again.
+  poll_interval_seconds: 30
 
 health:
   # Application paths timed in every health snapshot, besides /api/v2/monitoring.

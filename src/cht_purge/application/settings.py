@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
+from cht_purge.domain.compaction import CompactionPolicy
 from cht_purge.domain.eligibility import EligibilityPolicy
 from cht_purge.domain.health import HealthThresholds
 from cht_purge.domain.identifiers import DocumentIdTemplate
@@ -24,6 +25,7 @@ class PurgeSettings:
     health: HealthThresholds
     schedule: Schedule | None = None
     max_run_seconds: float | None = None
+    compaction: CompactionPolicy = field(default_factory=CompactionPolicy)
 
     def __post_init__(self) -> None:
         if self.catch_up_timeout_seconds <= 0:

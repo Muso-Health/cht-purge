@@ -13,6 +13,7 @@ class StopReason(StrEnum):
     MAX_DURATION_REACHED = "max_duration_reached"
     INTERRUPTED = "interrupted"
     PARTITION_LIMIT_REACHED = "partition_limit_reached"
+    COMPACTION_WAIT_EXCEEDED = "compaction_wait_exceeded"
     PURGE_FAILED = "purge_failed"
     PARTIAL_PURGE = "partial_purge"
     INDEX_CATCH_UP_TIMEOUT = "index_catch_up_timeout"
@@ -53,6 +54,7 @@ _NORMAL = frozenset(
         StopReason.MAX_DURATION_REACHED,
         StopReason.INTERRUPTED,
         StopReason.PARTITION_LIMIT_REACHED,
+        StopReason.COMPACTION_WAIT_EXCEEDED,
     }
 )
 

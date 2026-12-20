@@ -13,7 +13,7 @@ from cht_purge.domain.batch import PurgeLimits, PurgeRequest
 from cht_purge.domain.candidate_files import CandidateFile, FileImport, ImportSummary
 from cht_purge.domain.candidates import Candidate, CandidateCursor, CandidateSlice
 from cht_purge.domain.documents import StoredDocument
-from cht_purge.domain.health import ApplicationHealth, ClusterHealth
+from cht_purge.domain.health import ActiveTask, ApplicationHealth, ClusterHealth
 from cht_purge.domain.identifiers import CandidateId, DocumentId, Revision
 from cht_purge.domain.indexes import DatabaseInfo, IndexState, WatchedIndex
 from cht_purge.domain.outcomes import Outcome
@@ -238,6 +238,10 @@ class IndexMonitor(Protocol):
 
 class ClusterHealthProbe(Protocol):
     def cluster_health(self) -> ClusterHealth: ...
+
+    def active_tasks(self) -> tuple[ActiveTask, ...]:
+        """The tasks running on the cluster, of every type, without the rest of its health."""
+        ...
 
 
 class ApplicationHealthProbe(Protocol):

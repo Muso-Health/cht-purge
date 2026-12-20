@@ -479,18 +479,28 @@ class InMemoryClusterHealth:
         cluster_nodes: tuple[str, ...],
         all_nodes: tuple[str, ...],
         unreachable: tuple[str, ...] = (),
-        active_tasks: tuple[ActiveTask, ...] = (),
+        tasks: tuple[ActiveTask, ...] = (),
     ) -> None:
         self.cluster_nodes = cluster_nodes
         self.all_nodes = all_nodes
         self.unreachable = unreachable
-        self.active_tasks = active_tasks
+        self.tasks = tasks
+        self.task_script: list[tuple[ActiveTask, ...]] = []
+        """Answers of ``active_tasks``, one per call, before falling back on ``tasks``."""
+        self.task_error: UnexpectedResponseError | None = None
+        self.task_calls = 0
         self.error: UnexpectedResponseError | None = None
         self.calls = 0
 
     @classmethod
     def healthy(cls, nodes: tuple[str, ...]) -> InMemoryClusterHealth:
         return cls(cluster_nodes=nodes, all_nodes=nodes)
+
+    def active_tasks(self) -> tuple[ActiveTask, ...]:
+        self.task_calls += 1
+        if self.task_error is not None:
+            raise self.task_error
+        return self.task_script.pop(0) if self.task_script else self.tasks
 
     def cluster_health(self) -> ClusterHealth:
         self.calls += 1
@@ -503,7 +513,7 @@ class InMemoryClusterHealth:
                 NodeHealth(name, name not in self.unreachable, 1, 100, 1_000_000)
                 for name in self.all_nodes
             ),
-            active_tasks=self.active_tasks,
+            active_tasks=self.tasks,
         )
 
 

@@ -407,6 +407,31 @@ def which_index_is_the_bottleneck(layout: Layout) -> None:
     layout.end_row()
 
 
+def what_is_the_server_compacting(layout: Layout) -> None:
+    layout.row("What is the server compacting")
+    layout.table(
+        "Compactions seen during runs",
+        24,
+        8,
+        'SELECT first_seen AS "First seen", last_seen AS "Last seen", kind AS "Kind",'
+        ' design_document AS "Design document", shard AS "Shard", phase AS "Phase",'
+        ' progress AS "Progress", seconds_seen AS "Seen for", run_id AS "Run"'
+        f" FROM report_compactions WHERE {TARGET} AND first_seen <= $__timeTo()"
+        " AND last_seen >= $__timeFrom() ORDER BY first_seen DESC LIMIT 200",
+        overrides=[
+            {
+                "matcher": {"id": "byName", "options": "Seen for"},
+                "properties": [{"id": "unit", "value": "s"}],
+            },
+            {
+                "matcher": {"id": "byName", "options": "Progress"},
+                "properties": [{"id": "unit", "value": "percent"}],
+            },
+        ],
+    )
+    layout.end_row()
+
+
 def are_users_affected(layout: Layout) -> None:
     health = f"FROM report_application_health WHERE {IN_RANGE} AND {TARGET} GROUP BY 1 ORDER BY 1"
     layout.row("Are users affected")
@@ -593,6 +618,7 @@ ROWS = (
     when_does_it_finish,
     is_it_getting_slower,
     which_index_is_the_bottleneck,
+    what_is_the_server_compacting,
     are_users_affected,
     what_stopped_and_why,
     did_purged_documents_come_back,

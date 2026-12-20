@@ -75,11 +75,21 @@ class ActiveTask:
     def compaction(self) -> CompactionKind | None:
         return _COMPACTIONS.get(self.kind)
 
-    def concerns(self, database: str) -> bool:
+    @property
+    def database_name(self) -> str | None:
+        """The database of a shard name such as ``shards/<range>/<db>.<ts>``."""
         if self.database is None:
-            return False
-        shard_db = self.database.rsplit("/", 1)[-1]
-        return shard_db == database or shard_db.rsplit(".", 1)[0] == database
+            return None
+        name = (
+            self.database.rsplit("/", 1)[-1]
+            if self.database.startswith("shards/")
+            else (self.database)
+        )
+        stem, _, suffix = name.rpartition(".")
+        return stem if stem and suffix.isdigit() else name
+
+    def concerns(self, database: str) -> bool:
+        return self.database_name == database
 
     @property
     def subject(self) -> str:

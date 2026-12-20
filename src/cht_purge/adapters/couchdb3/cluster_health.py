@@ -21,7 +21,7 @@ class CouchDB3ClusterHealth:
         cluster_nodes = self._names(field(membership, "cluster_nodes", "_membership"))
         known = tuple(dict.fromkeys(all_nodes + cluster_nodes))
         with probe_pool(len(known) + 1) as pool:
-            tasks = pool.submit(self._active_tasks)
+            tasks = pool.submit(self.active_tasks)
             nodes = tuple(pool.map(self._node, known))
             return ClusterHealth(
                 cluster_nodes=cluster_nodes,
@@ -52,7 +52,7 @@ class CouchDB3ClusterHealth:
             else None,
         )
 
-    def _active_tasks(self) -> tuple[ActiveTask, ...]:
+    def active_tasks(self) -> tuple[ActiveTask, ...]:
         """Every task, of any type, read leniently: an odd field is dropped, never fatal."""
         return tuple(
             _task(as_object(item, "_active_tasks entry"))
