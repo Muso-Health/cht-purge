@@ -25,6 +25,7 @@ from cht_purge.domain.retry import Retry
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WindowSpan
 from cht_purge.domain.stop import Stop, StopReason, run_end
+from cht_purge.domain.timing import Phase, PhaseTimes, RunTiming
 
 SCHEMA_VERSION = 2
 READABLE_VERSIONS = {1, 2}
@@ -88,6 +89,8 @@ def encode(record: BatchRecord) -> dict[str, Any]:
             }
             for r in record.retries
         ],
+        "duration_seconds": record.duration_seconds,
+        "phases": encode_phases(record.phases),
     }
 
 
@@ -117,7 +120,29 @@ def encode_run(run: RunRecord) -> dict[str, Any]:
         "batches": run.batches,
         "window_outlook": _encode_outlook(run.window_outlook),
         "retries": run.retries,
+        "purged": run.purged,
+        "timing": _encode_timing(run.timing),
     }
+
+
+def encode_phases(phases: PhaseTimes) -> dict[str, float]:
+    return {phase.value: phases[phase] for phase in Phase if phase in phases.seconds}
+
+
+def _decode_phases(data: dict[str, Any] | None) -> PhaseTimes:
+    return PhaseTimes({Phase(key): float(value) for key, value in (data or {}).items()})
+
+
+def _encode_timing(timing: RunTiming | None) -> dict[str, Any] | None:
+    if timing is None:
+        return None
+    return {"wall_seconds": timing.wall_seconds, "phases": encode_phases(timing.phases)}
+
+
+def _decode_timing(data: dict[str, Any] | None) -> RunTiming | None:
+    if data is None:
+        return None
+    return RunTiming(float(data["wall_seconds"]), _decode_phases(data["phases"]))
 
 
 def _encode_outlook(span: WindowSpan | None) -> dict[str, Any] | None:
@@ -155,6 +180,8 @@ def decode_run(data: dict[str, Any]) -> RunRecord:
         batches=int(data["batches"]),
         window_outlook=_decode_outlook(data.get("window_outlook")),
         retries=int(data.get("retries", 0)),
+        purged=int(data.get("purged", 0)),
+        timing=_decode_timing(data.get("timing")),
     )
 
 
@@ -270,6 +297,8 @@ def decode(data: dict[str, Any]) -> BatchRecord:
             Retry(str(r["operation"]), int(r["attempt"]), str(r["reason"]), r["wait_seconds"])
             for r in data.get("retries", ())
         ),
+        duration_seconds=data.get("duration_seconds"),
+        phases=_decode_phases(data.get("phases")),
     )
 
 

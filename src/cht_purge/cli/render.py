@@ -13,7 +13,7 @@ from cht_purge.application.use_cases import (
     StatusReport,
     VerificationReport,
 )
-from cht_purge.domain.audit import BatchRecord
+from cht_purge.domain.audit import BatchRecord, RunRecord
 from cht_purge.domain.candidate_files import FileImport, ImportResult, ImportSummary
 from cht_purge.domain.candidates import PartitionLimit
 from cht_purge.domain.health import HealthSnapshot
@@ -21,6 +21,7 @@ from cht_purge.domain.retry import Retry
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WindowState
 from cht_purge.domain.stop import Stop
+from cht_purge.domain.timing import Phase, RunTiming
 from cht_purge.domain.verification import VerificationBatch, VerificationPass, VerificationScope
 
 from .config import Config, ConfigFile
@@ -108,8 +109,9 @@ def batch_line(record: BatchRecord) -> str:
     )
     window = f" [window {record.window}]" if record.window else ""
     retries = f" | retries {len(record.retries)}" if record.retries else ""
+    took = f" {record.duration_seconds:.1f}s," if record.duration_seconds is not None else ""
     return (
-        f"batch {record.batch_number} [{_span(record)}]{window} "
+        f"batch {record.batch_number} [{_span(record)}]{window}{took} "
         f"requested {len(record.requested)}, purged {len(record.purged)}, {discarded}{fetch} | "
         f"{purge} | catch-up {catch_up or 'n/a'} | {_health_brief(record.health)}{retries}"
     )
@@ -184,15 +186,73 @@ def window_line(state: WindowState | None) -> str:
     return f"window: closed, next opens at {_when(state.next_opens_at)}"
 
 
+def duration(seconds: float) -> str:
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    minutes, rest = divmod(round(seconds), 60)
+    if minutes < 60:
+        return f"{minutes}m{rest:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h{minutes:02d}m{rest:02d}s"
+
+
+def counts_line(batches: int, purged: int, retries: int) -> str:
+    return f"{batches} batch(es), {purged} document(s) purged, {retries} retries"
+
+
+def times_lines(
+    started_at: datetime | None,
+    finished_at: datetime | None,
+    timing: RunTiming | None,
+    batches: int,
+    purged: int,
+) -> list[str]:
+    """When, how long, where the time went (the parts add up to the wall-clock time), how fast."""
+    if timing is None:
+        return []
+    wall = timing.wall_seconds
+    parts = []
+    for phase in Phase:
+        seconds = timing.phases[phase]
+        if phase is Phase.WAITING and seconds == 0:
+            continue
+        share = f" ({seconds / wall:.0%})" if wall > 0 and seconds > 0 else ""
+        parts.append(f"{phase.label} {duration(seconds)}{share}")
+    lines = [
+        f"started {_when(started_at)}, ended {_when(finished_at)}, wall-clock {duration(wall)}",
+        "time: " + ", ".join(parts),
+    ]
+    documents, rate = timing.per_hour(purged), timing.per_hour(batches)
+    if documents is not None and rate is not None:
+        lines.append(f"rate: {documents:.0f} documents/h, {rate:.1f} batches/h")
+    return lines
+
+
 def run_summary(report: RunReport) -> list[str]:
     lines = []
     if report.preflight is not None and not report.preflight.healthy:
         lines.append("pre-flight health check failed:")
         lines.extend(f"  {s.reason}: {s.detail}" for s in report.preflight.stops)
-    purged = sum(len(r.purged) for r in report.records)
-    lines.append(f"{len(report.records)} batch(es), {purged} document(s) purged")
-    lines.append(f"retries: {report.retries}")
+    if report.records_error is not None:
+        lines.append(f"WARNING records unavailable: {report.records_error}")
+    lines.append(counts_line(report.batches, report.purged, report.retries))
+    lines.extend(
+        times_lines(
+            report.started_at, report.finished_at, report.timing, report.batches, report.purged
+        )
+    )
     lines.append(stop_line(report.stop))
+    return lines
+
+
+def last_run(run: RunRecord) -> list[str]:
+    lines = [f"last run: {counts_line(run.batches, run.purged, run.retries)} (run {run.run_id})"]
+    lines.extend(
+        f"  {line}"
+        for line in times_lines(
+            run.started_at, run.finished_at, run.timing, run.batches, run.purged
+        )
+    )
     return lines
 
 
@@ -395,6 +455,8 @@ def status(report: StatusReport) -> list[str]:
             f"estimated completion: {_when(summary.estimated_completion)} "
             f"(in {summary.estimated_remaining})"
         )
+    if summary.last_run is not None and not summary.last_run_unfinished:
+        lines.extend(last_run(summary.last_run))
     if summary.last_run_unfinished:
         lines.append("last run: unfinished (still running, or ended without recording its end)")
     elif summary.last_stop is None:

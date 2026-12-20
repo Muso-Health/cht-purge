@@ -73,6 +73,8 @@ class PurgeRun:
         self.max_batches = max_batches
         self.source_fingerprint = source_fingerprint
         self.batches_done = 0
+        self.last_record: BatchRecord | None = None
+        self.purged = 0
         self.retries = 0
         self._next_batch_number = next_batch_number
         self._cursor: CandidateCursor | None = None
@@ -145,6 +147,8 @@ class PurgeRun:
         self._cursor = candidates.cursor
         self._next_batch_number += 1
         self.batches_done += 1
+        self.last_record = record
+        self.purged += len(record.purged)
         self.retries += len(record.retries)
         if record.stop is not None:
             self.halt(record.stop)

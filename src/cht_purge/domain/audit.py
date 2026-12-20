@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
 from .batch import Discarded, PurgeStatus
@@ -13,6 +13,7 @@ from .retry import Retry
 from .run_mode import RunMode
 from .schedule import WindowSpan
 from .stop import Stop
+from .timing import PhaseTimes, RunTiming
 
 
 @dataclass(frozen=True)
@@ -61,6 +62,9 @@ class BatchRecord:
     window: str | None = None
     fetch_seconds: float | None = None
     retries: tuple[Retry, ...] = ()
+    duration_seconds: float | None = None
+    """From the start of the batch until its record was made, pause excluded."""
+    phases: PhaseTimes = field(default_factory=PhaseTimes)
 
     def __post_init__(self) -> None:
         if not 0 <= self.consumed <= len(self.requested):
@@ -85,3 +89,5 @@ class RunRecord:
     window_outlook: WindowSpan | None = None
     """The operating window open when this was recorded, or else the next one."""
     retries: int = 0
+    purged: int = 0
+    timing: RunTiming | None = None

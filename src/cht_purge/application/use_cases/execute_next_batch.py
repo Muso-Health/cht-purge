@@ -15,6 +15,7 @@ from cht_purge.application.ports import (
     UnexpectedResponseError,
 )
 from cht_purge.application.settings import PurgeSettings
+from cht_purge.application.timing import PhaseTimer
 from cht_purge.domain.audit import BatchRecord, IndexCatchUp, PurgeOutcome
 from cht_purge.domain.batch import Discarded, PurgeStatus, select_for_purge, verify_purge
 from cht_purge.domain.candidates import CandidateSlice
@@ -26,11 +27,14 @@ from cht_purge.domain.pace import Pace
 from cht_purge.domain.run import PurgeRun, RunMode
 from cht_purge.domain.stop import Stop, StopReason
 from cht_purge.domain.targets import blocked_candidates, prerequisite_skipped
+from cht_purge.domain.timing import Phase
 
 
 @dataclass
 class _Progress:
     """What one batch has learnt so far; becomes the audit record."""
+
+    timer: PhaseTimer
 
     requested: tuple[CandidateId, ...] = ()
     purged: tuple[DocumentId, ...] = ()
@@ -84,12 +88,14 @@ class ExecuteNextBatch:
             raise ValueError("the slice is larger than the batch size")
         number = run.begin(candidates)
         started_at = self._clock.now()
-        progress = _Progress(requested=candidates.ids)
+        progress = _Progress(PhaseTimer(self._clock), requested=candidates.ids)
         try:
             self._process(run, number, candidates, pace, progress)
         except UnexpectedResponseError as error:
             progress.stop = progress.stop or Stop(StopReason.UNEXPECTED_RESPONSE, str(error))
-        self._observe_health(progress)
+        with progress.timer.measure(Phase.HEALTH):
+            self._observe_health(progress)
+        duration = progress.timer.elapsed
         record = run.record(
             BatchRecord(
                 run_id=run.run_id,
@@ -113,6 +119,8 @@ class ExecuteNextBatch:
                 window=window,
                 fetch_seconds=progress.fetch_seconds,
                 retries=self._retries.drain() if self._retries is not None else (),
+                duration_seconds=duration,
+                phases=progress.timer.times,
             )
         )
         self._audit.append(record)
@@ -128,9 +136,10 @@ class ExecuteNextBatch:
     ) -> None:
         target = self._settings.target
         ids = candidates.ids
-        progress.database_before = self._store.database_info()
-
-        ready = wait_for_indexes(self._store, self._monitor, self._clock, self._settings)
+        timer = progress.timer
+        with timer.measure(Phase.CATCH_UP):
+            progress.database_before = self._store.database_info()
+            ready = wait_for_indexes(self._store, self._monitor, self._clock, self._settings)
         progress.catch_up = ready.catch_up
         if ready.stop is not None:
             progress.stop = ready.stop
@@ -142,7 +151,8 @@ class ExecuteNextBatch:
         rendered = (template.render(c) for c in ids if c not in blocked | settled)
         document_ids = list(dict.fromkeys(d for d in rendered if not is_reserved(d)))
         fetch_started = self._clock.monotonic()
-        fetched = self._store.fetch(document_ids, pace.fetch_concurrency)
+        with timer.measure(Phase.FETCH):
+            fetched = self._store.fetch(document_ids, pace.fetch_concurrency)
         progress.fetch_seconds = self._clock.monotonic() - fetch_started
         selection = select_for_purge(
             ids,
@@ -163,14 +173,16 @@ class ExecuteNextBatch:
             progress.consumed = len(ids)
             return
         if not request:
-            self._record_outcomes(run, number, ids, (), selection.discarded)
+            with timer.measure(Phase.STATE):
+                self._record_outcomes(run, number, ids, (), selection.discarded)
             progress.purge = PurgeOutcome(PurgeStatus.NOTHING_TO_PURGE, None, None, "")
             progress.consumed = len(ids)
             return
 
         sent = self._clock.monotonic()
         try:
-            response = self._store.purge(request)
+            with timer.measure(Phase.PURGE):
+                response = self._store.purge(request)
         except UnexpectedResponseError as error:
             latency = (self._clock.monotonic() - sent) * 1000
             progress.purge = PurgeOutcome(PurgeStatus.FAILED, None, latency, str(error))
@@ -181,7 +193,8 @@ class ExecuteNextBatch:
         progress.purge = PurgeOutcome(
             verification.status, response.http_status, response.latency_ms, ""
         )
-        self._record_outcomes(run, number, ids, verification.purged, selection.discarded)
+        with timer.measure(Phase.STATE):
+            self._record_outcomes(run, number, ids, verification.purged, selection.discarded)
         if verification.not_purged:
             progress.stop = Stop(
                 StopReason.PARTIAL_PURGE,
@@ -190,8 +203,9 @@ class ExecuteNextBatch:
             return
         progress.consumed = len(ids)
 
-        progress.database_after = self._store.database_info()
-        caught_up = wait_for_indexes(self._store, self._monitor, self._clock, self._settings)
+        with timer.measure(Phase.CATCH_UP):
+            progress.database_after = self._store.database_info()
+            caught_up = wait_for_indexes(self._store, self._monitor, self._clock, self._settings)
         progress.catch_up = caught_up.catch_up
         progress.stop = caught_up.stop
 

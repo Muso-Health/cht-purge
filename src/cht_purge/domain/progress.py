@@ -56,6 +56,7 @@ class StatusSummary:
     last_alerts: tuple[Alert, ...]
     last_stop: Stop | None
     last_run_unfinished: bool
+    last_run: RunRecord | None = None
 
     @property
     def total_pending(self) -> int:
@@ -165,4 +166,5 @@ def summarize(
         last_alerts=tuple(alerts),
         last_stop=last_run.stop if last_run else None,
         last_run_unfinished=last_run is not None and last_run.finished_at is None,
+        last_run=last_run,
     )

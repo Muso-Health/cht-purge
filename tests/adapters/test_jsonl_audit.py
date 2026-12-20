@@ -24,8 +24,12 @@ from cht_purge.domain.retry import Retry
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WindowSpan
 from cht_purge.domain.stop import Stop, StopReason
+from cht_purge.domain.timing import Phase, PhaseTimes, RunTiming
 
 T0 = datetime(2026, 3, 1, 9, 0, tzinfo=UTC)
+RUN_TIMING = RunTiming.of(
+    300.0, PhaseTimes({Phase.FETCH: 20.0, Phase.CATCH_UP: 95.0, Phase.PAUSE: 40.0})
+)
 
 
 def full_record(number: int = 1) -> BatchRecord:
@@ -69,6 +73,17 @@ def full_record(number: int = 1) -> BatchRecord:
         window="weekday nights",
         fetch_seconds=1.25,
         retries=(Retry("GET /medic/a", 1, "HTTP 503 no server available", 0.5),),
+        duration_seconds=60.0,
+        phases=PhaseTimes(
+            {
+                Phase.FETCH: 1.25,
+                Phase.PURGE: 0.04,
+                Phase.CATCH_UP: 10.5,
+                Phase.HEALTH: 0.8,
+                Phase.STATE: 0.3,
+                Phase.OTHER: 47.11,
+            }
+        ),
     )
 
 
@@ -175,6 +190,8 @@ def test_runs_are_recorded_and_the_latest_state_wins(tmp_path: Path) -> None:
         batches=0,
         window_outlook=outlook,
         retries=3,
+        purged=446,
+        timing=RUN_TIMING,
     )
     log.finish_run(finished)
     assert JsonlAuditLog(log.path).runs() == (finished,)

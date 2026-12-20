@@ -359,3 +359,40 @@ class TestTransientFailures:
         assert "unexpected_response" in cli.output
         assert "(3 attempts)" in cli.output
         assert cli.couch.purge_requests() == []
+
+
+class TestTimes:
+    def test_each_batch_line_shows_its_duration(self, cli: Cli) -> None:
+        assert cli("run") == EXIT_OK
+        assert "batch 1 [2019 0-1] 0.0s, requested 2" in cli.output
+
+    def test_the_summary_shows_the_wall_clock_time_and_its_breakdown(self, cli: Cli) -> None:
+        assert cli("run", *EXECUTE, "--max-batches", "2") == EXIT_OK
+        output = cli.output
+        assert "2 batch(es), 2 document(s) purged, 0 retries" in output
+        assert (
+            "started 2026-03-01T09:00:00+00:00, ended 2026-03-01T09:00:30+00:00, "
+            "wall-clock 30.0s" in output
+        )
+        assert (
+            "time: fetch 0.0s, purge 0.0s, index catch-up 0.0s, pause 30.0s (100%), "
+            "state recording 0.0s, health checks 0.0s, other 0.0s" in output
+        )
+        assert "rate: 240 documents/h, 240.0 batches/h" in output
+
+    def test_status_shows_the_last_run_and_its_times(self, cli: Cli) -> None:
+        cli("run", *EXECUTE, "--max-batches", "2")
+        cli.out.truncate(0)
+        assert cli("status") == EXIT_OK
+        output = cli.output
+        assert "last run: 2 batch(es), 2 document(s) purged, 0 retries" in output
+        assert "wall-clock 30.0s" in output
+        assert "pause 30.0s (100%)" in output
+        assert "rate: 240 documents/h" in output
+
+    def test_the_run_record_keeps_the_times(self, cli: Cli) -> None:
+        cli("run", *EXECUTE, "--max-batches", "2")
+        run = cli.runs()[-1]
+        assert run["purged"] == 2
+        assert run["timing"]["wall_seconds"] == 30.0
+        assert run["timing"]["phases"]["pause"] == 30.0

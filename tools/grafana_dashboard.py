@@ -353,7 +353,8 @@ def is_it_getting_slower(layout: Layout) -> None:
         16,
         9,
         f'SELECT {GROUP}, avg(fetch_seconds) AS "Fetch", avg(purge_seconds) AS "Purge",'
-        ' avg(catch_up_seconds) AS "Index catch-up", avg(other_seconds) AS "Other"'
+        ' avg(catch_up_seconds) AS "Index catch-up", avg(health_seconds) AS "Health checks",'
+        ' avg(state_seconds) AS "State recording", avg(other_seconds) AS "Other"'
         f" FROM report_batch_timing WHERE {IN_RANGE} AND {TARGET} AND mode = 'execute'"
         " AND partition IN ($partition) GROUP BY 1 ORDER BY 1",
         unit="s",
@@ -472,7 +473,8 @@ def what_stopped_and_why(layout: Layout) -> None:
         10,
         'SELECT started_at AS "Started", finished_at AS "Finished", mode AS "Mode",'
         ' run_end AS "Ended", stop_reason AS "Reason", batches AS "Batches",'
-        ' purged AS "Purged", duration_seconds AS "Duration" FROM report_runs'
+        ' purged AS "Purged", duration_seconds AS "Duration",'
+        ' round(documents_per_hour) AS "Documents/h", retries AS "Retries" FROM report_runs'
         f" WHERE {TARGET} AND started_at <= $__timeTo()"
         " AND coalesce(finished_at, now()) >= $__timeFrom() ORDER BY started_at DESC LIMIT 100",
         overrides=[

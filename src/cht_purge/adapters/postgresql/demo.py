@@ -13,6 +13,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, time, timedelta
+from typing import Any
 
 from cht_purge.adapters.memory import FakeClock
 from cht_purge.domain.audit import BatchRecord, IndexCatchUp, PurgeOutcome, RunRecord
@@ -40,6 +41,7 @@ from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import Schedule, TimeRange, Weekday, Window
 from cht_purge.domain.stop import Stop, StopReason
 from cht_purge.domain.targets import Target
+from cht_purge.domain.timing import Phase, PhaseTimes, RunTiming
 from cht_purge.domain.verification import (
     Finding,
     FindingStatus,
@@ -130,6 +132,19 @@ class _History:
     batches: int = 0
     purged: int = 0
     settled: list[tuple[str, str]] = field(default_factory=list)
+    phases: PhaseTimes = field(default_factory=PhaseTimes)
+    run_purged: int = 0
+
+    def begin_run(self) -> None:
+        self.phases, self.run_purged = PhaseTimes(), 0
+
+    def pause(self, seconds: float) -> timedelta:
+        self.phases = self.phases.plus([(Phase.PAUSE, seconds)])
+        return timedelta(seconds=seconds)
+
+    def ended(self, run: RunRecord, finished: datetime) -> dict[str, Any]:
+        wall = (finished - run.started_at).total_seconds()
+        return {"purged": self.run_purged, "timing": RunTiming.of(wall, self.phases)}
 
 
 def load_demo(
@@ -296,6 +311,7 @@ def _run_id(moment: datetime) -> str:
 def _dry_run(history: _History, at: datetime) -> None:
     run = RunRecord(_run_id(at), history.target.name, RunMode.DRY_RUN, 3, at, f"postgresql:{LIST}")
     history.audit.start_run(run)
+    history.begin_run()
     moment = at
     for number in range(1, 4):
         moment = _batch(history, run.run_id, number, moment, RunMode.DRY_RUN, 0, False)
@@ -306,6 +322,7 @@ def _dry_run(history: _History, at: datetime) -> None:
             stop=Stop(StopReason.MAX_BATCHES_REACHED, "3 batch(es) done"),
             batches=3,
             window_outlook=SCHEDULE.outlook(moment),
+            **history.ended(run, moment),
         )
     )
     history.runs += 1
@@ -329,6 +346,7 @@ def _night(
         window_outlook=SCHEDULE.outlook(begin),
     )
     history.audit.start_run(run)
+    history.begin_run()
     history.runs += 1
     moment, done, stop = begin, 0, None
     while history.queue:
@@ -348,7 +366,7 @@ def _night(
             break
         if abandoned and done == 60:
             return
-        moment += timedelta(seconds=240 + rng.uniform(-5, 5))
+        moment += history.pause(240 + rng.uniform(-5, 5))
     if stop is None:
         stop = Stop(StopReason.CANDIDATES_EXHAUSTED, "no pending candidate left")
     history.audit.finish_run(
@@ -358,6 +376,7 @@ def _night(
             stop=stop,
             batches=done,
             window_outlook=SCHEDULE.outlook(moment),
+            **history.ended(run, moment),
         )
     )
 
@@ -374,6 +393,7 @@ def _related(history: _History, at: datetime) -> None:
         window_outlook=SCHEDULE.outlook(begin),
     )
     history.audit.start_run(run)
+    history.begin_run()
     history.runs += 1
     moment = begin
     done = 0
@@ -383,7 +403,7 @@ def _related(history: _History, at: datetime) -> None:
             history, run.run_id, history.batch_number, moment, RunMode.EXECUTE, 0, False
         )
         done += 1
-        moment += timedelta(seconds=60)
+        moment += history.pause(60)
     history.audit.finish_run(
         replace(
             run,
@@ -391,6 +411,7 @@ def _related(history: _History, at: datetime) -> None:
             stop=Stop(StopReason.MAX_BATCHES_REACHED, f"{done} batch(es) done"),
             batches=done,
             window_outlook=SCHEDULE.outlook(moment),
+            **history.ended(run, moment),
         )
     )
 
@@ -435,7 +456,18 @@ def _batch(
         rng.uniform(4, 7) + 18 * progress + (30 if slow else 0),
         rng.uniform(1.5, 3),
     )
-    seconds = fetch + (purge_ms / 1000 + max(catch_up) if executed else 0) + rng.uniform(0.5, 1.5)
+    health = rng.uniform(0.6, 1.2)
+    state = rng.uniform(0.3, 0.7) if executed else 0.0
+    measured = {
+        Phase.FETCH: fetch,
+        Phase.PURGE: purge_ms / 1000 if executed else 0.0,
+        Phase.CATCH_UP: max(catch_up) if executed else 0.0,
+        Phase.HEALTH: health,
+        Phase.STATE: state,
+    }
+    seconds = sum(measured.values()) + rng.uniform(0.05, 0.2)
+    phases = PhaseTimes(measured).completed(seconds)
+    history.phases += phases
     finish = start + timedelta(seconds=seconds)
     before = _database(history)
     if executed:
@@ -485,6 +517,8 @@ def _batch(
         stop=None,
         window="weeknights" if executed else None,
         fetch_seconds=round(fetch, 3),
+        duration_seconds=seconds,
+        phases=phases,
     )
     if executed:
         history.source.record_outcomes(
@@ -502,6 +536,7 @@ def _batch(
         del history.queue[: len(take)]
         history.batches += 1
         history.purged += len(purged)
+        history.run_purged += len(purged)
     history.audit.append(record)
     return finish
 

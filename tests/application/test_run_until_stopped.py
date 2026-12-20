@@ -1,12 +1,12 @@
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 
 from cht_purge.application.ports import AuditLogUnavailableError, UnexpectedResponseError
 from cht_purge.application.settings import PurgeSettings
-from cht_purge.domain.audit import RunRecord
+from cht_purge.domain.audit import BatchRecord, RunRecord
 from cht_purge.domain.batch import BatchSize, DiscardKind, PurgeStatus
 from cht_purge.domain.candidates import PartitionLimit
 from cht_purge.domain.health import ClusterHealth, ProbeSample
@@ -24,6 +24,7 @@ from cht_purge.domain.schedule import (
     WindowSpan,
 )
 from cht_purge.domain.stop import StopReason
+from cht_purge.domain.timing import Phase, PhaseTimes
 
 from .world import INFO, NOUVEAU, VIEW, World, eligible, ineligible, settings
 
@@ -631,3 +632,97 @@ class TestRetries:
         assert report.stop is not None
         assert report.stop.reason is StopReason.UNEXPECTED_RESPONSE
         assert report.records[0].retries == (RETRY,)
+
+
+class TestTimes:
+    @staticmethod
+    def slow(world: World) -> World:
+        """Fetch 2 s, purge 1.5 s, index catch-up one 5 s poll, health 0.5 s, append 0.25 s."""
+        world.store.before_fetch = lambda _: world.clock.sleep(2.0)
+        world.store.before_purge = lambda _: world.clock.sleep(1.5)
+        world.monitor.polls_to_catch_up = 1
+        probe, append = world.cluster.cluster_health, world.audit.append
+
+        def slow_probe() -> ClusterHealth:
+            world.clock.sleep(0.5)
+            return probe()
+
+        def slow_append(record: BatchRecord) -> None:
+            world.clock.sleep(0.25)
+            append(record)
+
+        world.cluster.cluster_health = slow_probe  # type: ignore[method-assign]
+        world.audit.append = slow_append  # type: ignore[method-assign]
+        return world
+
+    def test_a_batch_records_its_duration_and_where_it_went(self) -> None:
+        world = self.slow(World())
+        (record,) = world.runner().execute(RunMode.EXECUTE, max_batches=1).records
+        assert record.duration_seconds == 9.0
+        assert record.phases == PhaseTimes(
+            {Phase.FETCH: 2.0, Phase.PURGE: 1.5, Phase.CATCH_UP: 5.0, Phase.HEALTH: 0.5}
+        )
+        assert record.fetch_seconds == 2.0
+
+    def test_the_run_breakdown_adds_up_to_its_wall_clock_duration(self) -> None:
+        world = self.slow(World())
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=2)
+        timing = report.timing
+        assert timing is not None
+        assert report.started_at == datetime(2026, 3, 1, 9, 0, tzinfo=UTC)
+        assert report.finished_at == report.started_at + timedelta(seconds=timing.wall_seconds)
+        assert timing.wall_seconds == 0.5 + 9.25 + 30.0 + 9.25
+        assert timing.phases == PhaseTimes(
+            {
+                Phase.FETCH: 4.0,
+                Phase.PURGE: 3.0,
+                Phase.CATCH_UP: 10.0,
+                Phase.HEALTH: 1.5,
+                Phase.PAUSE: 30.0,
+                Phase.STATE: 0.5,
+            }
+        )
+        assert timing.phases.total == timing.wall_seconds
+        assert timing.per_hour(report.purged) == pytest.approx(3 * 3600 / timing.wall_seconds)
+
+    def test_waiting_for_a_window_is_its_own_phase(self) -> None:
+        world = World(config=windowed(window("09:30-10:00")))
+        report = world.runner().execute(RunMode.DRY_RUN, max_batches=1, when_closed=WhenClosed.WAIT)
+        assert report.timing is not None
+        assert report.timing.phases[Phase.WAITING] == 1800.0
+
+    def test_the_run_record_keeps_the_times_and_counts(self) -> None:
+        world = self.slow(World())
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=2)
+        (run,) = world.audit.runs
+        assert run.timing == report.timing
+        assert (run.batches, run.purged) == (2, 3)
+
+
+class TestSummaryCounts:
+    def test_a_batch_that_ends_in_an_alarm_is_counted(self) -> None:
+        world = World()
+
+        def stall_after_first(_: Mapping[DocumentId, tuple[Revision, ...]]) -> None:
+            if world.store.purge_calls:
+                world.monitor.polls_to_catch_up = None
+
+        world.store.before_purge = stall_after_first
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=5)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.INDEX_CATCH_UP_TIMEOUT
+        assert (report.batches, report.purged) == (2, 3)
+
+    def test_a_batch_whose_record_was_lost_is_still_counted(self) -> None:
+        world = World()
+        append = world.audit.append
+
+        def lose_second(record: BatchRecord) -> None:
+            if record.batch_number == 2:
+                raise AuditLogUnavailableError("connection lost")
+            append(record)
+
+        world.audit.append = lose_second  # type: ignore[method-assign]
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=5)
+        assert (len(report.records), report.batches, report.purged) == (1, 2, 3)
+        assert report.records_error == "connection lost"

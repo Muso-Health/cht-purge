@@ -131,6 +131,8 @@ class TestOnGeneratedHistory:
                 batch["fetch_seconds"]
                 + float(batch["purge_seconds"])
                 + batch["catch_up_seconds"]
+                + batch["health_seconds"]
+                + batch["state_seconds"]
                 + float(batch["other_seconds"])
             )
             assert parts == pytest.approx(float(batch["total_seconds"]), abs=0.01)
@@ -186,6 +188,18 @@ class TestOnGeneratedHistory:
             LIST,
         )
         assert purged == progress["purged"]
+        for run in runs:
+            if run["wall_seconds"] is None:
+                continue
+            parts = (
+                sum(
+                    run[f"{phase}_seconds"]
+                    for phase in ("fetch", "purge", "catch_up", "pause", "state", "health")
+                )
+                + run["waiting_seconds"]
+                + run["other_seconds"]
+            )
+            assert parts == pytest.approx(run["wall_seconds"])
         alerts = rows(
             demo_database, "SELECT stop_reason FROM report_stops WHERE alert AND list = %s", LIST
         )

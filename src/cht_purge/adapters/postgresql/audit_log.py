@@ -16,6 +16,7 @@ from cht_purge.domain.progress import Alert
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WindowSpan
 from cht_purge.domain.stop import Stop, StopReason, abandoned
+from cht_purge.domain.timing import Phase, PhaseTimes, RunTiming
 
 from .connection import Connection
 from .database import Database
@@ -24,8 +25,37 @@ from .errors import record_keeping
 _RUN_COLUMNS = (
     "run_id, mode, max_batches, started_at, source_fingerprint,"
     " finished_at, stop_reason, stop_detail, batches,"
-    " outlook_window, outlook_opens_at, outlook_closes_at, retries"
+    " outlook_window, outlook_opens_at, outlook_closes_at, retries, purged, wall_seconds,"
+    " fetch_seconds, purge_seconds, catch_up_seconds, pause_seconds, state_seconds,"
+    " health_seconds, waiting_seconds, other_seconds"
 )
+
+_RUN_PHASES = (
+    Phase.FETCH,
+    Phase.PURGE,
+    Phase.CATCH_UP,
+    Phase.PAUSE,
+    Phase.STATE,
+    Phase.HEALTH,
+    Phase.WAITING,
+    Phase.OTHER,
+)
+
+
+def _timing(wall: float | None, phases: tuple[Any, ...]) -> RunTiming | None:
+    if wall is None:
+        return None
+    return RunTiming(
+        wall,
+        PhaseTimes({p: s for p, s in zip(_RUN_PHASES, phases, strict=True) if s is not None}),
+    )
+
+
+def _timing_columns(timing: RunTiming | None) -> dict[str, Any]:
+    columns: dict[str, Any] = {"wall_seconds": timing.wall_seconds if timing else None}
+    for phase in _RUN_PHASES:
+        columns[f"{phase.value}_seconds"] = timing.phases[phase] if timing else None
+    return columns
 
 
 def _stop(reason: str | None, detail: str | None) -> Stop | None:
@@ -40,6 +70,15 @@ def _outlook(span: WindowSpan | None) -> dict[str, Any]:
     }
 
 
+def _batch_phases(record: BatchRecord) -> dict[str, float | None]:
+    phases = record.phases
+    known = record.duration_seconds is not None
+    return {
+        f"{phase.value}_seconds": phases[phase] if known else None
+        for phase in (Phase.PURGE, Phase.CATCH_UP, Phase.HEALTH, Phase.STATE, Phase.OTHER)
+    }
+
+
 class PostgresAuditLog:
     def __init__(self, database: Database, list_name: str, target: str) -> None:
         self._database = database
@@ -51,7 +90,7 @@ class PostgresAuditLog:
 
     def _run(self, row: tuple[Any, ...]) -> RunRecord:
         run_id, mode, max_batches, started, fingerprint, finished, reason, detail, batches = row[:9]
-        window, opens_at, closes_at, retries = row[9:]
+        window, opens_at, closes_at, retries, purged, wall = row[9:15]
         return RunRecord(
             run_id=run_id,
             target=self._target,
@@ -64,6 +103,8 @@ class PostgresAuditLog:
             batches=batches,
             window_outlook=WindowSpan(window, opens_at, closes_at) if window else None,
             retries=retries,
+            purged=purged,
+            timing=_timing(wall, tuple(row[15:])),
         )
 
     @record_keeping
@@ -91,7 +132,12 @@ class PostgresAuditLog:
             "UPDATE run SET finished_at = %(finished_at)s, stop_reason = %(reason)s,"
             " stop_detail = %(detail)s, alert = %(alert)s, batches = %(batches)s,"
             " outlook_window = %(window)s, outlook_opens_at = %(opens_at)s,"
-            " outlook_closes_at = %(closes_at)s, retries = %(retries)s"
+            " outlook_closes_at = %(closes_at)s, retries = %(retries)s, purged = %(purged)s,"
+            " wall_seconds = %(wall_seconds)s, fetch_seconds = %(fetch_seconds)s,"
+            " purge_seconds = %(purge_seconds)s, catch_up_seconds = %(catch_up_seconds)s,"
+            " pause_seconds = %(pause_seconds)s, state_seconds = %(state_seconds)s,"
+            " health_seconds = %(health_seconds)s, waiting_seconds = %(waiting_seconds)s,"
+            " other_seconds = %(other_seconds)s"
             " WHERE list = %(list)s AND target = %(target)s AND run_id = %(run_id)s",
             {
                 **self._key(),
@@ -103,6 +149,8 @@ class PostgresAuditLog:
                 "alert": bool(run.stop and run.stop.reason.is_alert),
                 "batches": run.batches,
                 "retries": run.retries,
+                "purged": run.purged,
+                **_timing_columns(run.timing),
             },
         )
 
@@ -120,14 +168,17 @@ class PostgresAuditLog:
                 " purge_status, purge_http_status, purge_latency_ms, fetch_seconds,"
                 " doc_count_before, doc_count_after, update_seq_before, update_seq_after,"
                 " purge_seq_before, purge_seq_after, stop_reason, stop_detail, alert, retries,"
-                " record)"
+                " duration_seconds, purge_seconds, catch_up_seconds, health_seconds,"
+                " state_seconds, other_seconds, record)"
                 " VALUES ("
                 " %(list)s, %(target)s, %(run_id)s, %(batch_number)s, %(mode)s, %(partition)s,"
                 " %(window)s, %(started_at)s, %(finished_at)s, %(requested)s, %(purged)s,"
                 " %(discarded)s, %(consumed)s, %(purge_status)s, %(http_status)s,"
                 " %(latency)s, %(fetch_seconds)s, %(doc_before)s, %(doc_after)s, %(update_before)s,"
                 " %(update_after)s, %(purge_before)s, %(purge_after)s, %(reason)s,"
-                " %(detail)s, %(alert)s, %(retries)s, %(record)s)"
+                " %(detail)s, %(alert)s, %(retries)s, %(duration)s, %(purge_seconds)s,"
+                " %(catch_up_seconds)s, %(health_seconds)s, %(state_seconds)s,"
+                " %(other_seconds)s, %(record)s)"
                 " ON CONFLICT DO NOTHING RETURNING 1",
                 {
                     **key,
@@ -154,6 +205,8 @@ class PostgresAuditLog:
                     "detail": stop.detail if stop else None,
                     "alert": bool(stop and stop.reason.is_alert),
                     "retries": len(record.retries),
+                    "duration": record.duration_seconds,
+                    **_batch_phases(record),
                     "record": Jsonb(encode(record)),
                 },
             ).fetchone()

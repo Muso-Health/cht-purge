@@ -16,11 +16,14 @@ from cht_purge.application.ports import (
     UnexpectedResponseError,
 )
 from cht_purge.application.settings import PurgeSettings
+from cht_purge.application.timing import PhaseTimer
 from cht_purge.domain.audit import BatchRecord, RunRecord
 from cht_purge.domain.candidates import CandidateSlice, PartitionLimit
+from cht_purge.domain.pace import Pace
 from cht_purge.domain.run import CandidateSourceChangedError, PurgeRun, RunMode
 from cht_purge.domain.schedule import WaitUntil, WhenClosed, WindowSpan, gate
 from cht_purge.domain.stop import Stop, StopReason
+from cht_purge.domain.timing import Phase, RunTiming
 
 from .check_health import CheckHealth, HealthReport
 from .execute_next_batch import ExecuteNextBatch
@@ -44,6 +47,14 @@ class RunReport:
     preflight: HealthReport | None
     abandoned: tuple[str, ...] = ()
     retries: int = 0
+    batches: int = 0
+    """Every batch the run made, its record kept or not."""
+    purged: int = 0
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    timing: RunTiming | None = None
+    records_error: str | None = None
+    """Why a batch or the run could no longer be recorded, if that happened."""
 
 
 class RunUntilStopped:
@@ -90,6 +101,7 @@ class RunUntilStopped:
                 stop = Stop(StopReason.CANDIDATE_SOURCE_CHANGED, str(error))
                 return RunReport(None, mode, (), stop, None, abandoned)
             now = self._clock.now()
+            timer = PhaseTimer(self._clock)
             started = RunRecord(
                 run_id=run.run_id,
                 target=run.target,
@@ -99,24 +111,40 @@ class RunUntilStopped:
                 source_fingerprint=run.source_fingerprint,
                 window_outlook=self._outlook(now),
             )
-            self._audit.start_run(started)
+            with timer.measure(Phase.STATE):
+                self._audit.start_run(started)
             records: list[BatchRecord] = []
             preflight: HealthReport | None = None
+            records_error: str | None = None
+            hooks = _Hooks(when_closed, up_to, on_batch, on_wait)
             try:
-                preflight = self._loop(run, records, _Hooks(when_closed, up_to, on_batch, on_wait))
+                preflight = self._loop(run, records, hooks, timer)
             except AuditLogUnavailableError as error:
-                run.halt(Stop(StopReason.RECORDS_UNAVAILABLE, str(error)))
+                records_error = str(error)
+                run.halt(Stop(StopReason.RECORDS_UNAVAILABLE, records_error))
             except KeyboardInterrupt:
                 run.halt(Stop(StopReason.INTERRUPTED, "interrupted by the operator"))
-                self._finish(started, run)
+                self._finish(started, run, timer)
                 raise
-            self._finish(started, run)
+            finished = self._finish(started, run, timer)
             return RunReport(
-                run.run_id, mode, tuple(records), run.stop, preflight, abandoned, run.retries
+                run.run_id,
+                mode,
+                tuple(records),
+                run.stop,
+                preflight,
+                abandoned,
+                run.retries,
+                batches=run.batches_done,
+                purged=run.purged,
+                started_at=started.started_at,
+                finished_at=finished.finished_at,
+                timing=finished.timing,
+                records_error=records_error,
             )
 
     def _loop(
-        self, run: PurgeRun, records: list[BatchRecord], hooks: _Hooks
+        self, run: PurgeRun, records: list[BatchRecord], hooks: _Hooks, timer: PhaseTimer
     ) -> HealthReport | None:
         settings = self._settings
         deadline = None
@@ -138,25 +166,56 @@ class RunUntilStopped:
             if isinstance(decision, WaitUntil):
                 if hooks.on_wait is not None:
                     hooks.on_wait(decision.moment)
-                sleep_until(self._clock, decision.moment)
+                with timer.measure(Phase.WAITING):
+                    sleep_until(self._clock, decision.moment)
                 preflight = None
                 continue
-            candidates = self._next(run, decision.pace.batch_size.value, hooks.up_to)
+            with timer.measure(Phase.STATE):
+                candidates = self._next(run, decision.pace.batch_size.value, hooks.up_to)
             if candidates is None:
                 break
             if preflight is None:
-                preflight = last_preflight = self._check_health.execute()
+                with timer.measure(Phase.HEALTH):
+                    preflight = last_preflight = self._check_health.execute()
                 self._count_retries(run)
                 if not preflight.healthy:
                     run.halt(preflight.stops[0])
                     break
-            record = self._execute_batch.execute(run, candidates, decision.pace, decision.window)
+            record = self._batch(run, candidates, decision.pace, decision.window, timer)
             records.append(record)
             if hooks.on_batch is not None:
                 hooks.on_batch(record)
             if run.stop is None:
-                self._clock.sleep(decision.pace.pause_seconds)
+                with timer.measure(Phase.PAUSE):
+                    self._clock.sleep(decision.pace.pause_seconds)
         return last_preflight
+
+    def _batch(
+        self,
+        run: PurgeRun,
+        candidates: CandidateSlice,
+        pace: Pace,
+        window: str | None,
+        timer: PhaseTimer,
+    ) -> BatchRecord:
+        """The batch's own phases, plus the recording of its record as state recording."""
+        started, number = self._clock.monotonic(), run.next_batch_number
+        try:
+            record = self._execute_batch.execute(run, candidates, pace, window)
+        except AuditLogUnavailableError:
+            last = run.last_record
+            self._account(last if last and last.batch_number == number else None, started, timer)
+            raise
+        self._account(record, started, timer)
+        return record
+
+    def _account(self, record: BatchRecord | None, started: float, timer: PhaseTimer) -> None:
+        took = self._clock.monotonic() - started
+        if record is None:
+            timer.add(Phase.STATE, took)
+            return
+        timer.include(record.phases)
+        timer.add(Phase.STATE, took - (record.duration_seconds or 0.0))
 
     def _next(
         self, run: PurgeRun, limit: int, up_to: PartitionLimit | None
@@ -185,7 +244,7 @@ class RunUntilStopped:
         schedule = self._settings.schedule
         return schedule.outlook(moment) if schedule is not None else None
 
-    def _finish(self, started: RunRecord, run: PurgeRun) -> None:
+    def _finish(self, started: RunRecord, run: PurgeRun, timer: PhaseTimer) -> RunRecord:
         """If the end cannot be recorded, the next run of the target records it as abandoned."""
         now = self._clock.now()
         self._count_retries(run)
@@ -195,7 +254,10 @@ class RunUntilStopped:
             stop=run.stop,
             batches=run.batches_done,
             retries=run.retries,
+            purged=run.purged,
+            timing=RunTiming.of(timer.elapsed, timer.times),
             window_outlook=self._outlook(now),
         )
         with contextlib.suppress(AuditLogUnavailableError):
             self._audit.finish_run(finished)
+        return finished

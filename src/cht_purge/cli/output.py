@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Protocol, TextIO
 
-from cht_purge.adapters.audit_codec import encode
+from cht_purge.adapters.audit_codec import encode, encode_phases
 from cht_purge.application.use_cases.check_health import HealthReport
 from cht_purge.application.use_cases.run_until_stopped import RunReport
 from cht_purge.application.use_cases.verify_purged import VerificationReport
@@ -132,8 +132,7 @@ class JsonOutput:
         )
 
     def stopped(self, report: RunReport, end: RunEnd, exit_code: int) -> None:
-        stop = report.stop
-        preflight = report.preflight
+        stop, preflight, timing = report.stop, report.preflight, report.timing
         self._emit(
             self._out,
             "ERROR" if end is RunEnd.ALARM else "NOTICE",
@@ -144,8 +143,15 @@ class JsonOutput:
             end=end.value,
             stop_reason=stop.reason.value if stop else None,
             stop_detail=stop.detail if stop else None,
-            batches=len(report.records),
-            purged=sum(len(r.purged) for r in report.records),
+            batches=report.batches,
+            purged=report.purged,
+            started_at=report.started_at.isoformat() if report.started_at else None,
+            finished_at=report.finished_at.isoformat() if report.finished_at else None,
+            wall_seconds=timing.wall_seconds if timing else None,
+            phases=encode_phases(timing.phases) if timing else None,
+            documents_per_hour=timing.per_hour(report.purged) if timing else None,
+            batches_per_hour=timing.per_hour(report.batches) if timing else None,
+            records_error=report.records_error,
             preflight_stops=[
                 {"reason": s.reason.value, "detail": s.detail}
                 for s in (preflight.stops if preflight else ())

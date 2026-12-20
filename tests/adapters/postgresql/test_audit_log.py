@@ -16,7 +16,7 @@ from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WindowSpan
 from cht_purge.domain.stop import Stop, StopReason
 from cht_purge.domain.targets import Target
-from tests.adapters.test_jsonl_audit import T0, full_record
+from tests.adapters.test_jsonl_audit import RUN_TIMING, T0, full_record
 from tests.postgresql import load_csv
 
 LIST = "old-reports"
@@ -55,6 +55,8 @@ def test_runs_round_trip(audit: PostgresAuditLog) -> None:
         stop=Stop(StopReason.NODE_MISSING, "n2"),
         batches=0,
         retries=2,
+        purged=0,
+        timing=RUN_TIMING,
     )
     audit.finish_run(finished)
     assert audit.last_run() == finished
@@ -84,7 +86,9 @@ def test_batch_details_are_queryable(audit: PostgresAuditLog, database: Database
     audit.append(full_record(1))
     batch = database.connection.execute(
         "SELECT requested, purged, discarded, purge_status, purge_latency_ms, fetch_seconds,"
-        " update_seq_before, purge_seq_after, stop_reason, alert, window_name, retries FROM batch"
+        " update_seq_before, purge_seq_after, stop_reason, alert, window_name, retries,"
+        " duration_seconds, catch_up_seconds, health_seconds, state_seconds, other_seconds"
+        " FROM batch"
     ).fetchone()
     assert batch == (
         3,
@@ -99,6 +103,11 @@ def test_batch_details_are_queryable(audit: PostgresAuditLog, database: Database
         False,
         "weekday nights",
         1,
+        60.0,
+        10.5,
+        0.8,
+        0.3,
+        47.11,
     )
     catch_up = database.connection.execute(
         "SELECT index_label, seconds, caught_up FROM batch_index_catch_up ORDER BY index_label"
@@ -174,3 +183,23 @@ def test_the_window_outlook_is_kept_at_start_and_finish(audit: PostgresAuditLog)
     )
     audit.finish_run(finished)
     assert audit.last_run() == finished
+
+
+def test_run_times_are_queryable(audit: PostgresAuditLog, database: Database) -> None:
+    run = started()
+    audit.start_run(run)
+    audit.finish_run(
+        dataclasses.replace(
+            run,
+            finished_at=T0.replace(minute=5),
+            stop=Stop(StopReason.MAX_BATCHES_REACHED, "1 batch(es) done"),
+            batches=12,
+            purged=1200,
+            timing=RUN_TIMING,
+        )
+    )
+    (row,) = database.connection.execute(
+        "SELECT wall_seconds, catch_up_seconds, pause_seconds, other_seconds,"
+        " documents_per_hour, batches_per_hour FROM report_runs"
+    ).fetchall()
+    assert row == (300.0, 95.0, 40.0, 145.0, 14400.0, 144.0)

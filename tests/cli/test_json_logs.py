@@ -101,3 +101,17 @@ def test_each_retry_is_one_warning_event_and_the_stop_counts_them(cli: Cli) -> N
     )
     (stop,) = of_kind(cli, "run_stopped")
     assert stop["retries"] == 1
+
+
+def test_the_stop_event_carries_the_times(cli: Cli) -> None:
+    assert cli("run", *EXECUTE, "--max-batches", "2", "--log-format", "json") == EXIT_OK
+    (stop,) = of_kind(cli, "run_stopped")
+    assert stop["started_at"] == "2026-03-01T09:00:00+00:00"
+    assert stop["finished_at"] == "2026-03-01T09:00:30+00:00"
+    assert stop["wall_seconds"] == 30.0
+    assert stop["phases"]["pause"] == 30.0
+    assert sum(stop["phases"].values()) == 30.0
+    assert stop["documents_per_hour"] == 240.0
+    assert stop["batches_per_hour"] == 240.0
+    (batch, _) = of_kind(cli, "batch")
+    assert batch["batch"]["duration_seconds"] == 0.0
