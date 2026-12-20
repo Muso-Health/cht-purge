@@ -12,6 +12,7 @@ class StopReason(StrEnum):
     WINDOW_CLOSED = "window_closed"
     MAX_DURATION_REACHED = "max_duration_reached"
     INTERRUPTED = "interrupted"
+    PARTITION_LIMIT_REACHED = "partition_limit_reached"
     PURGE_FAILED = "purge_failed"
     PARTIAL_PURGE = "partial_purge"
     INDEX_CATCH_UP_TIMEOUT = "index_catch_up_timeout"
@@ -50,6 +51,7 @@ _NORMAL = frozenset(
         StopReason.WINDOW_CLOSED,
         StopReason.MAX_DURATION_REACHED,
         StopReason.INTERRUPTED,
+        StopReason.PARTITION_LIMIT_REACHED,
     }
 )
 

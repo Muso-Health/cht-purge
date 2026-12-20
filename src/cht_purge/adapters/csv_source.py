@@ -1,7 +1,8 @@
 """Candidates from a CSV file, read lazily so that lists of tens of millions of ids fit in memory.
 
-One record per line. Rows of a partition must be contiguous; partitions keep file order.
-The file holds no state: what is pending follows from the executed batches in the audit log.
+One record per line. Rows of a partition must be contiguous; partitions are handed out in
+partition order, the text order of their keys. The file holds no state: what is pending follows
+from the executed batches in the audit log.
 """
 
 from __future__ import annotations
@@ -69,7 +70,7 @@ class CsvCandidateSource:
         return self._fingerprint
 
     def sizes(self) -> dict[str, int]:
-        return {p.key: p.size for p in self._index.values()}
+        return {key: self._index[key].size for key in sorted(self._index)}
 
     def next_pending(
         self, target: Target, after: CandidateCursor | None, limit: int
@@ -79,7 +80,7 @@ class CsvCandidateSource:
             raise ValueError("a CSV candidate source cannot process a target with a prerequisite")
         if after is None or self._run_checkpoint is None:
             self._run_checkpoint = Checkpoint.from_records(self._records())
-        keys = list(self._index)
+        keys = sorted(self._index)
         first = keys.index(after.partition) if after else 0
         for position in range(first, len(keys)):
             key = keys[position]

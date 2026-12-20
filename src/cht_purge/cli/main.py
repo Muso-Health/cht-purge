@@ -27,6 +27,7 @@ from cht_purge.application.ports import (
 )
 from cht_purge.application.use_cases.import_candidates import ImportRequest
 from cht_purge.domain.candidate_files import ImportResult, MalformedCandidateError
+from cht_purge.domain.candidates import PartitionLimit
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WhenClosed
 from cht_purge.domain.stop import RunEnd, run_end
@@ -130,9 +131,10 @@ def _parser() -> argparse.ArgumentParser:
         help="rows the source should hold in all, already loaded files included; "
         "a mismatch exits with an error",
     )
-    commands.add_parser(
+    plan = commands.add_parser(
         "plan", parents=[common], help="show progress and the next batch (no CHT access)"
     )
+    _partition_limit_option(plan)
     commands.add_parser("health", parents=[common], help="read-only health snapshot")
     commands.add_parser(
         "status", parents=[common], help="progress, rate, window and last alerts (no CHT access)"
@@ -155,8 +157,26 @@ def _parser() -> argparse.ArgumentParser:
         help="outside operating windows: stop (default, for an external scheduler) "
         "or wait for the next window",
     )
+    _partition_limit_option(run)
     _verify_parser(commands, common)
     return parser
+
+
+def _partition_limit_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--up-to-partition",
+        metavar="PARTITION",
+        help="only partitions up to and including this one, in partition order",
+    )
+
+
+def _partition_limit(args: argparse.Namespace) -> PartitionLimit | None:
+    if args.up_to_partition is None:
+        return None
+    try:
+        return PartitionLimit(args.up_to_partition)
+    except ValueError as error:
+        raise ConfigError(f"--up-to-partition: {error}") from None
 
 
 def _verify_parser(commands: Any, common: argparse.ArgumentParser) -> None:
@@ -332,9 +352,10 @@ def _import_candidates(context: _Context) -> int:
 def _plan(context: _Context) -> int:
     config, clock = context.config, context.clock
     with composition.bookkeeping(config, context.environ) as books:
-        preview = composition.plan_run(config, books, clock).preview()
+        up_to = _partition_limit(context.args)
+        preview = composition.plan_run(config, books, clock).preview(up_to)
         status = composition.report_status(config, books, clock).execute()
-    for line in render.preview(preview, status):
+    for line in render.preview(preview, status, up_to):
         context.say(line)
     return EXIT_OK
 
@@ -374,8 +395,11 @@ def _mode(args: argparse.Namespace, config: Config) -> RunMode:
 def _run(context: _Context) -> int:
     args, config, say = context.args, context.config, context.say
     mode = _mode(args, config)
+    up_to = _partition_limit(args)
     read_credentials(config.instance, context.environ)
     say(render.mode_banner(mode, args.max_batches))
+    if up_to is not None:
+        say(f"only partitions up to {up_to.last}")
     with (
         composition.bookkeeping(config, context.environ, register=True) as books,
         composition.remote(config, context.environ, context.transport) as ports,
@@ -387,6 +411,7 @@ def _run(context: _Context) -> int:
             on_batch=context.output.batch,
             when_closed=WhenClosed(args.when_closed),
             on_wait=lambda moment: say(render.waiting_line(moment)),
+            up_to=up_to,
         )
     end = run_end(report.stop)
     code = _EXIT_OF_END[end]

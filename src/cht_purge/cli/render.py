@@ -15,6 +15,7 @@ from cht_purge.application.use_cases import (
 )
 from cht_purge.domain.audit import BatchRecord
 from cht_purge.domain.candidate_files import FileImport, ImportResult, ImportSummary
+from cht_purge.domain.candidates import PartitionLimit
 from cht_purge.domain.health import HealthSnapshot
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.schedule import WindowState
@@ -281,9 +282,17 @@ def last_verification(verification: VerificationPass | None) -> list[str]:
     ]
 
 
-def preview(report: Preview, status: StatusReport) -> list[str]:
+def preview(
+    report: Preview, status: StatusReport, up_to: PartitionLimit | None = None
+) -> list[str]:
     lines = [f"{p.key}: {p.done}/{p.total} done" for p in status.summary.partitions]
     candidates = report.candidates
+    if report.beyond_limit is not None and up_to is not None:
+        lines.append(
+            f"nothing left to purge up to partition {up_to.last}: "
+            f"the next pending candidate is in partition {report.beyond_limit}"
+        )
+        return lines
     if candidates is None:
         lines.append("nothing left to purge")
         return lines

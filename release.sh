@@ -19,6 +19,8 @@
 # the command; default .venv/bin/cht-purge, then cht-purge on PATH).
 # A target configuration may hold several targets: JOB_TARGET then names the one the job's
 # own arguments (and so the schedule) run, and the smoke check covers every target.
+# UP_TO_PARTITION limits the job's runs to partitions up to and including that one. A
+# configuration-only release also refreshes the job's arguments from these constants.
 # IMAGE_TAG overrides the image tag (default: the current commit, which must be clean).
 set -euo pipefail
 
@@ -27,7 +29,7 @@ CONFIG_MOUNT=/config/target.yaml
 MAX_TASK_TIMEOUT_SECONDS=$((168 * 3600))
 
 DIGEST='sha256:[0-9a-f]{64}'
-OPTIONAL=(CONFIRM_HOST JOB_TARGET)
+OPTIONAL=(CONFIRM_HOST JOB_TARGET UP_TO_PARTITION)
 
 REQUIRED=(
   PRODUCTION PROJECT_ID REGION
@@ -86,6 +88,8 @@ check_constants() {
     fail "WHEN_CLOSED must be stop or wait, not '$WHEN_CLOSED'"
   [[ "$MAX_BATCHES" == unlimited || "$MAX_BATCHES" =~ ^[1-9][0-9]*$ ]] ||
     fail "MAX_BATCHES must be a positive number or unlimited, not '$MAX_BATCHES'"
+  [[ "${UP_TO_PARTITION:-}" != *,* ]] ||
+    fail "UP_TO_PARTITION must not contain a comma, not '$UP_TO_PARTITION'"
   for key in COUCH_USERNAME_ENV COUCH_PASSWORD_ENV DATABASE_URL_ENV DATABASE_PASSWORD_ENV; do
     [[ "${!key}" =~ ^[A-Z_][A-Z0-9_]*$ ]] || fail "$key must be an environment variable name"
   done
@@ -126,6 +130,7 @@ job_args() {
   local args="run,--config,$CONFIG_MOUNT,--log-format,json"
   args+=",--max-batches,$MAX_BATCHES,--when-closed,$WHEN_CLOSED"
   [[ -n "${JOB_TARGET:-}" ]] && args+=",--target,$JOB_TARGET"
+  [[ -n "${UP_TO_PARTITION:-}" ]] && args+=",--up-to-partition,$UP_TO_PARTITION"
   [[ "$PURGE_MODE" == execute ]] && args+=",--execute,--confirm-host,$CONFIRM_HOST"
   echo "$args"
 }
@@ -300,7 +305,8 @@ config_only() {
   upload_config
   step "pointing job $JOB_NAME at configuration version $CONFIG_VERSION"
   gcloud run jobs update "$JOB_NAME" --project "$PROJECT_ID" --region "$REGION" \
-    --update-secrets "$CONFIG_MOUNT=$TARGET_CONFIG_SECRET:$CONFIG_VERSION"
+    --update-secrets "$CONFIG_MOUNT=$TARGET_CONFIG_SECRET:$CONFIG_VERSION" \
+    --args="$(job_args)"
   smoke_check
   step "published configuration version $CONFIG_VERSION to job $JOB_NAME"
   record_release config "$running"

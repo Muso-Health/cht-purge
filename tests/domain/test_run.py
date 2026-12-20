@@ -1,7 +1,12 @@
 import pytest
 
 from cht_purge.domain.batch import BatchSize
-from cht_purge.domain.candidates import Candidate, CandidateCursor, CandidateSlice
+from cht_purge.domain.candidates import (
+    Candidate,
+    CandidateCursor,
+    CandidateSlice,
+    PartitionLimit,
+)
 from cht_purge.domain.identifiers import CandidateId
 from cht_purge.domain.pace import Pace
 from cht_purge.domain.run import (
@@ -143,6 +148,7 @@ class TestPurgeRun:
             StopReason.WINDOW_CLOSED,
             StopReason.MAX_DURATION_REACHED,
             StopReason.INTERRUPTED,
+            StopReason.PARTITION_LIMIT_REACHED,
         }
         for reason in StopReason:
             assert reason.is_alert is (reason not in normal)
@@ -173,6 +179,7 @@ class TestRunEnd:
             StopReason.WINDOW_CLOSED,
             StopReason.MAX_DURATION_REACHED,
             StopReason.INTERRUPTED,
+            StopReason.PARTITION_LIMIT_REACHED,
         ],
     )
     def test_other_normal_reasons_are_clean_stops(self, reason: StopReason) -> None:
@@ -185,3 +192,19 @@ class TestRunEnd:
 
     def test_a_run_without_a_stop_is_a_clean_stop(self) -> None:
         assert run_end(None) is RunEnd.STOPPED
+
+
+class TestPartitionLimit:
+    def test_admits_partitions_up_to_and_including_the_last(self) -> None:
+        limit = PartitionLimit("2016")
+        assert limit.admits("2015")
+        assert limit.admits("2016")
+        assert not limit.admits("2017")
+
+    def test_follows_the_partition_order(self) -> None:
+        assert PartitionLimit("2016").admits("2015-12")
+        assert not PartitionLimit("2016").admits("2016-01")
+
+    def test_must_name_a_partition(self) -> None:
+        with pytest.raises(ValueError, match="partition"):
+            PartitionLimit(" ")

@@ -183,7 +183,7 @@ class InMemoryCandidateSource:
         self, partitions: Mapping[str, Sequence[str]], fingerprint: str = "memory"
     ) -> None:
         self._partitions = {key: [CandidateId(c) for c in ids] for key, ids in partitions.items()}
-        self._order = list(self._partitions)
+        self._order = sorted(self._partitions)
         self.fingerprint_value = fingerprint
         self.outcomes: dict[str, dict[CandidateId, Outcome]] = {}
         self.error: UnexpectedResponseError | None = None

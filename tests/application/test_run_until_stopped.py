@@ -8,6 +8,7 @@ from cht_purge.application.ports import AuditLogUnavailableError, UnexpectedResp
 from cht_purge.application.settings import PurgeSettings
 from cht_purge.domain.audit import RunRecord
 from cht_purge.domain.batch import BatchSize, DiscardKind, PurgeStatus
+from cht_purge.domain.candidates import PartitionLimit
 from cht_purge.domain.health import ProbeSample
 from cht_purge.domain.identifiers import CandidateId, DocumentId, Revision
 from cht_purge.domain.outcomes import OutcomeStatus
@@ -146,6 +147,42 @@ class TestExecute:
         world.runner().execute(RunMode.EXECUTE, max_batches=1)
         assert held == [True]
         assert not world.audit.locked
+
+
+class TestPartitionLimit:
+    def test_runs_no_batch_beyond_the_limit(self) -> None:
+        world = World(config=settings(pace=Pace(BatchSize(100), 30.0, 1)))
+        report = world.runner().execute(
+            RunMode.EXECUTE, max_batches=None, up_to=PartitionLimit("2019")
+        )
+        assert world.store.fetch_calls == [["a", "b", "c"]]
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.PARTITION_LIMIT_REACHED
+        assert "2019" in report.stop.detail
+        assert "2020" in report.stop.detail
+        assert world.source.status("document", "d") is OutcomeStatus.PENDING
+
+    def test_nothing_left_within_the_limit_purges_nothing(self) -> None:
+        world = World()
+        world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        report = world.runner().execute(
+            RunMode.EXECUTE, max_batches=None, up_to=PartitionLimit("2018")
+        )
+        assert report.records == ()
+        assert report.preflight is None
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.PARTITION_LIMIT_REACHED
+        last_run = world.audit.last_run()
+        assert last_run is not None
+        assert last_run.stop == report.stop
+
+    def test_nothing_left_at_all_is_still_exhausted(self) -> None:
+        world = World(partitions={"2016": []})
+        report = world.runner().execute(
+            RunMode.EXECUTE, max_batches=1, up_to=PartitionLimit("2016")
+        )
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.CANDIDATES_EXHAUSTED
 
 
 class TestStopConditions:

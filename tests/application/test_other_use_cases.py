@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 from cht_purge.application.ports import UnexpectedResponseError
 from cht_purge.application.use_cases import ReportStatus
 from cht_purge.domain.batch import BatchSize
+from cht_purge.domain.candidates import PartitionLimit
 from cht_purge.domain.health import ProbeSample
 from cht_purge.domain.pace import Pace
 from cht_purge.domain.run import RunMode
@@ -38,6 +39,14 @@ class TestPlanRun:
     def test_preview_when_nothing_is_left(self) -> None:
         world = World(partitions={"p": []})
         assert world.plan().preview().candidates is None
+
+    def test_preview_within_a_partition_limit(self) -> None:
+        world = World()
+        assert world.plan().preview(PartitionLimit("2020")).candidates is not None
+        world.runner().execute(RunMode.EXECUTE, max_batches=2)
+        preview = world.plan().preview(PartitionLimit("2019"))
+        assert preview.candidates is None
+        assert preview.beyond_limit == "2020"
 
 
 class TestCheckHealth:

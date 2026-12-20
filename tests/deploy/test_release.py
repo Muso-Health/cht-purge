@@ -684,3 +684,36 @@ class TestSeveralTargets:
         release.write(constants(JOB_TARGET="document"))
         assert release("test").returncode == 0
         assert deploy_args(release)[-2:] == ["--target", "document"]
+
+
+class TestPartitionLimit:
+    def test_the_job_is_limited_to_partitions_up_to_the_constant(self, release: Release) -> None:
+        release.write(constants(UP_TO_PARTITION="2016"))
+        assert release("test").returncode == 0
+        args = deploy_args(release)
+        assert args[args.index("--up-to-partition") + 1] == "2016"
+
+    def test_no_limit_when_the_constant_is_empty(self, release: Release) -> None:
+        release.write(constants())
+        assert release("test").returncode == 0
+        assert "--up-to-partition" not in deploy_args(release)
+
+    def test_a_configuration_update_refreshes_the_job_arguments(self, release: Release) -> None:
+        release.write(constants(UP_TO_PARTITION="2017"))
+        result = release("test", "--config-only")
+        assert result.returncode == 0, result.stderr
+        args = flag(release.call("run", "jobs", "update"), "--args").split(",")
+        assert args[:2] == ["run", "--config"]
+        assert args[args.index("--up-to-partition") + 1] == "2017"
+
+    def test_a_limit_with_a_comma_is_refused(self, release: Release) -> None:
+        release.write(constants(UP_TO_PARTITION="2016,2017"))
+        result = release("test")
+        assert result.returncode != 0
+        assert "UP_TO_PARTITION" in result.stderr
+        assert release.calls() == []
+
+    @pytest.mark.parametrize("example", ["example.env", "example-production.env"])
+    def test_the_examples_ship_without_a_limit(self, example: str) -> None:
+        text = (ROOT / "config" / example).read_text(encoding="utf-8")
+        assert "\nUP_TO_PARTITION=\n" in text

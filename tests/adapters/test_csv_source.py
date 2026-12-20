@@ -24,8 +24,18 @@ def source(path: Path, **options: object) -> CsvCandidateSource:
 
 
 class TestPartitions:
-    def test_partitions_in_file_order_with_sizes(self, tmp_path: Path) -> None:
+    def test_partitions_with_sizes(self, tmp_path: Path) -> None:
         assert source(write(tmp_path, ROWS)).sizes() == {"2019": 7, "2020": 2}
+
+    def test_partitions_are_handed_out_in_partition_order(self, tmp_path: Path) -> None:
+        src = source(write(tmp_path, "uuid,period\nb,2020\na,2019\n"))
+        first = src.next_pending(DOCUMENT, None, 5)
+        assert first is not None
+        assert (first.partition, first.ids) == ("2019", ("a",))
+        second = src.next_pending(DOCUMENT, first.cursor, 5)
+        assert second is not None
+        assert second.partition == "2020"
+        assert src.next_pending(DOCUMENT, second.cursor, 5) is None
 
     def test_without_partition_column_everything_is_one_partition(self, tmp_path: Path) -> None:
         src = CsvCandidateSource(write(tmp_path, ROWS), id_column="uuid", partition_column=None)

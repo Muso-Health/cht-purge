@@ -5,16 +5,20 @@ from dataclasses import dataclass
 
 from cht_purge.application.ports import AuditLog, CandidateSource, Clock
 from cht_purge.application.settings import PurgeSettings
-from cht_purge.domain.candidates import CandidateSlice
+from cht_purge.domain.candidates import CandidateSlice, PartitionLimit
 from cht_purge.domain.identifiers import DocumentId
 from cht_purge.domain.run import PurgeRun, RunMode
 
 
 @dataclass(frozen=True)
 class Preview:
+    """``beyond_limit``: the partition of the next pending candidate when it lies beyond the
+    partition limit, so no batch would start."""
+
     batch_number: int
     candidates: CandidateSlice | None
     document_ids: tuple[DocumentId, ...]
+    beyond_limit: str | None = None
 
 
 class PlanRun:
@@ -41,12 +45,14 @@ class PlanRun:
             source_fingerprint=self._source.fingerprint(),
         )
 
-    def preview(self) -> Preview:
+    def preview(self, up_to: PartitionLimit | None = None) -> Preview:
         run = self.execute(RunMode.DRY_RUN, max_batches=1)
         target = self._settings.target
         candidates = self._source.next_pending(target, None, self._settings.pace.batch_size.value)
         if candidates is None:
             return Preview(run.next_batch_number, None, ())
+        if up_to is not None and not up_to.admits(candidates.partition):
+            return Preview(run.next_batch_number, None, (), candidates.partition)
         template = target.document_id_template
         return Preview(
             run.next_batch_number,

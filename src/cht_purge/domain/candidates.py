@@ -46,3 +46,18 @@ class CandidateSlice:
     @property
     def ids(self) -> tuple[CandidateId, ...]:
         return tuple(c.id for c in self.candidates)
+
+
+@dataclass(frozen=True)
+class PartitionLimit:
+    """Partitions up to and including ``last``, in partition order (the text order of their
+    keys)."""
+
+    last: str
+
+    def __post_init__(self) -> None:
+        if not self.last.strip():
+            raise ValueError("a partition limit must name a partition")
+
+    def admits(self, partition: str) -> bool:
+        return partition <= self.last

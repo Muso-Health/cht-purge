@@ -16,7 +16,7 @@ from cht_purge.application.ports import (
 )
 from cht_purge.application.settings import PurgeSettings
 from cht_purge.domain.audit import BatchRecord, RunRecord
-from cht_purge.domain.candidates import CandidateSlice
+from cht_purge.domain.candidates import CandidateSlice, PartitionLimit
 from cht_purge.domain.run import CandidateSourceChangedError, PurgeRun, RunMode
 from cht_purge.domain.schedule import WaitUntil, WhenClosed, WindowSpan, gate
 from cht_purge.domain.stop import Stop, StopReason
@@ -29,6 +29,7 @@ from .plan_run import PlanRun
 @dataclass(frozen=True)
 class _Hooks:
     when_closed: WhenClosed
+    up_to: PartitionLimit | None
     on_batch: Callable[[BatchRecord], None] | None
     on_wait: Callable[[datetime], None] | None
 
@@ -45,7 +46,8 @@ class RunReport:
 
 class RunUntilStopped:
     """Hold the target, then run batches inside operating windows, with a health check before the
-    first batch and after every wait, and a pause between batches, until a stop."""
+    first batch and after every wait, and a pause between batches, until a stop. With a partition
+    limit, no batch starts in a partition beyond it."""
 
     def __init__(
         self,
@@ -73,6 +75,7 @@ class RunUntilStopped:
         *,
         when_closed: WhenClosed = WhenClosed.STOP,
         on_wait: Callable[[datetime], None] | None = None,
+        up_to: PartitionLimit | None = None,
     ) -> RunReport:
         with self._audit.exclusive():
             abandoned = self._audit.abandon_unfinished(self._clock.now())
@@ -95,7 +98,7 @@ class RunUntilStopped:
             records: list[BatchRecord] = []
             preflight: HealthReport | None = None
             try:
-                preflight = self._loop(run, records, _Hooks(when_closed, on_batch, on_wait))
+                preflight = self._loop(run, records, _Hooks(when_closed, up_to, on_batch, on_wait))
             except AuditLogUnavailableError as error:
                 run.halt(Stop(StopReason.RECORDS_UNAVAILABLE, str(error)))
             except KeyboardInterrupt:
@@ -131,7 +134,7 @@ class RunUntilStopped:
                 sleep_until(self._clock, decision.moment)
                 preflight = None
                 continue
-            candidates = self._next(run, decision.pace.batch_size.value)
+            candidates = self._next(run, decision.pace.batch_size.value, hooks.up_to)
             if candidates is None:
                 break
             if preflight is None:
@@ -147,7 +150,9 @@ class RunUntilStopped:
                 self._clock.sleep(decision.pace.pause_seconds)
         return last_preflight
 
-    def _next(self, run: PurgeRun, limit: int) -> CandidateSlice | None:
+    def _next(
+        self, run: PurgeRun, limit: int, up_to: PartitionLimit | None
+    ) -> CandidateSlice | None:
         try:
             candidates = self._source.next_pending(self._settings.target, run.cursor, limit)
         except UnexpectedResponseError as error:
@@ -155,6 +160,13 @@ class RunUntilStopped:
             return None
         if candidates is None:
             run.halt(Stop(StopReason.CANDIDATES_EXHAUSTED, "no pending candidate left"))
+        elif up_to is not None and not up_to.admits(candidates.partition):
+            detail = (
+                f"nothing pending up to partition {up_to.last}; "
+                f"the next pending candidate is in partition {candidates.partition}"
+            )
+            run.halt(Stop(StopReason.PARTITION_LIMIT_REACHED, detail))
+            return None
         return candidates
 
     def _outlook(self, moment: datetime) -> WindowSpan | None:

@@ -165,6 +165,22 @@ class TestRun:
         assert "no batch limit" in cli.output
         assert cli.runs()[-1]["stop"]["reason"] == "candidates_exhausted"
 
+    def test_a_partition_limit_keeps_the_run_within_it(self, cli: Cli) -> None:
+        args = ("run", "--execute", "--confirm-host", "cht.example.org")
+        assert cli(*args, "--max-batches", "unlimited", "--up-to-partition", "2019") == EXIT_OK
+        assert set(cli.couch.documents) == {"c", "d"}
+        assert cli.runs()[-1]["stop"]["reason"] == "partition_limit_reached"
+        assert "up to partition 2019" in cli.output
+
+    def test_plan_within_a_partition_limit(self, cli: Cli) -> None:
+        assert cli("plan", "--up-to-partition", "2018") == EXIT_OK
+        assert "nothing left to purge up to partition 2018" in cli.output
+        assert "next pending candidate is in partition 2019" in cli.output
+
+    def test_an_empty_partition_limit_is_refused(self, cli: Cli) -> None:
+        assert cli("run", "--up-to-partition", " ") == EXIT_ERROR
+        assert "partition" in cli.output
+
     def test_bad_batch_limit_is_refused(self, cli: Cli) -> None:
         with pytest.raises(SystemExit):
             cli("run", "--max-batches", "lots")
