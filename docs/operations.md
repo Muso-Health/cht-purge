@@ -494,17 +494,17 @@ compaction:
   with `application_slow`, as any other load would.
 - `wait`: start no batch while one runs. Before each batch the run reads
   `_active_tasks`; while a compaction of that kind runs on the target database
-  it waits, logs one `compaction_wait` event, reads the tasks again every
-  `poll_interval_seconds`, then checks health again before the next batch. The
+  it logs one `compaction_wait` event, waits, and reads the tasks again every
+  `poll_interval_seconds`. When the wait ends it logs one
+  `compaction_wait_ended` event and checks health before the next batch. The
   wait ends after `clear_readings` readings in a row without such a compaction
   (3 by default), so no batch slips in between two shards. If the tasks cannot
   be read for now (connection error, timeout or HTTP 5xx after every retry),
   the compaction counts as still running; any other bad answer stops the run
   with `unexpected_response`. A batch already started always completes. A wait
-  longer than
-  `max_wait_seconds` stops the run with `compaction_wait_exceeded`, a normal
-  end (exit code `0`, run end `stopped`); a window that closes or the run's
-  maximum duration end a wait the usual way. Time spent waiting counts as
+  longer than `max_wait_seconds` stops the run with `compaction_wait_exceeded`,
+  a normal end (exit code `0`, run end `stopped`); a window that closes or the
+  run's maximum duration end a wait the usual way. Time spent waiting counts as
   *waiting* in the run's times.
 
 Compactions of other databases, for example `medic-sentinel` while purging
@@ -825,7 +825,10 @@ gcloud run jobs execute cht-purge-example --region $R --project $P --wait \
 The job logs one JSON event per line, which Cloud Logging reads as structured
 entries: a `batch` event per batch (with the full batch record, its pace and the
 running tasks of its health snapshot), a `compaction_wait` event when a run
-starts waiting for a compaction, and a `run_stopped` event per run (end, stop
+starts waiting for a compaction, a `compaction_wait_ended` event when that wait
+ends (`outcome`: `resumed`, `exceeded`, or `cut_short` by the run's deadline, a
+closing window, a refused answer or the operator; `waited_seconds`; `readings`
+of the running tasks), and a `run_stopped` event per run (end, stop
 reason, batches, purged, paces used, compactions seen, sizes at the start and
 end, exit code).
 

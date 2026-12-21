@@ -14,7 +14,13 @@ from cht_purge.application.settings import PurgeSettings
 from cht_purge.domain.audit import BatchRecord, RunRecord
 from cht_purge.domain.batch import BatchSize, DiscardKind, PurgeLimits, PurgeRequest, PurgeStatus
 from cht_purge.domain.candidates import PartitionLimit
-from cht_purge.domain.compaction import CompactionAction, CompactionPolicy, CompactionRule
+from cht_purge.domain.compaction import (
+    CompactionAction,
+    CompactionPolicy,
+    CompactionRule,
+    CompactionWaitEnd,
+    WaitOutcome,
+)
 from cht_purge.domain.health import ActiveTask, ClusterHealth, CompactionKind, ProbeSample
 from cht_purge.domain.identifiers import CandidateId, DocumentId, Revision
 from cht_purge.domain.indexes import IndexState, PollSchedule, WatchedIndex
@@ -1082,6 +1088,50 @@ class TestCompactions:
         seen: list[tuple[ActiveTask, ...]] = []
         world.runner().execute(RunMode.EXECUTE, max_batches=1, on_compaction=seen.append)
         assert seen == [(compacting_view(),)]
+
+    @staticmethod
+    def ends(world: World) -> list[CompactionWaitEnd]:
+        starts: list[tuple[ActiveTask, ...]] = []
+        ends: list[CompactionWaitEnd] = []
+        world.runner().execute(
+            RunMode.EXECUTE,
+            max_batches=1,
+            on_compaction=starts.append,
+            on_compaction_end=ends.append,
+        )
+        assert len(starts) == len(ends)
+        return ends
+
+    def test_a_wait_that_lets_the_batch_go_reports_its_end(self) -> None:
+        world = World(config=waiting_for(index=3600))
+        world.cluster.task_script = [(compacting_view(),), ()]
+        assert self.ends(world) == [CompactionWaitEnd(WaitOutcome.RESUMED, 90, 4)]
+
+    def test_a_wait_that_is_exceeded_reports_its_end(self) -> None:
+        world = World(config=waiting_for(index=60))
+        world.cluster.tasks = (compacting_view(),)
+        assert self.ends(world) == [CompactionWaitEnd(WaitOutcome.EXCEEDED, 60, 3)]
+
+    def test_a_wait_cut_short_by_the_deadline_reports_its_end(self) -> None:
+        world = World(config=dataclasses.replace(waiting_for(index=36_000), max_run_seconds=60))
+        world.cluster.tasks = (compacting_view(),)
+        assert self.ends(world) == [CompactionWaitEnd(WaitOutcome.CUT_SHORT, 60, 3)]
+
+    def test_an_interrupted_wait_reports_its_end(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        world = World(config=waiting_for(index=3600))
+        world.cluster.tasks = (compacting_view(),)
+
+        def interrupt(_: float) -> None:
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(world.clock, "sleep", interrupt)
+        ends: list[CompactionWaitEnd] = []
+        with pytest.raises(KeyboardInterrupt):
+            world.runner().execute(RunMode.EXECUTE, max_batches=1, on_compaction_end=ends.append)
+        assert ends == [CompactionWaitEnd(WaitOutcome.CUT_SHORT, 0, 1)]
+
+    def test_no_wait_reports_no_end(self) -> None:
+        assert self.ends(World(config=waiting_for(index=3600))) == []
 
 
 class TestSpace:

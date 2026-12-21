@@ -132,6 +132,22 @@ class WaitVerdict(StrEnum):
     EXCEEDED = "exceeded"
 
 
+class WaitOutcome(StrEnum):
+    """How a wait ended: the next batch may start, the maximum was exceeded, or something else
+    ended it first (the run's deadline, a closing window, a refused answer, the operator)."""
+
+    RESUMED = "resumed"
+    EXCEEDED = "exceeded"
+    CUT_SHORT = "cut_short"
+
+
+@dataclass(frozen=True)
+class CompactionWaitEnd:
+    outcome: WaitOutcome
+    waited_seconds: float
+    readings: int
+
+
 class CompactionWait:
     """Decides, from successive readings of the running tasks, whether the next batch may start.
 

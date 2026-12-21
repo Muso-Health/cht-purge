@@ -23,6 +23,7 @@ from cht_purge.application.use_cases.run_until_stopped import RunReport
 from cht_purge.application.use_cases.verify_purged import VerificationReport
 from cht_purge.domain.audit import BatchRecord
 from cht_purge.domain.candidate_files import FileImport, ImportResult, ImportSummary
+from cht_purge.domain.compaction import CompactionWaitEnd
 from cht_purge.domain.health import ActiveTask
 from cht_purge.domain.retry import Retry
 from cht_purge.domain.space import space_change
@@ -45,6 +46,8 @@ class Output(Protocol):
     def retry(self, retry: Retry) -> None: ...
 
     def compaction_wait(self, tasks: tuple[ActiveTask, ...]) -> None: ...
+
+    def compaction_wait_ended(self, end: CompactionWaitEnd) -> None: ...
 
     def stopped(self, report: RunReport, end: RunEnd, exit_code: int) -> None: ...
 
@@ -87,6 +90,9 @@ class TextOutput:
 
     def compaction_wait(self, tasks: tuple[ActiveTask, ...]) -> None:
         self.line(render.compaction_wait_line(tasks))
+
+    def compaction_wait_ended(self, end: CompactionWaitEnd) -> None:
+        self.line(render.compaction_wait_end_line(end))
 
     def stopped(self, report: RunReport, end: RunEnd, exit_code: int) -> None:
         for text in render.run_summary(report):
@@ -162,6 +168,17 @@ class JsonOutput:
                 }
                 for t in tasks
             ],
+        )
+
+    def compaction_wait_ended(self, end: CompactionWaitEnd) -> None:
+        self._emit(
+            self._out,
+            "NOTICE",
+            "compaction_wait_ended",
+            render.compaction_wait_end_line(end),
+            outcome=end.outcome.value,
+            waited_seconds=end.waited_seconds,
+            readings=end.readings,
         )
 
     def stopped(self, report: RunReport, end: RunEnd, exit_code: int) -> None:

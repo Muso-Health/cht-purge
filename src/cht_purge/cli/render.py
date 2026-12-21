@@ -17,7 +17,7 @@ from cht_purge.domain.audit import BatchRecord, RunRecord
 from cht_purge.domain.batch import PurgeLimits
 from cht_purge.domain.candidate_files import FileImport, ImportResult, ImportSummary
 from cht_purge.domain.candidates import PartitionLimit
-from cht_purge.domain.compaction import CompactionSighting
+from cht_purge.domain.compaction import CompactionSighting, CompactionWaitEnd, WaitOutcome
 from cht_purge.domain.health import ActiveTask, CompactionKind, HealthSnapshot
 from cht_purge.domain.pace import Pace, PaceOverride
 from cht_purge.domain.retry import Retry
@@ -199,6 +199,20 @@ def compaction_wait_line(tasks: tuple[ActiveTask, ...]) -> str:
     if not tasks:
         return "waiting: the running tasks cannot be read, so a compaction may be running"
     return "waiting for compaction to end: " + "; ".join(t.describe() for t in tasks)
+
+
+_WAIT_OUTCOMES = {
+    WaitOutcome.RESUMED: "ended",
+    WaitOutcome.EXCEEDED: "exceeded its maximum",
+    WaitOutcome.CUT_SHORT: "was cut short",
+}
+
+
+def compaction_wait_end_line(end: CompactionWaitEnd) -> str:
+    return (
+        f"wait for compaction {_WAIT_OUTCOMES[end.outcome]} after {end.waited_seconds:.0f}s, "
+        f"{end.readings} readings"
+    )
 
 
 def compaction_lines(sightings: tuple[CompactionSighting, ...]) -> list[str]:

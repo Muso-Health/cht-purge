@@ -448,6 +448,7 @@ def _run(context: _Context) -> int:
             when_closed=WhenClosed(args.when_closed),
             on_wait=lambda moment: say(render.waiting_line(moment)),
             on_compaction=context.output.compaction_wait,
+            on_compaction_end=context.output.compaction_wait_ended,
             up_to=up_to,
         )
     end = run_end(report.stop)

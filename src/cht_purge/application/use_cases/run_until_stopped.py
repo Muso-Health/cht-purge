@@ -28,6 +28,8 @@ from cht_purge.domain.compaction import (
     CompactionLog,
     CompactionSighting,
     CompactionWait,
+    CompactionWaitEnd,
+    WaitOutcome,
     WaitVerdict,
 )
 from cht_purge.domain.health import ActiveTask, HealthSnapshot
@@ -50,6 +52,7 @@ class _Hooks:
     on_batch: Callable[[BatchRecord], None] | None
     on_wait: Callable[[datetime], None] | None
     on_compaction: Callable[[tuple[ActiveTask, ...]], None] | None
+    on_compaction_end: Callable[[CompactionWaitEnd], None] | None
 
 
 @dataclass(frozen=True)
@@ -123,6 +126,7 @@ class RunUntilStopped:
         on_wait: Callable[[datetime], None] | None = None,
         up_to: PartitionLimit | None = None,
         on_compaction: Callable[[tuple[ActiveTask, ...]], None] | None = None,
+        on_compaction_end: Callable[[CompactionWaitEnd], None] | None = None,
     ) -> RunReport:
         self._compactions = CompactionLog(self._settings.database)
         with self._audit.exclusive():
@@ -157,7 +161,7 @@ class RunUntilStopped:
             records: list[BatchRecord] = []
             preflight: HealthReport | None = None
             records_error: str | None = None
-            hooks = _Hooks(when_closed, up_to, on_batch, on_wait, on_compaction)
+            hooks = _Hooks(when_closed, up_to, on_batch, on_wait, on_compaction, on_compaction_end)
             try:
                 preflight = self._loop(run, records, hooks, timer)
             except AuditLogUnavailableError as error:
@@ -264,41 +268,57 @@ class RunUntilStopped:
         maximum stops the run. Tasks that cannot be read for now count as still blocking; an
         answer that is refused or malformed stops the run.
         """
-        policy = self._settings.compaction
-        wait = CompactionWait(policy, self._settings.database)
-        reported = False
-        while True:
-            tasks: tuple[ActiveTask, ...] | None = None
-            try:
-                with timer.measure(Phase.HEALTH):
-                    tasks = self._cluster.active_tasks()
-            except UnavailableError:
-                pass
-            except UnexpectedResponseError as error:
-                run.halt(Stop(StopReason.UNEXPECTED_RESPONSE, str(error)))
-                return True
-            if tasks is not None:
-                self._compactions.observe(self._clock.now(), tasks)
-            verdict = wait.read(tasks, self._clock.monotonic())
-            if verdict is WaitVerdict.GO:
-                return wait.held
-            if verdict is WaitVerdict.EXCEEDED:
-                run.halt(Stop(StopReason.COMPACTION_WAIT_EXCEEDED, wait.exceeded_detail))
-                return True
-            decision = gate(
-                self._settings.schedule,
-                self._settings.pace,
-                self._clock.now(),
-                deadline,
-                when_closed=hooks.when_closed,
-            )
-            if not isinstance(decision, Proceed):
-                return True
-            if not reported and hooks.on_compaction is not None:
-                hooks.on_compaction(wait.blocking)
-            reported = True
-            with timer.measure(Phase.WAITING):
-                self._clock.sleep(policy.poll_seconds)
+        wait = CompactionWait(self._settings.compaction, self._settings.database)
+        started: float | None = None
+        outcome = WaitOutcome.CUT_SHORT
+        try:
+            while True:
+                verdict = self._read_compactions(run, wait, timer)
+                if verdict is WaitVerdict.GO:
+                    outcome = WaitOutcome.RESUMED
+                    return wait.held
+                if verdict is WaitVerdict.EXCEEDED:
+                    outcome = WaitOutcome.EXCEEDED
+                    run.halt(Stop(StopReason.COMPACTION_WAIT_EXCEEDED, wait.exceeded_detail))
+                if run.stop is not None or not self._window_open(deadline, hooks):
+                    return True
+                if started is None:
+                    started = self._clock.monotonic()
+                    if hooks.on_compaction is not None:
+                        hooks.on_compaction(wait.blocking)
+                with timer.measure(Phase.WAITING):
+                    self._clock.sleep(self._settings.compaction.poll_seconds)
+        finally:
+            if started is not None and hooks.on_compaction_end is not None:
+                waited = self._clock.monotonic() - started
+                hooks.on_compaction_end(CompactionWaitEnd(outcome, waited, wait.readings))
+
+    def _read_compactions(
+        self, run: PurgeRun, wait: CompactionWait, timer: PhaseTimer
+    ) -> WaitVerdict:
+        """One reading of the running tasks; a refused or malformed answer stops the run."""
+        tasks: tuple[ActiveTask, ...] | None = None
+        try:
+            with timer.measure(Phase.HEALTH):
+                tasks = self._cluster.active_tasks()
+        except UnavailableError:
+            pass
+        except UnexpectedResponseError as error:
+            run.halt(Stop(StopReason.UNEXPECTED_RESPONSE, str(error)))
+            return WaitVerdict.HOLD
+        if tasks is not None:
+            self._compactions.observe(self._clock.now(), tasks)
+        return wait.read(tasks, self._clock.monotonic())
+
+    def _window_open(self, deadline: datetime | None, hooks: _Hooks) -> bool:
+        decision = gate(
+            self._settings.schedule,
+            self._settings.pace,
+            self._clock.now(),
+            deadline,
+            when_closed=hooks.when_closed,
+        )
+        return isinstance(decision, Proceed)
 
     def _batch(
         self,

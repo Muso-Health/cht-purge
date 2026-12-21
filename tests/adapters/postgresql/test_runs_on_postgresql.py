@@ -10,7 +10,11 @@ from cht_purge.adapters.postgresql import (
     PostgresAuditLog,
     PostgresCandidateSource,
 )
-from cht_purge.application.ports import AuditLogBusyError, UnexpectedResponseError
+from cht_purge.application.ports import (
+    AuditLogBusyError,
+    UnavailableError,
+    UnexpectedResponseError,
+)
 from cht_purge.application.settings import PurgeSettings
 from cht_purge.application.use_cases import (
     ExecuteNextBatch,
@@ -19,6 +23,8 @@ from cht_purge.application.use_cases import (
     RunReport,
     RunUntilStopped,
 )
+from cht_purge.domain.compaction import CompactionAction, CompactionPolicy, CompactionRule
+from cht_purge.domain.health import ActiveTask
 from cht_purge.domain.run import RunMode
 from cht_purge.domain.stop import StopReason
 from tests.application.world import INFO, World, eligible, ineligible, settings
@@ -83,6 +89,24 @@ def test_runs_until_exhausted_and_reports_progress(database: Database, world: Wo
     assert (p2020.purged, p2020.absent, p2020.pending) == (1, 1, 0)
     assert records.audit.last_run() is not None
     assert records.run(RunMode.EXECUTE, None).records == ()
+
+
+def test_the_views_count_the_wait_for_a_compaction_as_waiting(
+    database: Database, world: World
+) -> None:
+    rule = CompactionRule(CompactionAction.WAIT)
+    config = settings(compaction=CompactionPolicy(index=rule, database=rule, poll_seconds=30))
+    compacting = ActiveTask("database_compaction", "shards/a/medic.1")
+    world.cluster.task_script = [(compacting,), UnavailableError("HTTP 500"), ()]
+    report = Records(database, world, config).run(RunMode.EXECUTE, 1)
+    assert report.batches == 1
+    row = database.connection.execute(
+        "SELECT waiting_seconds, wall_seconds, fetch_seconds + purge_seconds + catch_up_seconds"
+        " + pause_seconds + state_seconds + health_seconds + waiting_seconds + other_seconds"
+        " FROM report_runs WHERE run_id = %s",
+        (report.run_id,),
+    ).fetchone()
+    assert row == (120, 120, 120)
 
 
 def test_dry_run_changes_no_outcome(database: Database, world: World) -> None:

@@ -170,6 +170,32 @@ class TestCompactions:
         assert stop["stop_reason"] == "compaction_wait_exceeded"
         assert stop["end"] == "stopped"
         assert cli.couch.purge_requests() == []
+        (ended,) = of_kind(cli, "compaction_wait_ended")
+        assert list(ended)[:4] == list(wait)[:4] == ["severity", "time", "event", "message"]
+        assert ended["severity"] == "NOTICE"
+        assert ended["message"] == "wait for compaction exceeded its maximum after 60s, 3 readings"
+        assert (ended["outcome"], ended["waited_seconds"], ended["readings"]) == ("exceeded", 60, 3)
+
+    def test_a_wait_through_server_errors_ends_by_resuming(self, cli: Cli) -> None:
+        cli.data["compaction"] = {"index": {"action": "wait"}}
+        cli.data["instance"]["retries"] = {"max_attempts": 2, "first_delay_seconds": 0}
+        cli.couch.failures[("GET", "/_active_tasks")] = [httpx.Response(500)] * 2
+        assert cli("run", *EXECUTE, "--log-format", "json") == EXIT_OK
+        (wait,) = of_kind(cli, "compaction_wait")
+        assert wait["compactions"] == []
+        assert "cannot be read" in wait["message"]
+        (ended,) = of_kind(cli, "compaction_wait_ended")
+        assert (ended["outcome"], ended["waited_seconds"], ended["readings"]) == ("resumed", 90, 4)
+        (stop,) = of_kind(cli, "run_stopped")
+        assert stop["stop_reason"] == "max_batches_reached"
+        assert stop["phases"]["waiting"] == 90
+        assert len(cli.couch.purge_requests()) == 1
+
+    def test_the_end_of_a_wait_is_one_line_of_text(self, cli: Cli) -> None:
+        cli.data["compaction"] = {"index": {"action": "wait", "max_wait_seconds": 60}}
+        cli.couch.active_tasks = [VIEW_COMPACTION]
+        assert cli("run", *EXECUTE) == EXIT_OK
+        assert "wait for compaction exceeded its maximum after 60s, 3 readings" in cli.output
 
 
 class TestSpace:
