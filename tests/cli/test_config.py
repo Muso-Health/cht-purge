@@ -655,6 +655,7 @@ class TestCompactionPolicy:
         data = config_data()
         data["compaction"] = {
             "poll_interval_seconds": 60,
+            "clear_readings": 5,
             "index": {"action": "wait", "max_wait_seconds": 7200},
             "database": {"action": "continue"},
         }
@@ -662,6 +663,7 @@ class TestCompactionPolicy:
             index=CompactionRule(CompactionAction.WAIT, 7200),
             database=CompactionRule(CompactionAction.CONTINUE, 3600),
             poll_seconds=60,
+            clear_readings=5,
         )
 
     def test_applies_to_every_target(self, tmp_path: Path) -> None:
@@ -674,11 +676,13 @@ class TestCompactionPolicy:
         data = config_data()
         data["compaction"] = {
             "poll_interval_seconds": 0,
+            "clear_readings": 0,
             "index": {"action": "pause", "max_wait_seconds": 0},
             "database": {"color": "red"},
         }
         errors = errors_of(tmp_path, data)
         assert "compaction.poll_interval_seconds: must be greater than 0" in errors
+        assert "compaction.clear_readings: must be" in errors
         assert "compaction.index.action: must be one of continue, wait" in errors
         assert "compaction.index.max_wait_seconds: must be greater than 0" in errors
         assert "compaction.database.color: unknown key" in errors

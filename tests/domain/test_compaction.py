@@ -8,6 +8,8 @@ from cht_purge.domain.compaction import (
     CompactionPolicy,
     CompactionRule,
     CompactionSighting,
+    CompactionWait,
+    WaitVerdict,
 )
 from cht_purge.domain.health import ActiveTask, CompactionKind
 
@@ -153,3 +155,87 @@ class TestDescribe:
         assert log.sightings[0].describe() == (
             "database compaction on " + SHARD + ", phase document_copy, 50/1000 (5%)"
         )
+
+
+VIEW_TASK = ActiveTask(
+    type="view_compaction", database="shards/a/medic.1", design_document="_design/x"
+)
+DATABASE_TASK = ActiveTask(type="database_compaction", database="shards/a/medic.1")
+
+
+def wait(index: float = 100, database: float = 1000, clear_readings: int = 3) -> CompactionWait:
+    policy = CompactionPolicy(
+        index=CompactionRule(CompactionAction.WAIT, index),
+        database=CompactionRule(CompactionAction.WAIT, database),
+        clear_readings=clear_readings,
+    )
+    return CompactionWait(policy, "medic")
+
+
+class TestCompactionWait:
+    def test_clear_readings_must_be_positive(self) -> None:
+        with pytest.raises(ValueError, match="clear_readings"):
+            CompactionPolicy(clear_readings=0)
+
+    def test_nothing_running_never_holds(self) -> None:
+        waiting = wait()
+        assert waiting.read((), 0) is WaitVerdict.GO
+        assert not waiting.held
+
+    def test_goes_on_after_consecutive_clear_readings_only(self) -> None:
+        waiting = wait()
+        readings = [(VIEW_TASK,), (), (), (VIEW_TASK,), (), None, (), ()]
+        for at, tasks in enumerate(readings):
+            assert waiting.read(tasks, at) is WaitVerdict.HOLD
+        assert waiting.read((), 9) is WaitVerdict.GO
+        assert waiting.held
+        assert waiting.readings == 9
+
+    def test_one_clear_reading_can_be_enough(self) -> None:
+        waiting = wait(clear_readings=1)
+        waiting.read((VIEW_TASK,), 0)
+        assert waiting.read((), 30) is WaitVerdict.GO
+
+    def test_exceeded_names_the_compaction(self) -> None:
+        waiting = wait()
+        waiting.read((VIEW_TASK,), 0)
+        assert waiting.read((VIEW_TASK,), 99) is WaitVerdict.HOLD
+        assert waiting.read((VIEW_TASK,), 100) is WaitVerdict.EXCEEDED
+        assert waiting.exceeded_detail == (
+            "index compaction of _design/x on shards/a/medic.1 still running after waiting 100s"
+        )
+
+    def test_a_kind_is_timed_from_when_it_was_first_seen(self) -> None:
+        waiting = wait()
+        waiting.read((DATABASE_TASK,), 0)
+        assert waiting.read((VIEW_TASK,), 500) is WaitVerdict.HOLD
+        assert waiting.read((VIEW_TASK,), 600) is WaitVerdict.EXCEEDED
+
+    def test_unreadable_tasks_count_as_what_was_last_seen(self) -> None:
+        waiting = wait()
+        waiting.read((VIEW_TASK,), 0)
+        assert waiting.read(None, 99) is WaitVerdict.HOLD
+        assert waiting.read(None, 100) is WaitVerdict.EXCEEDED
+        assert waiting.exceeded_detail == (
+            "the running tasks were still unreadable after waiting 100s"
+        )
+
+    def test_tasks_never_read_wait_as_long_as_the_longest_rule(self) -> None:
+        waiting = wait()
+        assert waiting.read(None, 0) is WaitVerdict.HOLD
+        assert waiting.read(None, 999) is WaitVerdict.HOLD
+        assert waiting.read(None, 1000) is WaitVerdict.EXCEEDED
+
+    def test_time_spent_unreadable_counts_for_a_compaction_seen_later(self) -> None:
+        waiting = wait()
+        waiting.read(None, 0)
+        assert waiting.read((VIEW_TASK,), 100) is WaitVerdict.EXCEEDED
+
+    def test_a_kind_the_policy_ignores_sets_no_limit(self) -> None:
+        policy = CompactionPolicy(
+            index=CompactionRule(CompactionAction.WAIT, 60),
+            database=CompactionRule(CompactionAction.CONTINUE, 9999),
+        )
+        waiting = CompactionWait(policy, "medic")
+        waiting.read(None, 0)
+        assert waiting.read(None, 60) is WaitVerdict.EXCEEDED

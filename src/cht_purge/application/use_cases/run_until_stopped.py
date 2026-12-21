@@ -16,6 +16,7 @@ from cht_purge.application.ports import (
     DocumentStore,
     IndexMonitor,
     RetryCounter,
+    UnavailableError,
     UnexpectedResponseError,
 )
 from cht_purge.application.settings import PurgeSettings
@@ -23,8 +24,13 @@ from cht_purge.application.timing import PhaseTimer
 from cht_purge.domain.audit import BatchRecord, RunRecord
 from cht_purge.domain.batch import PurgeLimits
 from cht_purge.domain.candidates import CandidateSlice, PartitionLimit
-from cht_purge.domain.compaction import CompactionLog, CompactionSighting
-from cht_purge.domain.health import ActiveTask, CompactionKind, HealthSnapshot
+from cht_purge.domain.compaction import (
+    CompactionLog,
+    CompactionSighting,
+    CompactionWait,
+    WaitVerdict,
+)
+from cht_purge.domain.health import ActiveTask, HealthSnapshot
 from cht_purge.domain.pace import Pace, PaceOverride
 from cht_purge.domain.run import BatchResult, CandidateSourceChangedError, PurgeRun, RunMode
 from cht_purge.domain.schedule import Proceed, WaitUntil, WhenClosed, WindowSpan, gate
@@ -255,33 +261,30 @@ class RunUntilStopped:
 
         True when the caller must look again before any batch: it waited, so the window and
         the health come first, or it stopped the run. A wait of one kind longer than its
-        maximum stops the run.
+        maximum stops the run. Tasks that cannot be read for now count as still blocking; an
+        answer that is refused or malformed stops the run.
         """
         policy = self._settings.compaction
-        since: dict[CompactionKind, float] = {}
-        waited = False
+        wait = CompactionWait(policy, self._settings.database)
+        reported = False
         while True:
+            tasks: tuple[ActiveTask, ...] | None = None
             try:
                 with timer.measure(Phase.HEALTH):
                     tasks = self._cluster.active_tasks()
+            except UnavailableError:
+                pass
             except UnexpectedResponseError as error:
                 run.halt(Stop(StopReason.UNEXPECTED_RESPONSE, str(error)))
                 return True
-            self._compactions.observe(self._clock.now(), tasks)
-            blocking = policy.blocking(tasks, self._settings.database)
-            if not blocking:
-                return waited
-            now = self._clock.monotonic()
-            for task in blocking:
-                kind = task.compaction or CompactionKind.INDEX
-                limit = policy.rule(kind).max_wait_seconds
-                if now - since.setdefault(kind, now) >= limit:
-                    seen = CompactionSighting.of(task, self._clock.now())
-                    detail = (
-                        f"{seen.describe(progress=False)} still running after waiting {limit:g}s"
-                    )
-                    run.halt(Stop(StopReason.COMPACTION_WAIT_EXCEEDED, detail))
-                    return True
+            if tasks is not None:
+                self._compactions.observe(self._clock.now(), tasks)
+            verdict = wait.read(tasks, self._clock.monotonic())
+            if verdict is WaitVerdict.GO:
+                return wait.held
+            if verdict is WaitVerdict.EXCEEDED:
+                run.halt(Stop(StopReason.COMPACTION_WAIT_EXCEEDED, wait.exceeded_detail))
+                return True
             decision = gate(
                 self._settings.schedule,
                 self._settings.pace,
@@ -291,9 +294,9 @@ class RunUntilStopped:
             )
             if not isinstance(decision, Proceed):
                 return True
-            if not waited and hooks.on_compaction is not None:
-                hooks.on_compaction(blocking)
-            waited = True
+            if not reported and hooks.on_compaction is not None:
+                hooks.on_compaction(wait.blocking)
+            reported = True
             with timer.measure(Phase.WAITING):
                 self._clock.sleep(policy.poll_seconds)
 

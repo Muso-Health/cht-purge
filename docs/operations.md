@@ -486,6 +486,7 @@ compaction:
   index:    {action: continue, max_wait_seconds: 3600}
   database: {action: wait, max_wait_seconds: 7200}
   poll_interval_seconds: 30
+  clear_readings: 3
 ```
 
 - `continue` (the default): keep purging next to it. The health thresholds keep
@@ -494,8 +495,13 @@ compaction:
 - `wait`: start no batch while one runs. Before each batch the run reads
   `_active_tasks`; while a compaction of that kind runs on the target database
   it waits, logs one `compaction_wait` event, reads the tasks again every
-  `poll_interval_seconds`, then checks health again before the next batch. A
-  batch already started always completes. A wait longer than
+  `poll_interval_seconds`, then checks health again before the next batch. The
+  wait ends after `clear_readings` readings in a row without such a compaction
+  (3 by default), so no batch slips in between two shards. If the tasks cannot
+  be read for now (connection error, timeout or HTTP 5xx after every retry),
+  the compaction counts as still running; any other bad answer stops the run
+  with `unexpected_response`. A batch already started always completes. A wait
+  longer than
   `max_wait_seconds` stops the run with `compaction_wait_exceeded`, a normal
   end (exit code `0`, run end `stopped`); a window that closes or the run's
   maximum duration end a wait the usual way. Time spent waiting counts as
@@ -1073,7 +1079,7 @@ than of the tool. Some seen in practice:
 | `partial_purge` | Some requested revisions were not confirmed. | Usually a document changed between fetch and purge, so the revision sent was no longer a leaf. Rerun: the document is fetched again and rechecked. If it repeats for the same ids, inspect them. |
 | `index_catch_up_timeout` | A watched index did not catch up in time, before or after a purge. | Check `_active_tasks` and the index with `health`. Wait until it catches up. Raise `catch_up_timeout_seconds` only if catching up is slow but steady; lower `batch.size` or raise `pause_seconds` otherwise. If normal traffic keeps a few changes pending, set `caught_up_tolerance` slightly above that. |
 | `index_rebuild_alarm` | A watched index, or an `indexer` or `search_indexer` task on the database, has more pending changes than `rebuild_pending_changes`. The detail names the index or the task seen. Compactions never raise it. | Something is rebuilding an index, such as a design document change, a deployment or an index reset. Do not purge until it has finished. Check `_active_tasks`. |
-| `compaction_wait_exceeded` | Normal end: under a `wait` compaction policy, a compaction of the target database or of one of its indexes was still running after `max_wait_seconds`. The detail names it. Exit code `0`, run end `stopped`. | Nothing is wrong. Rerun after the compaction, raise `max_wait_seconds`, or set the policy to `continue`. A large index compacts shard after shard, for hours. |
+| `compaction_wait_exceeded` | Normal end: under a `wait` compaction policy, a compaction of the target database or of one of its indexes was still running after `max_wait_seconds`. The detail names it, or says that the running tasks stayed unreadable. Exit code `0`, run end `stopped`. | Nothing is wrong. Rerun after the compaction, raise `max_wait_seconds`, or set the policy to `continue`. A large index compacts shard after shard, for hours. |
 | `application_slow` | Median probe response time above `max_response_time_ms`. | Check the application and its load. Resume at a quieter time, with smaller batches or longer pauses. |
 | `application_error_rate` | Too many probes failed. | Check the application. Do not resume until it is healthy. |
 | `sentinel_backlog` | The sentinel backlog is above `max_sentinel_backlog`. | Let sentinel catch up before resuming. |

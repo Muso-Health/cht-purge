@@ -5,7 +5,11 @@ from typing import Any
 
 import pytest
 
-from cht_purge.application.ports import AuditLogUnavailableError, UnexpectedResponseError
+from cht_purge.application.ports import (
+    AuditLogUnavailableError,
+    UnavailableError,
+    UnexpectedResponseError,
+)
 from cht_purge.application.settings import PurgeSettings
 from cht_purge.domain.audit import BatchRecord, RunRecord
 from cht_purge.domain.batch import BatchSize, DiscardKind, PurgeLimits, PurgeRequest, PurgeStatus
@@ -966,9 +970,9 @@ class TestCompactions:
         assert report.stop is not None
         assert report.stop.reason is StopReason.MAX_BATCHES_REACHED
         assert len(world.store.purge_calls) == 1
-        assert world.clock.sleeps[:2] == [30, 30]
+        assert world.clock.sleeps[:4] == [30, 30, 30, 30]
         assert report.timing is not None
-        assert report.timing.phases[Phase.WAITING] == 60
+        assert report.timing.phases[Phase.WAITING] == 120
         (sighting,) = report.compactions
         assert sighting.changes_done == 900
         assert sighting.seconds_seen == 30
@@ -1007,9 +1011,23 @@ class TestCompactions:
         world.cluster.task_script = [(), (compacting_view(),), ()]
         report = world.runner().execute(RunMode.EXECUTE, max_batches=2)
         assert len(world.store.purge_calls) == 2
-        assert world.cluster.task_calls == 4
+        assert world.cluster.task_calls == 6
         assert report.timing is not None
-        assert report.timing.phases[Phase.WAITING] == 30
+        assert report.timing.phases[Phase.WAITING] == 90
+
+    def test_a_gap_between_two_shards_does_not_let_a_batch_in(self) -> None:
+        world = World(config=waiting_for(index=3600))
+        world.cluster.task_script = [(compacting_view(),), (), (), (compacting_view(),)]
+        purges_at_reading: list[int] = []
+
+        def purged(_: Mapping[DocumentId, tuple[Revision, ...]]) -> None:
+            purges_at_reading.append(world.cluster.task_calls)
+
+        world.store.before_purge = purged
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert purges_at_reading == [8]
+        assert report.timing is not None
+        assert report.timing.phases[Phase.WAITING] == 180
 
     def test_the_run_deadline_ends_a_wait(self) -> None:
         world = World(config=dataclasses.replace(waiting_for(index=36_000), max_run_seconds=100))
@@ -1019,9 +1037,40 @@ class TestCompactions:
         assert report.stop.reason is StopReason.MAX_DURATION_REACHED
         assert world.store.purge_calls == []
 
-    def test_an_unreadable_task_list_stops_the_run(self) -> None:
+    def test_an_unreadable_task_list_keeps_a_wait_going(self) -> None:
+        world = World(config=waiting_for(index=3600))
+        busy = UnavailableError("GET /_active_tasks: HTTP 500 (10 attempts)")
+        world.cluster.task_script = [(compacting_view(),), busy, (), (), busy]
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.MAX_BATCHES_REACHED
+        assert len(world.store.purge_calls) == 1
+        assert report.timing is not None
+        assert report.timing.phases[Phase.WAITING] == 210
+
+    def test_an_unreadable_task_list_before_a_batch_starts_a_wait(self) -> None:
+        world = World(config=waiting_for(index=3600))
+        world.cluster.task_script = [UnavailableError("GET /_active_tasks: HTTP 503")]
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert len(world.store.purge_calls) == 1
+        assert report.timing is not None
+        assert report.timing.phases[Phase.WAITING] == 90
+
+    def test_a_task_list_that_stays_unreadable_ends_the_run_normally(self) -> None:
         world = World(config=waiting_for(index=60))
-        world.cluster.task_error = UnexpectedResponseError("GET /_active_tasks: HTTP 500")
+        world.cluster.task_error = UnavailableError("GET /_active_tasks: HTTP 500")
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.COMPACTION_WAIT_EXCEEDED
+        assert report.stop.detail == "the running tasks were still unreadable after waiting 60s"
+        assert world.store.purge_calls == []
+
+    def test_a_refused_task_list_still_stops_the_run(self) -> None:
+        world = World(config=waiting_for(index=60))
+        world.cluster.task_script = [
+            (compacting_view(),),
+            UnexpectedResponseError("GET /_active_tasks: HTTP 401"),
+        ]
         report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
         assert report.stop is not None
         assert report.stop.reason is StopReason.UNEXPECTED_RESPONSE

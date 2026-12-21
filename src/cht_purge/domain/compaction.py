@@ -34,10 +34,15 @@ class CompactionPolicy:
     index: CompactionRule = field(default_factory=CompactionRule)
     database: CompactionRule = field(default_factory=CompactionRule)
     poll_seconds: float = 30.0
+    clear_readings: int = 3
+    """Readings in a row without a blocking compaction that end a wait: the server compacts shard
+    after shard, with nothing running for a moment in between."""
 
     def __post_init__(self) -> None:
         if self.poll_seconds <= 0:
             raise ValueError("poll_seconds must be positive")
+        if self.clear_readings < 1:
+            raise ValueError("clear_readings must be at least 1")
 
     def rule(self, kind: CompactionKind) -> CompactionRule:
         return self.index if kind is CompactionKind.INDEX else self.database
@@ -45,6 +50,14 @@ class CompactionPolicy:
     @property
     def waits(self) -> bool:
         return CompactionAction.WAIT in (self.index.action, self.database.action)
+
+    @property
+    def longest_wait_seconds(self) -> float:
+        """The longest maximum among the rules that wait."""
+        rules = (self.index, self.database)
+        return max(
+            (r.max_wait_seconds for r in rules if r.action is CompactionAction.WAIT), default=0.0
+        )
 
     def blocking(self, tasks: Iterable[ActiveTask], database: str) -> tuple[ActiveTask, ...]:
         """The compactions of ``database`` a run must wait for before its next batch."""
@@ -55,6 +68,11 @@ class CompactionPolicy:
             and task.concerns(database)
             and self.rule(task.compaction).action is CompactionAction.WAIT
         )
+
+
+def _name(kind: CompactionKind | None, design_document: str | None, shard: str | None) -> str:
+    subject = f" of {design_document}" if design_document else ""
+    return f"{kind} compaction{subject} on {shard}"
 
 
 @dataclass(frozen=True)
@@ -96,11 +114,8 @@ class CompactionSighting:
             total_changes=task.total_changes,
         )
 
-    def describe(self, *, progress: bool = True) -> str:
-        subject = f" of {self.design_document}" if self.design_document else ""
-        parts = [f"{self.kind} compaction{subject} on {self.shard}"]
-        if not progress:
-            return parts[0]
+    def describe(self) -> str:
+        parts = [_name(self.kind, self.design_document, self.shard)]
         if self.phase:
             parts.append(f"phase {self.phase}")
         if self.total_changes is not None:
@@ -109,6 +124,64 @@ class CompactionSighting:
                 done += f" ({self.progress}%)"
             parts.append(done)
         return ", ".join(parts)
+
+
+class WaitVerdict(StrEnum):
+    GO = "go"
+    HOLD = "hold"
+    EXCEEDED = "exceeded"
+
+
+class CompactionWait:
+    """Decides, from successive readings of the running tasks, whether the next batch may start.
+
+    A first clear reading lets it start. Once held, it takes ``clear_readings`` clear readings in
+    a row. Tasks that could not be read (``None``) count as what was last seen still running.
+    Each kind is timed from when it was first seen, or from when the tasks became unreadable
+    before that.
+    """
+
+    def __init__(self, policy: CompactionPolicy, database: str) -> None:
+        self._policy = policy
+        self._database = database
+        self._since: dict[CompactionKind | None, float] = {}
+        self._kinds: tuple[CompactionKind | None, ...] = (None,)
+        self._clear = 0
+        self.readings = 0
+        self.held = False
+        self.blocking: tuple[ActiveTask, ...] = ()
+        """The compactions the latest reading showed; empty when it was clear or unreadable."""
+        self.exceeded_detail = ""
+
+    def read(self, tasks: Iterable[ActiveTask] | None, at: float) -> WaitVerdict:
+        """``at``: the time of the reading in seconds, on any clock that never goes back."""
+        self.readings += 1
+        self.blocking = () if tasks is None else self._policy.blocking(tasks, self._database)
+        if tasks is not None and not self.blocking:
+            self._clear += 1
+            done = not self.held or self._clear >= self._policy.clear_readings
+            return WaitVerdict.GO if done else WaitVerdict.HOLD
+        self.held = True
+        self._clear = 0
+        if self.blocking:
+            self._kinds = tuple(dict.fromkeys(task.compaction for task in self.blocking))
+        for kind in self._kinds:
+            limit = (
+                self._policy.longest_wait_seconds
+                if kind is None
+                else self._policy.rule(kind).max_wait_seconds
+            )
+            if at - self._since.setdefault(kind, self._since.get(None, at)) >= limit:
+                self.exceeded_detail = f"{self._still(kind)} after waiting {limit:g}s"
+                return WaitVerdict.EXCEEDED
+        return WaitVerdict.HOLD
+
+    def _still(self, kind: CompactionKind | None) -> str:
+        for task in self.blocking:
+            if task.compaction is kind:
+                name = _name(task.compaction, task.design_document, task.database)
+                return f"{name} still running"
+        return "the running tasks were still unreadable"
 
 
 class CompactionLog:

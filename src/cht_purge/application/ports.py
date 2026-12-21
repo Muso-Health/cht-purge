@@ -37,6 +37,11 @@ class UnexpectedResponseError(Exception):
     """Raised by an adapter for any response outside the contract it implements."""
 
 
+class UnavailableError(UnexpectedResponseError):
+    """A transient failure (no connection, a timeout, a server error) that outlasted every retry:
+    the same request may well succeed later."""
+
+
 class AuditLogBusyError(Exception):
     """Another run holds the target."""
 

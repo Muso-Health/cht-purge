@@ -196,6 +196,8 @@ def reporting_grant(grant: ReportingGrant, schema: str) -> list[str]:
 
 
 def compaction_wait_line(tasks: tuple[ActiveTask, ...]) -> str:
+    if not tasks:
+        return "waiting: the running tasks cannot be read, so a compaction may be running"
     return "waiting for compaction to end: " + "; ".join(t.describe() for t in tasks)
 
 

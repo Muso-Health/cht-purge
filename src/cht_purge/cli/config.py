@@ -775,10 +775,12 @@ def _compaction_rule(owner: _Section, key: str) -> CompactionRule:
 def _compaction(root: _Section) -> CompactionPolicy:
     section = root.section("compaction", required=False)
     poll = section.number("poll_interval_seconds", CompactionPolicy().poll_seconds, positive=True)
+    clear = section.integer("clear_readings", CompactionPolicy().clear_readings, low=1)
     policy = CompactionPolicy(
         index=_compaction_rule(section, "index"),
         database=_compaction_rule(section, "database"),
         poll_seconds=max(poll, 1.0),
+        clear_readings=max(clear, 1),
     )
     section.finish()
     return policy

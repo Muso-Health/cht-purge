@@ -5,10 +5,15 @@ from concurrent.futures import ThreadPoolExecutor
 from enum import StrEnum
 from urllib.parse import quote
 
-from cht_purge.adapters.http import JsonHttp, UnavailableError
+from cht_purge.adapters.http import JsonHttp
 from cht_purge.adapters.json_values import as_int, as_list, as_object, as_str, field, optional_int
 from cht_purge.adapters.parallel import probe_pool
-from cht_purge.application.ports import PresenceCheck, PurgeResponse, UnexpectedResponseError
+from cht_purge.application.ports import (
+    PresenceCheck,
+    PurgeResponse,
+    UnavailableError,
+    UnexpectedResponseError,
+)
 from cht_purge.domain.batch import (
     COUCHDB_PURGE_DEFAULTS,
     MAX_BATCH_SIZE,

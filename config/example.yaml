@@ -228,6 +228,9 @@ compaction:
     max_wait_seconds: 3600
   # While waiting, how often the running tasks are read again.
   poll_interval_seconds: 30
+  # Readings in a row without such a compaction before the next batch may start: the
+  # server compacts shard after shard, with short gaps in between.
+  clear_readings: 3
 
 health:
   # Application paths timed in every health snapshot, besides /api/v2/monitoring.

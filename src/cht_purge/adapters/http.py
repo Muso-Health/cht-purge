@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import httpx
 
 from cht_purge import __version__
-from cht_purge.application.ports import UnexpectedResponseError
+from cht_purge.application.ports import UnavailableError, UnexpectedResponseError
 from cht_purge.domain.pace import MAX_FETCH_CONCURRENCY
 from cht_purge.domain.retry import NO_RETRY, Retry, RetryPolicy
 
@@ -66,10 +66,6 @@ class _TransientError(Exception):
         self.reason = reason
         self.response = response
         self.latency_ms = latency_ms
-
-
-class UnavailableError(UnexpectedResponseError):
-    """A connection failure, timeout or HTTP 500, 502, 503 or 504 that outlasted every retry."""
 
 
 class JsonHttp:
