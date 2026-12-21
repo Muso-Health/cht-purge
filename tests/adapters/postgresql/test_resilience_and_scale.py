@@ -1,3 +1,4 @@
+import dataclasses
 import re
 import time
 from pathlib import Path
@@ -18,7 +19,7 @@ from cht_purge.domain.audit import RunRecord
 from cht_purge.domain.identifiers import CandidateId, DocumentIdTemplate
 from cht_purge.domain.outcomes import Outcome, OutcomeStatus
 from cht_purge.domain.run import RunMode
-from cht_purge.domain.stop import StopReason
+from cht_purge.domain.stop import Stop, StopReason
 from cht_purge.domain.targets import Target
 from tests.adapters.test_jsonl_audit import T0, full_record
 from tests.postgresql import load_csv
@@ -212,7 +213,9 @@ STORED = 300_000
 FILE_ROWS = 5_000
 
 
-def store_synthetic(database: Database, list_name: str, count: int) -> None:
+def store_synthetic(
+    database: Database, list_name: str, count: int, *, analyze: bool = True
+) -> None:
     """``count`` candidates c0000001... in partitions 2015-2022, loaded by one earlier import."""
     with database.connection.transaction():
         database.connection.execute(
@@ -233,7 +236,8 @@ def store_synthetic(database: Database, list_name: str, count: int) -> None:
             "INSERT INTO partition_size SELECT list, partition, count(*) FROM candidate"
             " GROUP BY 1, 2"
         )
-    database.connection.execute("ANALYZE candidate")
+    if analyze:
+        database.connection.execute("ANALYZE candidate")
 
 
 def candidate_reads(database_url: str, schema: str, inserted: int) -> tuple[int, int]:
@@ -286,3 +290,95 @@ class TestImportAtScale:
             "SELECT sum(candidates) FROM partition_size WHERE list = %s", (LIST,)
         ).fetchone() or (0,)
         assert total == STORED + len(new)
+
+
+SETTLED = 100_000
+RUN_BATCHES = 8
+"""More than the executions after which the driver prepares a statement."""
+
+
+def settle_synthetic(database: Database, list_name: str, count: int) -> None:
+    """The first ``count`` candidates in run order are purged; no frontier is recorded, so a run
+    has to walk past every one of them."""
+    database.connection.execute(
+        "INSERT INTO outcome (list, target, candidate_id, partition, status, recorded_at)"
+        " SELECT list, 'document', candidate_id, partition, 'purged', now() FROM candidate"
+        " WHERE list = %s ORDER BY partition, candidate_id LIMIT %s",
+        (list_name, count),
+    )
+    database.connection.execute(
+        "INSERT INTO outcome_count SELECT list, target, partition, status, count(*) FROM outcome"
+        " GROUP BY 1, 2, 3, 4"
+    )
+
+
+class TestRunAtScale:
+    """Every statement of a run, in the order it makes them, in a session that allows almost no
+    temporary space: one that sorted or hashed the candidates would be refused."""
+
+    @pytest.mark.parametrize("analyzed", [True, False], ids=["statistics", "no-statistics"])
+    def test_a_run_needs_no_temporary_space(
+        self, database: Database, database_url: str, schema: str, analyzed: bool
+    ) -> None:
+        for table in ("candidate", "outcome"):
+            database.connection.execute(
+                f"ALTER TABLE {table} SET (autovacuum_enabled = false)".encode()
+            )
+        store_synthetic(database, LIST, STORED, analyze=analyzed)
+        PostgresCandidateSource(database, LIST).register(DOCUMENT)
+        settle_synthetic(database, LIST, SETTLED)
+        if analyzed:
+            database.connection.execute("ANALYZE outcome")
+
+        tight = psycopg.conninfo.make_conninfo(database_url, options=TIGHT_SESSION)
+        with Database(tight, schema) as limited:
+            with pytest.raises(psycopg.errors.ConfigurationLimitExceeded, match="temp_file_limit"):
+                limited.connection.execute("SELECT * FROM candidate ORDER BY form, candidate_id")
+            for target, first in ((DOCUMENT, SETTLED), (INFO, 0)):
+                assert self.run(limited, target) == RUN_BATCHES * 100
+                (partition, position) = database.connection.execute(
+                    "SELECT partition, candidate_id FROM candidate WHERE list = %s"
+                    " ORDER BY partition, candidate_id OFFSET %s LIMIT 1",
+                    (LIST, first),
+                ).fetchone() or ("", "")
+                assert database.connection.execute(
+                    "SELECT frontier_partition, frontier_candidate FROM target"
+                    " WHERE list = %s AND name = %s",
+                    (LIST, target.name),
+                ).fetchone() == (partition, position)
+
+    @staticmethod
+    def run(database: Database, target: Target) -> int:
+        """Start, batches and end of one run; the candidates it settled."""
+        source = PostgresCandidateSource(database, LIST)
+        source.register(target)
+        audit = PostgresAuditLog(database, LIST, target.name)
+        settled = 0
+        with audit.exclusive():
+            audit.abandon_unfinished(T0)
+            last = audit.last_batch_number()
+            audit.recorded_fingerprint()
+            template = full_record(1)
+            started = RunRecord(
+                template.run_id, target.name, RunMode.EXECUTE, RUN_BATCHES, T0, source.fingerprint()
+            )
+            audit.start_run(started)
+            cursor = None
+            for number in range(last + 1, last + RUN_BATCHES + 1):
+                candidates = source.next_pending(target, cursor, 100)
+                assert candidates is not None
+                source.record_outcomes(
+                    target,
+                    [
+                        Outcome(
+                            c, target.name, OutcomeStatus.PURGED, "", started.run_id, number, T0
+                        )
+                        for c in candidates.ids
+                    ],
+                )
+                audit.append(dataclasses.replace(template, batch_number=number))
+                cursor = candidates.cursor
+                settled += len(candidates.ids)
+            stop = Stop(StopReason.MAX_BATCHES_REACHED, "done")
+            audit.finish_run(dataclasses.replace(started, finished_at=T0, stop=stop))
+        return settled
