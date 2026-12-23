@@ -136,6 +136,15 @@ Deliberately left out, or unresolved.
   request rates, Sentinel backlog over time), to see the purge's effect on the
   application in one place. Needs the Watchdog data source names and metric
   names agreed with the team running it.
+- **Monitoring outside the tool during a campaign.** The dashboard and the
+  runbooks should tell operators to watch the restart counts of the CHT API
+  and Sentinel, and how many times the load balancer marks a CouchDB node as
+  down, and to record those counters before and after each stage. None of
+  them is visible to the tool.
+- **Checking that CHT's weekly purge completed.** A Sentinel restart cancels
+  the purge without a trace, so after a campaign day someone should check
+  that a completion record exists for the expected date. Neither the tool nor
+  the dashboard does it.
 - **Sizes per batch.** Database and index sizes are read at the start and end
   of each run only. Reading them per batch would cost a request per watched
   index per batch; a run that is killed records no end reading.
@@ -234,7 +243,24 @@ Deliberately left out, or unresolved.
   naming the likely lost CouchDB-Nouveau exchange, would save diagnosis time.
 - **Excluding CHT's scheduled purge automatically.** The exclusion is
   configured by hand; reading the app's purge schedule, or detecting the purge
-  in `_active_tasks`, would keep it right when the schedule changes.
+  in `_active_tasks`, would keep it right when the schedule changes. Since the
+  restarts below, the exclusion is a requirement, not an option: state it as
+  such in the operations guide the next time that guide is edited.
+- **CHT API and Sentinel restarts under the combined load (observed).** On a
+  real instance, the load balancer in front of CouchDB had no backend
+  available for an instant (HTTP 503 "No server is available to handle this
+  request"). The CHT API and CHT Sentinel both exited by design ("Error
+  watching changes, restarting") and the orchestrator restarted them. CouchDB
+  did not restart and logged no error. An API restart is a short interruption
+  for users; a Sentinel restart silently cancels a weekly CHT purge in
+  progress, which then writes neither a completion nor an error record. The
+  load at that moment was CHT's weekly purge, in its tasks phase, plus this
+  tool's batches, on undersized hardware.
+- **Observed throughput.** On the same instance, undersized test hardware,
+  the tool removed about 19,000 to 21,000 documents per hour of work while
+  CHT's weekly purge was reading contacts, about 12,000 while it was purging
+  tasks, and about 30,000 once it was no longer running. Orders of magnitude
+  observed there, not targets.
 
 ## Project
 
@@ -270,6 +296,12 @@ Deliberately left out, or unresolved.
   CouchDB operation this tool runs, and "archiving" is the project. The
   command, the package and many identifiers still say "purge". Decide whether
   to rename, and to what, before the repository is published.
+- **Detecting a CHT API restart during a run.** The health check measures
+  response time; a one-second outage at the load balancer goes unnoticed, and
+  the run that caused the restarts above went on. Decide how to detect one
+  (a change in the start time or uptime the API reports, or a burst of 502
+  and 503 answers), and what to do then: stop the run with a dedicated stop
+  reason, and whether a person must clear it before the next run.
 - **Batch results in records.** The run summary and the `run_stopped` event
   split batches by result; `status`, `report_runs` and the dashboard keep the
   total only. Decide whether to store the split with the run.
