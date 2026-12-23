@@ -231,6 +231,10 @@ compaction:
   # Readings in a row without such a compaction before the next batch may start: the
   # server compacts shard after shard, with short gaps in between.
   clear_readings: 3
+  # A listed compaction that has shown no progress for this long is stalled and not
+  # waited for, for example one the server suspended when its compaction window
+  # closed. It is waited for again as soon as it progresses. Greater than 0.
+  stalled_after_seconds: 600
 
 health:
   # Application paths timed in every health snapshot, besides /api/v2/monitoring.

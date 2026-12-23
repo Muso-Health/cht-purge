@@ -147,6 +147,16 @@ Deliberately left out, or unresolved.
 - **Compaction wait and the health check.** Under a `wait` rule, the tasks are
   read before each batch and while waiting; a compaction that starts during a
   batch is only seen in that batch's health snapshot and delays the next one.
+- **Stalled compactions on the dashboard.** `report_compactions.stalled_seconds`
+  and the `compaction_stalled` event say when a run ignored a compaction that
+  had stopped progressing, but no panel or alert shows it. Open question: what
+  the dashboard should show for one (a table of the latest, a count per day, or
+  nothing beyond the run's compactions), and whether a compaction left stalled
+  for days deserves an alert.
+- **The server's compaction window.** Stalled compactions are recognised by
+  their lack of progress, not by the window the server compacts in. Reading
+  the window from the server's configuration would need admin rights; open
+  question whether that is worth it.
 - **Compaction policy for related databases.** A run only waits for
   compactions of its own target database; a compaction of another database on
   the same nodes, for example while purging `medic` next to `medic-sentinel`,
@@ -236,6 +246,13 @@ Deliberately left out, or unresolved.
   for `NOTICE`, `CITATION.cff` and `pyproject.toml`.
 - Publish the package and add the repository URL to `CITATION.cff` and
   `pyproject.toml`.
+
+## Done
+
+- **Waiting only for compactions that progress.** Under a `wait` rule, a
+  listed compaction without progress for `stalled_after_seconds` (600 by
+  default), such as one CouchDB suspended when its compaction window closed,
+  no longer holds batches; it is waited for again once it progresses.
 
 ## Questions to decide
 

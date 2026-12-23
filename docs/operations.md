@@ -475,6 +475,9 @@ latest phase and progress. They show:
     index compaction of _design/medic-client on shards/e0000000-ffffffff/medic.1700000000, phase ids, 347604/55988339 (0%), seen 2026-03-07T09:00:00+00:00 to 2026-03-07T09:41:12+00:00
   ```
 
+  A compaction a `wait` rule ignored as stalled (see below) ends its line with
+  `, ignored as stalled after 7200s without progress`;
+
 - in the `run_stopped` event (`compactions`) and in `report_compactions`.
 
 The `compaction` section of the configuration decides what a run does while a
@@ -487,6 +490,7 @@ compaction:
   database: {action: wait, max_wait_seconds: 7200}
   poll_interval_seconds: 30
   clear_readings: 3
+  stalled_after_seconds: 600
 ```
 
 - `continue` (the default): keep purging next to it. The health thresholds keep
@@ -505,10 +509,67 @@ compaction:
   longer than `max_wait_seconds` stops the run with `compaction_wait_exceeded`,
   a normal end (exit code `0`, run end `stopped`); a window that closes or the
   run's maximum duration end a wait the usual way. Time spent waiting counts as
-  *waiting* in the run's times.
+  *waiting* in the run's times. A stalled compaction is not waited for (below).
 
 Compactions of other databases, for example `medic-sentinel` while purging
 `medic`, are shown but never make a run wait.
+
+#### Stalled compactions
+
+CouchDB's automatic compaction (smoosh) can be limited to a window, for
+example the night, with `strict_window = true`. When the window closes, CouchDB
+*suspends* the compactions still running instead of ending them. A suspended
+compaction stays listed in `_active_tasks`, with its progress and its
+`updated_on` frozen, and the database keeps reporting `compact_running: true`,
+until the window opens again. A `wait` rule that waited for such a task would
+hold every run of the day and purge nothing.
+
+Under a `wait` rule, a listed compaction is therefore *stalled*, and not
+waited for, once it has shown no progress for `stalled_after_seconds` (600 by
+default; it must be greater than 0). The setting applies to index and database
+compactions, and does nothing under `continue`. A stalled compaction that
+progresses again is waited for again from the next reading. A reading that
+shows only stalled compactions counts as clear, so a wait under way still
+needs `clear_readings` such readings in a row to end. Tasks that cannot be read
+still count as a compaction running. The tool reads `_active_tasks` only, never
+`compact_running`, so a database that reports `compact_running: true` with only
+stalled tasks listed counts as not compacting.
+
+How the time without progress is measured:
+
+- **The server's clock (preferred).** Each task's `updated_on` (when it last
+  reported progress) is compared with the `Date` header of the same
+  `_active_tasks` answer. Both are on the server's clock, so a clock difference
+  between the tool and the server cannot matter, and one reading is enough: a
+  run that starts long after the window closed goes on at once.
+- **Successive readings (fallback).** If the answer has no readable `Date`
+  header, or a task no `updated_on`, a task is stalled once its `updated_on`,
+  phase, `changes_done` and progress have not changed between the run's
+  readings for `stalled_after_seconds`. This takes that long to decide after
+  the run first sees the task, and starts again when the task disappears
+  from a reading.
+
+The event `compaction_stalled` (NOTICE) is logged when a check first ignores a
+compaction, and again if it stalls once more after progressing:
+
+```
+ignoring a stalled compaction: index compaction of _design/medic-client on shards/e0000000-ffffffff/medic.1700000000, phase ids, 347604/55988339 (0%), no progress for 7200s
+```
+
+Its `compactions` list gives each task's `type`, `database`,
+`design_document`, `phase`, `progress`, `changes_done`, `total_changes`,
+`updated_on`, `stalled_seconds` and `measured_by` (`server` or `readings`). The
+`compaction_wait` and `compaction_wait_ended` events carry the same list in a
+`stalled` field, for the compactions the wait ignored. The run summary, the
+`run_stopped` event and `report_compactions` keep, for each compaction ignored,
+the longest time without progress it was seen with (`stalled_seconds`).
+
+**Known limit.** A compaction phase that reports progress rarely, less often
+than `stalled_after_seconds`, is taken as stalled during that phase. The only
+consequence is that batches go on during it, as under `continue`; the health
+thresholds still apply. If the logs show `compaction_stalled` events for a
+compaction that then moves again, raise `stalled_after_seconds`, for example
+to 1800, in the `compaction` section.
 
 ### Sizes and space given back
 
@@ -828,7 +889,8 @@ running tasks of its health snapshot), a `compaction_wait` event when a run
 starts waiting for a compaction, a `compaction_wait_ended` event when that wait
 ends (`outcome`: `resumed`, `exceeded`, or `cut_short` by the run's deadline, a
 closing window, a refused answer or the operator; `waited_seconds`; `readings`
-of the running tasks), and a `run_stopped` event per run (end, stop
+of the running tasks; `stalled`, the compactions it ignored as stalled), a
+`compaction_stalled` event when a compaction is first ignored as stalled, and a `run_stopped` event per run (end, stop
 reason, batches, purged, paces used, compactions seen, sizes at the start and
 end, exit code).
 
@@ -1063,7 +1125,9 @@ than of the tool. Some seen in practice:
   tasks report tens of millions of changes, shard after shard, for hours. That
   is not a rebuild and does not stop a run; the compactions are recorded with
   the run. Compare the run's times with and without one before tuning, and set
-  the compaction policy to `wait` if the server cannot take both.
+  the compaction policy to `wait` if the server cannot take both. If compaction
+  is limited to a night window, compactions left suspended in the day are
+  ignored as stalled (see stalled compactions).
 - **Timings taken while CHT's scheduled purge runs are not representative.**
   See keeping clear of CHT's scheduled purge above, and discard the batches of
   that period when tuning.

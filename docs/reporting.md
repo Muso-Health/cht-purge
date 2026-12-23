@@ -126,7 +126,9 @@ A target without a pass has zero counts and null pass columns.
 `shards/e0000000-ffffffff/medic.1700000000`), `database`, `design_document` (null for a database
 compaction), `first_seen`, `last_seen`, `seconds_seen` (between the first and the last time the
 run saw it, so 0 when seen once), `phase`, `progress` (percent), `changes_done`,
-`total_changes`, as last seen. One row per compaction of the target database or of one of its
+`total_changes`, as last seen, and `stalled_seconds`: for a compaction a `wait` rule ignored
+because it had stalled, the longest time without progress it was seen with (null when it never
+was). One row per compaction of the target database or of one of its
 indexes, per shard, per run; written when the run ends, so a run still open or abandoned has
 none. Filter on `first_seen` for a period.
 

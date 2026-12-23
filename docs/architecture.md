@@ -47,6 +47,7 @@ PostgreSQL driver inside its adapter package.
 | Active task, task kind | `health` | A task the server reports as running: an index being built or updated (views or Nouveau), a compaction of an index or of a database, a replication, or a type not known, kept as observed. Only a task that builds an index can signal a rebuild. |
 | Compaction policy, rule | `compaction` | What a run does while a compaction of its database or of one of its indexes runs: continue, or wait up to a maximum; one rule for index compactions, one for database compactions. |
 | Compaction wait | `compaction` | Decides from successive readings of the running tasks whether the next batch may start, is held, or has been held too long. |
+| Stalled compaction, compaction progress | `compaction` | A listed compaction that has shown no progress for the configured duration, measured on the server's clock (its last update against the time of the answer) or, without it, over the run's readings; a wait ignores it until it progresses again. |
 | Compaction sighting, compaction log | `compaction` | One compaction of a shard of the target database or of one of its indexes, with when it was first and last seen during a run and its latest phase and progress; the sightings of a run. |
 | Stored size, space reading, size change | `space` | The file and live-data sizes the server reports for the database or a watched index; the sizes read at one moment; how each changed between the start and the end of a run. |
 | Stop, stop reason | `stop` | Why a run ended. Normal ends: batch limit, candidates exhausted, window closed, maximum duration, operator interruption, nothing left within the partition limit, compaction wait exceeded. Every other reason is an alert, including records that became unavailable and a run found abandoned. |
@@ -126,7 +127,9 @@ PostgreSQL driver inside its adapter package.
     kind runs on the target database or one of its indexes; a batch that has
     started completes. A wait ends only after several clear readings in a row,
     and running tasks that cannot be read for now count as a compaction still
-    running. A wait beyond the rule's maximum ends the run normally.
+    running. A compaction without progress for the configured duration is
+    stalled and not waited for, until it progresses again. A wait beyond the
+    rule's maximum ends the run normally.
     Health is checked again after every wait.
 23. Values given for one run change only its pace, within the limits the
     configuration has; the server purge limit, health thresholds, operating

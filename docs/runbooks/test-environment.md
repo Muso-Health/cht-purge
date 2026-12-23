@@ -35,7 +35,10 @@ in a bash shell. Each one is marked:
 
 Pace: batches of 100, a 10 s pause, 8 documents fetched in parallel. No operating
 window. Default thresholds, except the Sentinel backlog: a run of either target
-stops above 1000. The job's own arguments run one dry-run batch of `document`
+stops above 1000. No batch starts while the target database or one of its
+indexes is being compacted (at most 3600 s of waiting); a compaction listed
+without progress for 600 s, such as one suspended outside the server's
+compaction window, is not waited for. The job's own arguments run one dry-run batch of `document`
 within the years up to 2016 (`PURGE_MODE=dry-run`, `MAX_BATCHES=1`,
 `WHEN_CLOSED=stop`, `UP_TO_PARTITION=2016`); every other command below passes
 its own arguments, for that execution only.
