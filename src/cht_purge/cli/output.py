@@ -23,7 +23,7 @@ from cht_purge.application.use_cases.run_until_stopped import RunReport
 from cht_purge.application.use_cases.verify_purged import VerificationReport
 from cht_purge.domain.audit import BatchRecord
 from cht_purge.domain.candidate_files import FileImport, ImportResult, ImportSummary
-from cht_purge.domain.compaction import CompactionWaitEnd
+from cht_purge.domain.compaction import CompactionWaitEnd, StalledCompaction
 from cht_purge.domain.health import ActiveTask
 from cht_purge.domain.retry import Retry
 from cht_purge.domain.space import space_change
@@ -45,9 +45,13 @@ class Output(Protocol):
 
     def retry(self, retry: Retry) -> None: ...
 
-    def compaction_wait(self, tasks: tuple[ActiveTask, ...]) -> None: ...
+    def compaction_wait(
+        self, tasks: tuple[ActiveTask, ...], stalled: tuple[StalledCompaction, ...] = ()
+    ) -> None: ...
 
     def compaction_wait_ended(self, end: CompactionWaitEnd) -> None: ...
+
+    def compaction_stalled(self, stalled: tuple[StalledCompaction, ...]) -> None: ...
 
     def stopped(self, report: RunReport, end: RunEnd, exit_code: int) -> None: ...
 
@@ -88,11 +92,16 @@ class TextOutput:
     def retry(self, retry: Retry) -> None:
         self.line(render.retry_line(retry))
 
-    def compaction_wait(self, tasks: tuple[ActiveTask, ...]) -> None:
-        self.line(render.compaction_wait_line(tasks))
+    def compaction_wait(
+        self, tasks: tuple[ActiveTask, ...], stalled: tuple[StalledCompaction, ...] = ()
+    ) -> None:
+        self.line(render.compaction_wait_line(tasks, stalled))
 
     def compaction_wait_ended(self, end: CompactionWaitEnd) -> None:
         self.line(render.compaction_wait_end_line(end))
+
+    def compaction_stalled(self, stalled: tuple[StalledCompaction, ...]) -> None:
+        self.line(render.compaction_stalled_line(stalled))
 
     def stopped(self, report: RunReport, end: RunEnd, exit_code: int) -> None:
         for text in render.run_summary(report):
@@ -150,24 +159,25 @@ class JsonOutput:
             wait_seconds=retry.wait_seconds,
         )
 
-    def compaction_wait(self, tasks: tuple[ActiveTask, ...]) -> None:
+    def compaction_wait(
+        self, tasks: tuple[ActiveTask, ...], stalled: tuple[StalledCompaction, ...] = ()
+    ) -> None:
         self._emit(
             self._out,
             "NOTICE",
             "compaction_wait",
-            render.compaction_wait_line(tasks),
-            compactions=[
-                {
-                    "type": t.type,
-                    "database": t.database,
-                    "design_document": t.design_document,
-                    "phase": t.phase,
-                    "progress": t.progress,
-                    "changes_done": t.changes_done,
-                    "total_changes": t.total_changes,
-                }
-                for t in tasks
-            ],
+            render.compaction_wait_line(tasks, stalled),
+            compactions=[_task(t) for t in tasks],
+            stalled=[_stalled(s) for s in stalled],
+        )
+
+    def compaction_stalled(self, stalled: tuple[StalledCompaction, ...]) -> None:
+        self._emit(
+            self._out,
+            "NOTICE",
+            "compaction_stalled",
+            render.compaction_stalled_line(stalled),
+            compactions=[_stalled(s) for s in stalled],
         )
 
     def compaction_wait_ended(self, end: CompactionWaitEnd) -> None:
@@ -179,6 +189,7 @@ class JsonOutput:
             outcome=end.outcome.value,
             waited_seconds=end.waited_seconds,
             readings=end.readings,
+            stalled=[_stalled(s) for s in end.stalled],
         )
 
     def stopped(self, report: RunReport, end: RunEnd, exit_code: int) -> None:
@@ -360,3 +371,24 @@ class JsonOutput:
             **fields,
         }
         print(json.dumps(entry, default=str, separators=(",", ":")), file=stream, flush=True)
+
+
+def _task(task: ActiveTask) -> dict[str, object]:
+    return {
+        "type": task.type,
+        "database": task.database,
+        "design_document": task.design_document,
+        "phase": task.phase,
+        "progress": task.progress,
+        "changes_done": task.changes_done,
+        "total_changes": task.total_changes,
+    }
+
+
+def _stalled(stalled: StalledCompaction) -> dict[str, object]:
+    return {
+        **_task(stalled.task),
+        "updated_on": stalled.task.updated_on.isoformat() if stalled.task.updated_on else None,
+        "stalled_seconds": stalled.stalled_seconds,
+        "measured_by": stalled.measured_by.value,
+    }

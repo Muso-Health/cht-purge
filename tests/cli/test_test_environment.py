@@ -29,3 +29,10 @@ def test_read_requests_are_retried_for_up_to_two_minutes(loaded: ConfigFile) -> 
     for config in loaded.configs:
         assert config.instance.retries.max_attempts == 10
         assert config.instance.retries.max_wait_seconds == 120
+
+
+def test_a_compaction_without_progress_for_ten_minutes_is_not_waited_for(
+    loaded: ConfigFile,
+) -> None:
+    for config in loaded.configs:
+        assert config.settings.compaction.stalled_after_seconds == 600

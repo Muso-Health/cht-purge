@@ -26,9 +26,11 @@ from cht_purge.domain.batch import PurgeLimits
 from cht_purge.domain.candidates import CandidateSlice, PartitionLimit
 from cht_purge.domain.compaction import (
     CompactionLog,
+    CompactionProgress,
     CompactionSighting,
     CompactionWait,
     CompactionWaitEnd,
+    StalledCompaction,
     WaitOutcome,
     WaitVerdict,
 )
@@ -44,6 +46,10 @@ from .check_health import CheckHealth, HealthReport
 from .execute_next_batch import ExecuteNextBatch
 from .plan_run import PlanRun
 
+CompactionWaitStart = Callable[[tuple[ActiveTask, ...], tuple[StalledCompaction, ...]], None]
+"""Called when a wait begins, with the compactions it waits for and those it ignores as
+stalled."""
+
 
 @dataclass(frozen=True)
 class _Hooks:
@@ -51,8 +57,9 @@ class _Hooks:
     up_to: PartitionLimit | None
     on_batch: Callable[[BatchRecord], None] | None
     on_wait: Callable[[datetime], None] | None
-    on_compaction: Callable[[tuple[ActiveTask, ...]], None] | None
+    on_compaction: CompactionWaitStart | None
     on_compaction_end: Callable[[CompactionWaitEnd], None] | None
+    on_compaction_stalled: Callable[[tuple[StalledCompaction, ...]], None] | None
 
 
 @dataclass(frozen=True)
@@ -107,6 +114,7 @@ class RunUntilStopped:
         self._store = store
         self._monitor = monitor
         self._compactions = CompactionLog(settings.database)
+        self._progress = CompactionProgress(settings.compaction.stalled_after_seconds)
         self._retries = retries
         self._plan = plan
         self._execute_batch = execute_batch
@@ -125,10 +133,14 @@ class RunUntilStopped:
         when_closed: WhenClosed = WhenClosed.STOP,
         on_wait: Callable[[datetime], None] | None = None,
         up_to: PartitionLimit | None = None,
-        on_compaction: Callable[[tuple[ActiveTask, ...]], None] | None = None,
+        on_compaction: CompactionWaitStart | None = None,
         on_compaction_end: Callable[[CompactionWaitEnd], None] | None = None,
+        on_compaction_stalled: Callable[[tuple[StalledCompaction, ...]], None] | None = None,
     ) -> RunReport:
+        """``on_compaction_stalled``: called when a check first ignores a compaction as
+        stalled, and again if it stalls once more after progressing."""
         self._compactions = CompactionLog(self._settings.database)
+        self._progress = CompactionProgress(self._settings.compaction.stalled_after_seconds)
         with self._audit.exclusive():
             abandoned = self._audit.abandon_unfinished(self._clock.now())
             limits = self._execute_batch.read_server_limits()
@@ -161,7 +173,15 @@ class RunUntilStopped:
             records: list[BatchRecord] = []
             preflight: HealthReport | None = None
             records_error: str | None = None
-            hooks = _Hooks(when_closed, up_to, on_batch, on_wait, on_compaction, on_compaction_end)
+            hooks = _Hooks(
+                when_closed,
+                up_to,
+                on_batch,
+                on_wait,
+                on_compaction,
+                on_compaction_end,
+                on_compaction_stalled,
+            )
             try:
                 preflight = self._loop(run, records, hooks, timer)
             except AuditLogUnavailableError as error:
@@ -265,15 +285,18 @@ class RunUntilStopped:
 
         True when the caller must look again before any batch: it waited, so the window and
         the health come first, or it stopped the run. A wait of one kind longer than its
-        maximum stops the run. Tasks that cannot be read for now count as still blocking; an
-        answer that is refused or malformed stops the run.
+        maximum stops the run. A compaction that has stalled is not waited for. Tasks that
+        cannot be read for now count as still blocking; an answer that is refused or malformed
+        stops the run.
         """
-        wait = CompactionWait(self._settings.compaction, self._settings.database)
+        wait = CompactionWait(self._settings.compaction, self._settings.database, self._progress)
         started: float | None = None
         outcome = WaitOutcome.CUT_SHORT
         try:
             while True:
                 verdict = self._read_compactions(run, wait, timer)
+                if wait.newly_stalled and hooks.on_compaction_stalled is not None:
+                    hooks.on_compaction_stalled(wait.newly_stalled)
                 if verdict is WaitVerdict.GO:
                     outcome = WaitOutcome.RESUMED
                     return wait.held
@@ -285,13 +308,14 @@ class RunUntilStopped:
                 if started is None:
                     started = self._clock.monotonic()
                     if hooks.on_compaction is not None:
-                        hooks.on_compaction(wait.blocking)
+                        hooks.on_compaction(wait.blocking, wait.stalled)
                 with timer.measure(Phase.WAITING):
                     self._clock.sleep(self._settings.compaction.poll_seconds)
         finally:
             if started is not None and hooks.on_compaction_end is not None:
                 waited = self._clock.monotonic() - started
-                hooks.on_compaction_end(CompactionWaitEnd(outcome, waited, wait.readings))
+                end = CompactionWaitEnd(outcome, waited, wait.readings, wait.ignored)
+                hooks.on_compaction_end(end)
 
     def _read_compactions(
         self, run: PurgeRun, wait: CompactionWait, timer: PhaseTimer
@@ -306,9 +330,10 @@ class RunUntilStopped:
         except UnexpectedResponseError as error:
             run.halt(Stop(StopReason.UNEXPECTED_RESPONSE, str(error)))
             return WaitVerdict.HOLD
+        verdict = wait.read(tasks, self._clock.monotonic())
         if tasks is not None:
-            self._compactions.observe(self._clock.now(), tasks)
-        return wait.read(tasks, self._clock.monotonic())
+            self._compactions.observe(self._clock.now(), tasks, wait.stalled)
+        return verdict
 
     def _window_open(self, deadline: datetime | None, hooks: _Hooks) -> bool:
         decision = gate(

@@ -17,7 +17,12 @@ from cht_purge.domain.audit import BatchRecord, RunRecord
 from cht_purge.domain.batch import PurgeLimits
 from cht_purge.domain.candidate_files import FileImport, ImportResult, ImportSummary
 from cht_purge.domain.candidates import PartitionLimit
-from cht_purge.domain.compaction import CompactionSighting, CompactionWaitEnd, WaitOutcome
+from cht_purge.domain.compaction import (
+    CompactionSighting,
+    CompactionWaitEnd,
+    StalledCompaction,
+    WaitOutcome,
+)
 from cht_purge.domain.health import ActiveTask, CompactionKind, HealthSnapshot
 from cht_purge.domain.pace import Pace, PaceOverride
 from cht_purge.domain.retry import Retry
@@ -195,10 +200,21 @@ def reporting_grant(grant: ReportingGrant, schema: str) -> list[str]:
     return lines
 
 
-def compaction_wait_line(tasks: tuple[ActiveTask, ...]) -> str:
+def compaction_wait_line(
+    tasks: tuple[ActiveTask, ...], stalled: tuple[StalledCompaction, ...] = ()
+) -> str:
     if not tasks:
-        return "waiting: the running tasks cannot be read, so a compaction may be running"
-    return "waiting for compaction to end: " + "; ".join(t.describe() for t in tasks)
+        text = "waiting: the running tasks cannot be read, so a compaction may be running"
+    else:
+        text = "waiting for compaction to end: " + "; ".join(t.describe() for t in tasks)
+    if stalled:
+        text += "; ignoring stalled: " + "; ".join(s.describe() for s in stalled)
+    return text
+
+
+def compaction_stalled_line(stalled: tuple[StalledCompaction, ...]) -> str:
+    noun = "a stalled compaction" if len(stalled) == 1 else f"{len(stalled)} stalled compactions"
+    return f"ignoring {noun}: " + "; ".join(s.describe() for s in stalled)
 
 
 _WAIT_OUTCOMES = {

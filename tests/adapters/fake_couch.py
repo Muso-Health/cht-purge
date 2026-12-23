@@ -52,6 +52,8 @@ class FakeCouch:
     cluster_nodes: list[str] = field(default_factory=lambda: ["couchdb@node1", "couchdb@node2"])
     down_nodes: set[str] = field(default_factory=set)
     active_tasks: list[dict[str, Any]] = field(default_factory=list)
+    date: str | None = None
+    """The Date header of the answer to ``/_active_tasks``; none when unset."""
     database_sizes: dict[str, int] = field(
         default_factory=lambda: {"file": 9000, "external": 5000, "active": 6000}
     )
@@ -126,7 +128,8 @@ class FakeCouch:
         ):
             return self._purge_config(parts[1], parts[4])
         if method == "GET" and parts == ["_active_tasks"]:
-            return httpx.Response(200, json=self.active_tasks)
+            headers = {"date": self.date} if self.date is not None else None
+            return httpx.Response(200, json=self.active_tasks, headers=headers)
         if method == "GET" and parts == ["api", "v2", "monitoring"]:
             return httpx.Response(200, json=self.monitoring)
         if method == "GET" and parts == ["api", "info"]:

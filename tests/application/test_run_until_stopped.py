@@ -19,6 +19,7 @@ from cht_purge.domain.compaction import (
     CompactionPolicy,
     CompactionRule,
     CompactionWaitEnd,
+    StalledCompaction,
     WaitOutcome,
 )
 from cht_purge.domain.health import ActiveTask, ClusterHealth, CompactionKind, ProbeSample
@@ -1085,9 +1086,11 @@ class TestCompactions:
     def test_waiting_is_reported(self) -> None:
         world = World(config=waiting_for(index=3600))
         world.cluster.task_script = [(compacting_view(),), ()]
-        seen: list[tuple[ActiveTask, ...]] = []
-        world.runner().execute(RunMode.EXECUTE, max_batches=1, on_compaction=seen.append)
-        assert seen == [(compacting_view(),)]
+        seen: list[tuple[tuple[ActiveTask, ...], tuple[StalledCompaction, ...]]] = []
+        world.runner().execute(
+            RunMode.EXECUTE, max_batches=1, on_compaction=lambda *wait: seen.append(wait)
+        )
+        assert seen == [((compacting_view(),), ())]
 
     @staticmethod
     def ends(world: World) -> list[CompactionWaitEnd]:
@@ -1096,7 +1099,7 @@ class TestCompactions:
         world.runner().execute(
             RunMode.EXECUTE,
             max_batches=1,
-            on_compaction=starts.append,
+            on_compaction=lambda blocking, _: starts.append(blocking),
             on_compaction_end=ends.append,
         )
         assert len(starts) == len(ends)
@@ -1132,6 +1135,89 @@ class TestCompactions:
 
     def test_no_wait_reports_no_end(self) -> None:
         assert self.ends(World(config=waiting_for(index=3600))) == []
+
+
+REPORTED = datetime(2026, 3, 1, 22, 0, tzinfo=UTC)
+
+
+def reported(task: ActiveTask, idle: float) -> ActiveTask:
+    """``task`` as the server reports it ``idle`` seconds after its last update."""
+    return dataclasses.replace(
+        task, updated_on=REPORTED - timedelta(seconds=idle), reported_at=REPORTED
+    )
+
+
+SUSPENDED = reported(compacting_view(400), 7200)
+
+
+class TestStalledCompactions:
+    def test_a_stalled_compaction_does_not_hold_batches(self) -> None:
+        world = World(config=waiting_for(index=3600, database=3600))
+        world.cluster.tasks = (SUSPENDED,)
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=2)
+        assert report.stop is not None
+        assert report.stop.reason is StopReason.MAX_BATCHES_REACHED
+        assert len(world.store.purge_calls) == 2
+        assert report.timing is not None
+        assert report.timing.phases[Phase.WAITING] == 0
+        (sighting,) = report.compactions
+        assert sighting.stalled_seconds == 7200
+        (run,) = world.audit.runs
+        assert run.compactions == report.compactions
+
+    def test_a_stalled_compaction_that_moves_again_holds_the_next_batch(self) -> None:
+        world = World(config=waiting_for(index=3600))
+        moving = reported(compacting_view(410), 2)
+        world.cluster.task_script = [(SUSPENDED,), (moving,), (), (), ()]
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=2)
+        assert len(world.store.purge_calls) == 2
+        assert report.timing is not None
+        assert report.timing.phases[Phase.WAITING] == 90
+        (sighting,) = report.compactions
+        assert sighting.stalled_seconds == 7200
+
+    def test_continue_ignores_nothing_and_reads_no_tasks(self) -> None:
+        world = World()
+        world.cluster.tasks = (SUSPENDED,)
+        stalled: list[tuple[StalledCompaction, ...]] = []
+        report = world.runner().execute(
+            RunMode.EXECUTE, max_batches=2, on_compaction_stalled=stalled.append
+        )
+        assert world.cluster.task_calls == 0
+        assert stalled == []
+        (sighting,) = report.compactions
+        assert sighting.stalled_seconds is None
+
+    def test_a_stall_is_reported_once_until_the_compaction_moves(self) -> None:
+        world = World(config=waiting_for(index=3600))
+        moving = reported(compacting_view(410), 2)
+        again = reported(compacting_view(410), 900)
+        world.cluster.task_script = [(SUSPENDED,), (SUSPENDED,), (moving,), (again,)]
+        stalled: list[tuple[StalledCompaction, ...]] = []
+        world.runner().execute(RunMode.EXECUTE, max_batches=3, on_compaction_stalled=stalled.append)
+        assert [[(s.task, s.stalled_seconds) for s in each] for each in stalled] == [
+            [(SUSPENDED, 7200)],
+            [(again, 900)],
+        ]
+
+    def test_the_wait_names_the_stalled_compactions_it_ignores(self) -> None:
+        world = World(config=waiting_for(index=3600, database=3600))
+        busy = reported(compacting_database(), 1)
+        world.cluster.task_script = [(SUSPENDED, busy), (SUSPENDED,)]
+        starts: list[tuple[tuple[ActiveTask, ...], tuple[StalledCompaction, ...]]] = []
+        ends: list[CompactionWaitEnd] = []
+        world.runner().execute(
+            RunMode.EXECUTE,
+            max_batches=1,
+            on_compaction=lambda *wait: starts.append(wait),
+            on_compaction_end=ends.append,
+        )
+        ((blocking, ignored),) = starts
+        assert blocking == (busy,)
+        assert [s.task for s in ignored] == [SUSPENDED]
+        (end,) = ends
+        assert end.outcome is WaitOutcome.RESUMED
+        assert [s.task for s in end.stalled] == [SUSPENDED]
 
 
 class TestSpace:

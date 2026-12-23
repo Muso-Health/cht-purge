@@ -203,6 +203,7 @@ def encode_compaction(sighting: CompactionSighting) -> dict[str, Any]:
         "progress": sighting.progress,
         "changes_done": sighting.changes_done,
         "total_changes": sighting.total_changes,
+        "stalled_seconds": sighting.stalled_seconds,
     }
 
 
@@ -217,6 +218,7 @@ def _decode_compaction(data: dict[str, Any]) -> CompactionSighting:
         progress=data["progress"],
         changes_done=data["changes_done"],
         total_changes=data["total_changes"],
+        stalled_seconds=data.get("stalled_seconds"),
     )
 
 

@@ -1,4 +1,5 @@
-from datetime import UTC, datetime
+import dataclasses
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -243,3 +244,25 @@ class TestActiveTask:
     def test_describe_a_task_without_a_database(self) -> None:
         task = ActiveTask(type="replication", database=None, detail="source -> target")
         assert task.describe() == "replication, source -> target"
+
+    def test_idle_time_is_measured_on_the_server_clock(self) -> None:
+        reported = datetime(2026, 3, 1, 22, 0, tzinfo=UTC)
+        task = ActiveTask(
+            type="database_compaction",
+            database=SHARD,
+            updated_on=reported - timedelta(minutes=10),
+            reported_at=reported,
+        )
+        assert task.idle_seconds == 600
+        assert dataclasses.replace(task, reported_at=None).idle_seconds is None
+        assert dataclasses.replace(task, updated_on=None).idle_seconds is None
+
+    def test_an_update_after_the_server_answered_is_no_idle_time(self) -> None:
+        reported = datetime(2026, 3, 1, 22, 0, tzinfo=UTC)
+        task = ActiveTask(
+            type="database_compaction",
+            database=SHARD,
+            updated_on=reported + timedelta(seconds=1),
+            reported_at=reported,
+        )
+        assert task.idle_seconds == 0

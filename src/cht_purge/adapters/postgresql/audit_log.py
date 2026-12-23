@@ -78,15 +78,16 @@ def _outlook(span: WindowSpan | None) -> dict[str, Any]:
 
 _COMPACTIONS = (
     "INSERT INTO run_compaction (list, target, run_id, kind, shard, design_document,"
-    " first_seen, last_seen, phase, progress, changes_done, total_changes)"
+    " first_seen, last_seen, phase, progress, changes_done, total_changes, stalled_seconds)"
     " SELECT f.list, f.target, f.run_id, c.* FROM finished f, unnest("
     "%(c_kind)s::text[], %(c_shard)s::text[], %(c_ddoc)s::text[], %(c_first)s::timestamptz[],"
     " %(c_last)s::timestamptz[], %(c_phase)s::text[], %(c_progress)s::integer[],"
-    " %(c_done)s::bigint[], %(c_total)s::bigint[]) AS c"
+    " %(c_done)s::bigint[], %(c_total)s::bigint[], %(c_stalled)s::double precision[]) AS c"
     " ON CONFLICT (list, target, run_id, kind, shard, design_document) DO UPDATE SET"
     " first_seen = least(run_compaction.first_seen, excluded.first_seen),"
     " last_seen = excluded.last_seen, phase = excluded.phase, progress = excluded.progress,"
-    " changes_done = excluded.changes_done, total_changes = excluded.total_changes"
+    " changes_done = excluded.changes_done, total_changes = excluded.total_changes,"
+    " stalled_seconds = greatest(run_compaction.stalled_seconds, excluded.stalled_seconds)"
 )
 
 
@@ -153,6 +154,7 @@ def _compaction_columns(sightings: tuple[CompactionSighting, ...]) -> dict[str, 
         "c_progress": [s.progress for s in sightings],
         "c_done": [s.changes_done for s in sightings],
         "c_total": [s.total_changes for s in sightings],
+        "c_stalled": [s.stalled_seconds for s in sightings],
     }
 
 
@@ -425,7 +427,7 @@ class PostgresAuditLog:
         run = self._run(row)
         compactions = self._all(
             "SELECT kind, shard, design_document, first_seen, last_seen, phase, progress,"
-            " changes_done, total_changes FROM run_compaction"
+            " changes_done, total_changes, stalled_seconds FROM run_compaction"
             " WHERE list = %(list)s AND target = %(target)s AND run_id = %(run_id)s"
             " ORDER BY first_seen, kind DESC, shard, design_document",
             {**self._key(), "run_id": run.run_id},

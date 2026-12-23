@@ -1,3 +1,4 @@
+import dataclasses
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -6,9 +7,11 @@ from cht_purge.domain.compaction import (
     CompactionAction,
     CompactionLog,
     CompactionPolicy,
+    CompactionProgress,
     CompactionRule,
     CompactionSighting,
     CompactionWait,
+    StallClock,
     WaitVerdict,
 )
 from cht_purge.domain.health import ActiveTask, CompactionKind
@@ -239,3 +242,165 @@ class TestCompactionWait:
         waiting = CompactionWait(policy, "medic")
         waiting.read(None, 0)
         assert waiting.read(None, 60) is WaitVerdict.EXCEEDED
+
+
+NOW = datetime(2026, 3, 1, 22, 0, tzinfo=UTC)
+
+
+def suspended(idle: float, *, kind: str = "view_compaction", done: int = 400) -> ActiveTask:
+    """A compaction as the server reported it ``idle`` seconds after its last update."""
+    return ActiveTask(
+        type=kind,
+        database="shards/a/medic.1",
+        design_document="_design/x" if kind == "view_compaction" else None,
+        phase="ids",
+        progress=done // 10,
+        changes_done=done,
+        total_changes=1000,
+        updated_on=NOW - timedelta(seconds=idle),
+        reported_at=NOW,
+    )
+
+
+def unclocked(done: int = 400) -> ActiveTask:
+    """A compaction reported without the server's clock."""
+    return dataclasses.replace(suspended(0, done=done), reported_at=None)
+
+
+def watching(stalled_after: float = 600, index: float = 3600) -> CompactionWait:
+    policy = CompactionPolicy(
+        index=CompactionRule(CompactionAction.WAIT, index),
+        database=CompactionRule(CompactionAction.WAIT, index),
+        stalled_after_seconds=stalled_after,
+    )
+    return CompactionWait(policy, "medic")
+
+
+class TestStalledAfter:
+    def test_ten_minutes_is_the_default(self) -> None:
+        assert CompactionPolicy().stalled_after_seconds == 600
+
+    @pytest.mark.parametrize("seconds", [0, -1])
+    def test_must_be_positive(self, seconds: float) -> None:
+        with pytest.raises(ValueError, match="stalled_after_seconds"):
+            CompactionPolicy(stalled_after_seconds=seconds)
+
+
+class TestStalledByServerClock:
+    def test_a_compaction_without_progress_for_long_enough_lets_the_batch_go(self) -> None:
+        waiting = watching()
+        assert waiting.read((suspended(600),), 0) is WaitVerdict.GO
+        assert waiting.blocking == ()
+        (stalled,) = waiting.stalled
+        assert stalled.task == suspended(600)
+        assert stalled.stalled_seconds == 600
+        assert stalled.measured_by is StallClock.SERVER
+
+    def test_a_compaction_updated_recently_still_holds(self) -> None:
+        waiting = watching()
+        assert waiting.read((suspended(599),), 0) is WaitVerdict.HOLD
+        assert waiting.blocking == (suspended(599),)
+        assert waiting.stalled == ()
+
+    def test_a_stalled_compaction_that_moves_again_holds_the_next_check(self) -> None:
+        waiting = watching()
+        assert waiting.read((suspended(7200),), 0) is WaitVerdict.GO
+        assert waiting.read((suspended(5, done=410),), 30) is WaitVerdict.HOLD
+        assert waiting.stalled == ()
+
+    def test_only_the_progressing_compaction_holds(self) -> None:
+        waiting = watching()
+        busy = suspended(1, kind="database_compaction")
+        assert waiting.read((suspended(7200), busy), 0) is WaitVerdict.HOLD
+        assert waiting.blocking == (busy,)
+        assert [s.task for s in waiting.stalled] == [suspended(7200)]
+
+    def test_a_held_wait_ends_when_what_holds_it_stalls(self) -> None:
+        waiting = watching(stalled_after=60)
+        assert waiting.read((suspended(0),), 0) is WaitVerdict.HOLD
+        for at in (30, 60):
+            assert waiting.read((suspended(at + 30),), at) is WaitVerdict.HOLD
+        assert waiting.read((suspended(120),), 90) is WaitVerdict.GO
+
+    def test_compactions_the_policy_ignores_are_never_called_stalled(self) -> None:
+        policy = CompactionPolicy(database=CompactionRule(CompactionAction.WAIT, 60))
+        waiting = CompactionWait(policy, "medic")
+        assert waiting.read((suspended(7200),), 0) is WaitVerdict.GO
+        assert waiting.stalled == ()
+
+    def test_unreadable_tasks_still_hold(self) -> None:
+        waiting = watching()
+        waiting.read((suspended(7200),), 0)
+        assert waiting.read(None, 30) is WaitVerdict.HOLD
+        assert waiting.stalled == ()
+
+    def test_describe(self) -> None:
+        waiting = watching()
+        waiting.read((suspended(7200),), 0)
+        assert waiting.stalled[0].describe() == (
+            "index compaction of _design/x on shards/a/medic.1, phase ids, 400/1000 (40%), "
+            "no progress for 7200s"
+        )
+
+
+class TestStalledBySuccessiveReadings:
+    def test_a_compaction_first_seen_holds_until_it_has_not_moved_for_long_enough(self) -> None:
+        waiting = watching()
+        assert waiting.read((unclocked(),), 0) is WaitVerdict.HOLD
+        assert waiting.read((unclocked(),), 599) is WaitVerdict.HOLD
+        assert waiting.read((unclocked(),), 600) is WaitVerdict.HOLD
+        (stalled,) = waiting.stalled
+        assert (stalled.stalled_seconds, stalled.measured_by) == (600, StallClock.READINGS)
+        assert waiting.read((unclocked(),), 630) is WaitVerdict.HOLD
+        assert waiting.read((unclocked(),), 660) is WaitVerdict.GO
+
+    def test_progress_restarts_the_count(self) -> None:
+        waiting = watching()
+        waiting.read((unclocked(400),), 0)
+        assert waiting.read((unclocked(401),), 500) is WaitVerdict.HOLD
+        assert waiting.read((unclocked(401),), 1000) is WaitVerdict.HOLD
+        assert waiting.stalled == ()
+        waiting.read((unclocked(401),), 1100)
+        assert len(waiting.stalled) == 1
+
+    def test_a_new_update_time_is_progress(self) -> None:
+        waiting = watching()
+        task = unclocked()
+        waiting.read((task,), 0)
+        later = dataclasses.replace(task, updated_on=NOW + timedelta(seconds=1))
+        waiting.read((later,), 600)
+        assert waiting.stalled == ()
+
+    def test_readings_are_shared_across_the_waits_of_a_run(self) -> None:
+        policy = CompactionPolicy(
+            index=CompactionRule(CompactionAction.WAIT, 3600), clear_readings=1
+        )
+        progress = CompactionProgress(policy.stalled_after_seconds)
+        first = CompactionWait(policy, "medic", progress)
+        first.read((unclocked(),), 0)
+        second = CompactionWait(policy, "medic", progress)
+        assert second.read((unclocked(),), 600) is WaitVerdict.GO
+
+    def test_a_compaction_that_disappears_is_forgotten(self) -> None:
+        waiting = watching()
+        waiting.read((unclocked(),), 0)
+        waiting.read((), 300)
+        waiting.read((unclocked(),), 600)
+        assert waiting.stalled == ()
+
+
+class TestStalledSightings:
+    def test_a_sighting_keeps_the_longest_time_it_was_ignored_as_stalled(self) -> None:
+        log = CompactionLog("medic")
+        waiting = watching()
+        waiting.read((suspended(7200),), 0)
+        log.observe(T0, (suspended(7200),), waiting.stalled)
+        log.observe(T0 + timedelta(minutes=1), (suspended(30),))
+        (sighting,) = log.sightings
+        assert sighting.stalled_seconds == 7200
+        assert sighting.describe().endswith(", ignored as stalled after 7200s without progress")
+
+    def test_a_progressing_compaction_was_never_stalled(self) -> None:
+        log = CompactionLog("medic")
+        log.observe(T0, (suspended(30),))
+        assert log.sightings[0].stalled_seconds is None

@@ -47,6 +47,7 @@ COMPACTIONS = (
         progress=1,
         changes_done=347_604,
         total_changes=55_988_339,
+        stalled_seconds=7200.0,
     ),
     CompactionSighting(
         CompactionKind.DATABASE,

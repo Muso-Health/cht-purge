@@ -5,6 +5,8 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
+from datetime import datetime
+from email.utils import parsedate_to_datetime
 
 import httpx
 
@@ -25,6 +27,16 @@ class JsonResponse:
     status: int
     body: object
     latency_ms: float
+    server_time: datetime | None = None
+    """The server's clock when it answered, from the Date header, if readable."""
+
+
+def _server_time(response: httpx.Response) -> datetime | None:
+    try:
+        moment = parsedate_to_datetime(response.headers.get("date", ""))
+    except (TypeError, ValueError):
+        return None
+    return moment if moment.tzinfo is not None else None
 
 
 POOL_LIMITS = httpx.Limits(
@@ -144,7 +156,7 @@ class JsonHttp:
             raise UnexpectedResponseError(
                 f"{method} {path}: response is not JSON ({response.headers.get('content-type')})"
             ) from error
-        return JsonResponse(response.status_code, parsed, latency_ms)
+        return JsonResponse(response.status_code, parsed, latency_ms, _server_time(response))
 
     def _exchange(
         self,

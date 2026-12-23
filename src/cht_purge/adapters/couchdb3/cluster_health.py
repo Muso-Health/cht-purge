@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 from cht_purge.adapters.http import JsonHttp
 from cht_purge.adapters.json_values import as_list, as_object, as_str, field, optional_int
 from cht_purge.adapters.parallel import probe_pool
@@ -53,10 +55,12 @@ class CouchDB3ClusterHealth:
         )
 
     def active_tasks(self) -> tuple[ActiveTask, ...]:
-        """Every task, of any type, read leniently: an odd field is dropped, never fatal."""
+        """Every task, of any type, read leniently: an odd field is dropped, never fatal. Each
+        carries the server's clock of the answer, to tell how long it has not progressed."""
+        response = self._http.get("/_active_tasks")
         return tuple(
-            _task(as_object(item, "_active_tasks entry"))
-            for item in as_list(self._http.get("/_active_tasks").body, "_active_tasks")
+            _task(as_object(item, "_active_tasks entry"), response.server_time)
+            for item in as_list(response.body, "_active_tasks")
         )
 
 
@@ -65,7 +69,17 @@ def _text(task: dict[str, object], key: str) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _task(task: dict[str, object]) -> ActiveTask:
+def _moment(task: dict[str, object], key: str) -> datetime | None:
+    seconds = optional_int(task, key)
+    if seconds is None:
+        return None
+    try:
+        return datetime.fromtimestamp(seconds, UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _task(task: dict[str, object], reported_at: datetime | None) -> ActiveTask:
     source, target = _text(task, "source"), _text(task, "target")
     detail = f"source {source} -> target {target}" if source and target else None
     return ActiveTask(
@@ -79,4 +93,6 @@ def _task(task: dict[str, object]) -> ActiveTask:
         total_changes=optional_int(task, "total_changes"),
         node=_text(task, "node"),
         detail=detail,
+        updated_on=_moment(task, "updated_on"),
+        reported_at=reported_at,
     )

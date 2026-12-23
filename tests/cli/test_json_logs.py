@@ -198,6 +198,74 @@ class TestCompactions:
         assert "wait for compaction exceeded its maximum after 60s, 3 readings" in cli.output
 
 
+SUSPENDED_VIEW = {**VIEW_COMPACTION, "updated_on": 1700000000}
+BUSY_DATABASE = {
+    "node": "couchdb@node2",
+    "type": "database_compaction",
+    "database": "shards/00000000-1fffffff/medic.1700000000",
+    "phase": "document_copy",
+    "progress": 20,
+    "changes_done": 200,
+    "total_changes": 1000,
+    "updated_on": 1700007190,
+}
+TWO_HOURS_LATER = "Wed, 15 Nov 2023 00:13:20 GMT"
+
+
+class TestStalledCompactions:
+    def test_a_stalled_compaction_is_ignored_and_reported(self, cli: Cli) -> None:
+        cli.data["compaction"] = {"index": {"action": "wait"}, "database": {"action": "wait"}}
+        cli.couch.active_tasks = [SUSPENDED_VIEW]
+        cli.couch.date = TWO_HOURS_LATER
+        assert cli("run", *EXECUTE, "--max-batches", "1", "--log-format", "json") == EXIT_OK
+        assert of_kind(cli, "compaction_wait") == []
+        (stalled,) = of_kind(cli, "compaction_stalled")
+        assert stalled["severity"] == "NOTICE"
+        assert stalled["message"] == (
+            "ignoring a stalled compaction: index compaction of _design/medic-client on "
+            "shards/e0000000-ffffffff/medic.1700000000, phase ids, 347604/55988339 (0%), "
+            "no progress for 7200s"
+        )
+        (compaction,) = stalled["compactions"]
+        assert compaction["phase"] == "ids"
+        assert compaction["progress"] == 0
+        assert compaction["stalled_seconds"] == 7200
+        assert compaction["measured_by"] == "server"
+        assert len(cli.couch.purge_requests()) == 1
+        (stop,) = of_kind(cli, "run_stopped")
+        assert stop["stop_reason"] == "max_batches_reached"
+        assert stop["compactions"][0]["stalled_seconds"] == 7200
+
+    def test_the_summary_says_a_compaction_was_ignored(self, cli: Cli) -> None:
+        cli.data["compaction"] = {"index": {"action": "wait"}}
+        cli.couch.active_tasks = [SUSPENDED_VIEW]
+        cli.couch.date = TWO_HOURS_LATER
+        assert cli("run", *EXECUTE, "--max-batches", "1") == EXIT_OK
+        assert "ignored as stalled after 7200s without progress" in cli.out.getvalue()
+        assert "ignoring a stalled compaction: index compaction" in cli.output
+
+    def test_a_wait_names_the_stalled_compactions_it_ignores(self, cli: Cli) -> None:
+        cli.data["compaction"] = {
+            "index": {"action": "wait"},
+            "database": {"action": "wait", "max_wait_seconds": 60},
+        }
+        cli.couch.active_tasks = [SUSPENDED_VIEW, BUSY_DATABASE]
+        cli.couch.date = TWO_HOURS_LATER
+        assert cli("run", *EXECUTE, "--log-format", "json") == EXIT_OK
+        (wait,) = of_kind(cli, "compaction_wait")
+        assert [c["type"] for c in wait["compactions"]] == ["database_compaction"]
+        (ignored,) = wait["stalled"]
+        assert (ignored["type"], ignored["stalled_seconds"]) == ("view_compaction", 7200)
+        assert wait["message"].endswith(
+            "; ignoring stalled: index compaction of _design/medic-client on "
+            "shards/e0000000-ffffffff/medic.1700000000, phase ids, 347604/55988339 (0%), "
+            "no progress for 7200s"
+        )
+        (ended,) = of_kind(cli, "compaction_wait_ended")
+        assert ended["outcome"] == "exceeded"
+        assert [c["type"] for c in ended["stalled"]] == ["view_compaction"]
+
+
 class TestSpace:
     def test_the_summary_shows_how_each_size_changed(self, cli: Cli) -> None:
         cli.couch.database_sizes = {"file": 9_000_000_000, "active": 6_000_000_000}

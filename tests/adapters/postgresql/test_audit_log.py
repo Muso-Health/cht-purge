@@ -296,6 +296,26 @@ def test_compactions_seen_are_kept_with_the_run(
     ]
 
 
+def test_a_compaction_ignored_as_stalled_keeps_how_long_it_had_not_moved(
+    audit: PostgresAuditLog, database: Database
+) -> None:
+    run = started()
+    audit.start_run(run)
+    finished = dataclasses.replace(
+        run, finished_at=T0.replace(minute=9), stop=None, compactions=COMPACTIONS
+    )
+    audit.finish_run(finished)
+    stalled = dataclasses.replace(COMPACTIONS[0], stalled_seconds=9000.0)
+    audit.finish_run(dataclasses.replace(finished, compactions=(stalled, COMPACTIONS[1])))
+    last = audit.last_run()
+    assert last is not None
+    assert last.compactions == (stalled, COMPACTIONS[1])
+    reported = database.connection.execute(
+        "SELECT kind, stalled_seconds FROM report_compactions ORDER BY first_seen"
+    ).fetchall()
+    assert reported == [("index", 9000.0), ("database", None)]
+
+
 def test_a_run_without_compactions(audit: PostgresAuditLog) -> None:
     run = started()
     audit.start_run(run)

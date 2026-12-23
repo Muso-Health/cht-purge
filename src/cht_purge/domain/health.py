@@ -46,7 +46,9 @@ class ActiveTask:
     """A task the server reported as running, as it reported it.
 
     ``type`` is the reported type, kept even when unknown; ``database`` is a shard name such as
-    ``shards/<range>/<db>.<ts>``; ``index`` names a Nouveau index.
+    ``shards/<range>/<db>.<ts>``; ``index`` names a Nouveau index. ``updated_on`` is when the
+    task last reported progress and ``reported_at`` the server's clock when it answered, both
+    on the server's clock.
     """
 
     type: str
@@ -59,6 +61,15 @@ class ActiveTask:
     total_changes: int | None = None
     node: str | None = None
     detail: str | None = None
+    updated_on: datetime | None = None
+    reported_at: datetime | None = None
+
+    @property
+    def idle_seconds(self) -> float | None:
+        """How long the task had reported no progress when the server answered, if known."""
+        if self.updated_on is None or self.reported_at is None:
+            return None
+        return max((self.reported_at - self.updated_on).total_seconds(), 0.0)
 
     @property
     def kind(self) -> TaskKind:

@@ -1,6 +1,7 @@
 import json
 import threading
 import time
+from datetime import UTC, datetime
 from typing import ClassVar
 
 import httpx
@@ -254,6 +255,35 @@ class TestClusterHealth:
         (task,) = CouchDB3ClusterHealth(http(couch)).active_tasks()
         assert task.compaction is CompactionKind.INDEX
         assert [r.url.path for r in couch.requests] == ["/_active_tasks"]
+
+    def test_a_task_carries_its_update_time_and_the_server_clock(self, couch: FakeCouch) -> None:
+        couch.active_tasks = list(COUCHDB3_ACTIVE_TASKS[:1])
+        couch.date = "Tue, 14 Nov 2023 22:20:00 GMT"
+        (task,) = CouchDB3ClusterHealth(http(couch)).active_tasks()
+        assert task.updated_on == datetime.fromtimestamp(1700000010, UTC)
+        assert task.reported_at == datetime(2023, 11, 14, 22, 20, tzinfo=UTC)
+        assert task.idle_seconds == 1700000400 - 1700000010
+
+    @pytest.mark.parametrize("date", [None, "yesterday", ""])
+    def test_without_a_readable_server_clock_idle_time_is_unknown(
+        self, couch: FakeCouch, date: str | None
+    ) -> None:
+        couch.active_tasks = list(COUCHDB3_ACTIVE_TASKS[:1])
+        couch.date = date
+        (task,) = CouchDB3ClusterHealth(http(couch)).active_tasks()
+        assert task.updated_on is not None
+        assert task.reported_at is None
+        assert task.idle_seconds is None
+
+    @pytest.mark.parametrize("updated_on", ["soon", 10**30])
+    def test_a_task_without_a_usable_update_time_has_none(
+        self, couch: FakeCouch, updated_on: object
+    ) -> None:
+        couch.active_tasks = [{"type": "database_compaction", "updated_on": updated_on}]
+        couch.date = "Tue, 14 Nov 2023 22:20:00 GMT"
+        (task,) = CouchDB3ClusterHealth(http(couch)).active_tasks()
+        assert task.updated_on is None
+        assert task.idle_seconds is None
 
     def test_odd_task_fields_never_fail_the_probe(self, couch: FakeCouch) -> None:
         couch.active_tasks = [

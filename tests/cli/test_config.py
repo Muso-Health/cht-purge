@@ -656,6 +656,7 @@ class TestCompactionPolicy:
         data["compaction"] = {
             "poll_interval_seconds": 60,
             "clear_readings": 5,
+            "stalled_after_seconds": 1800,
             "index": {"action": "wait", "max_wait_seconds": 7200},
             "database": {"action": "continue"},
         }
@@ -664,7 +665,15 @@ class TestCompactionPolicy:
             database=CompactionRule(CompactionAction.CONTINUE, 3600),
             poll_seconds=60,
             clear_readings=5,
+            stalled_after_seconds=1800,
         )
+
+    @pytest.mark.parametrize("seconds", [0, -600])
+    def test_the_stall_duration_must_be_positive(self, tmp_path: Path, seconds: int) -> None:
+        data = config_data()
+        data["compaction"] = {"stalled_after_seconds": seconds}
+        errors = errors_of(tmp_path, data)
+        assert "compaction.stalled_after_seconds: must be greater than 0" in errors
 
     def test_applies_to_every_target(self, tmp_path: Path) -> None:
         data = several_targets_data()
