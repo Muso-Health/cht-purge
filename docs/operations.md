@@ -854,6 +854,39 @@ promote the image, start single dry runs by hand (below), read them, switch to
 `PURGE_MODE=execute` with `CONFIRM_HOST`, promote the same digest again, start
 one real batch by hand, and only then set `SCHEDULER_STATE=enabled`.
 
+### Bringing up a second environment
+
+A second environment, typically production next to test, is a twin of the first
+with its own names. `release.sh` takes any environment name: `./release.sh prod`
+reads `config/prod.env`.
+
+1. **Constants.** Copy the first environment's `.env` file. Give the new one its
+   own job, scheduler job, service accounts, four secrets, database and database
+   user; `release.sh` refuses a job, scheduler job, secret or database shared
+   with another file in `config/`. The project, the image repository and the
+   Cloud SQL instance may be shared. Start with `PURGE_MODE=dry-run`,
+   `SCHEDULER_STATE=paused` and a low `UP_TO_PARTITION`; set `PRODUCTION=true`
+   for production.
+2. **Target configuration.** Copy the first environment's YAML, change
+   `instance`, then review what depends on the instance rather than on the tool:
+   watched indexes, thresholds, operating windows and the exclusion covering
+   CHT's scheduled purge. Check it with `cht-purge check-config`, and compare
+   both pairs of files with `diff`: only intended differences should remain.
+3. **Cloud resources.** Repeat the one-time setup for the new names, including
+   read access to the candidate bucket. On a shared Cloud SQL instance, check
+   its free disk space first: each environment holds its own full candidate list.
+4. **Release** the image tested in the first environment, by digest, then allow
+   the scheduler's service account to start the new job.
+5. **Import** the candidates. Outcomes are not shared between environments. Make
+   sure the list was exported from this instance, or from one with the same
+   document ids.
+6. **Pilot** as in [Running a pilot](#running-a-pilot), passing `--execute` by
+   hand while the job's own arguments stay in dry run.
+7. **Schedule last.** Set `PURGE_MODE=execute` and `SCHEDULER_STATE=enabled`, and
+   release the same digest again. A configuration-only release does not touch
+   the schedule, and `gcloud scheduler jobs resume` works only once a full
+   release has created it.
+
 ### Importing candidates into Cloud SQL
 
 Import as an execution of the job, reading the bucket directly

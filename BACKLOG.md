@@ -80,7 +80,16 @@ Deliberately left out, or unresolved.
   are run by hand with `--args`. A schedule per target, or a run that takes
   the targets in order, would automate the related documents too.
 - **Alerting.** Failed executions are visible on the platform; alert policies
-  and notification channels are left to the operator.
+  and notification channels are left to the operator. A production environment
+  therefore starts with nobody told when a scheduled run fails: the one-time
+  setup should create an alert on failed executions of the job.
+- **Shared Cloud SQL instance.** Two environments may keep their databases on
+  one instance. They then share its disk, memory and connections: an import or
+  an outage on one side affects the other, and each holds a full candidate
+  list. `release.sh` checks the database name only, not the free space.
+- **Drift between environments.** Twin environments are kept alike by comparing
+  their git-ignored files by hand. A command could list the differences and
+  flag the unexpected ones.
 
 ## Database
 
@@ -229,6 +238,18 @@ Deliberately left out, or unresolved.
 - **Windows support.** The JSON Lines audit lock uses POSIX `flock`.
 - **CSV records spanning several lines** are not supported.
 - **Live integration tests** against a disposable CouchDB 3 and CHT in CI.
+- **No hold after a serious alarm.** A run that stops on an alarm
+  (`partial_purge`, `purge_failed`, `node_missing`, `index_rebuild_alarm`)
+  does not prevent the next one: the schedule starts it at the next hour, and
+  it purges again if its first health check passes. For production, a serious
+  alarm should hold the target until a person clears it. Until then, the
+  operator pauses the schedule by hand.
+- **Repeating runs up to a partition limit.** A run ends at `max_run_minutes`,
+  so finishing a partition by hand takes a shell loop around the job that
+  continues after `max_duration_reached` and stops on anything else.
+- **Origin of a candidate list.** The tool cannot tell which instance a list
+  was exported from. A list from another instance shows only as many `absent`
+  candidates; the eligibility rules still protect every document found.
 - **Cause of the pilot's miscounted summary.** A run summary once counted 4
   batches and 346 documents where 5 and 446 had been purged, after a batch
   that ended with `index_catch_up_timeout`. Counts now come from the run itself
