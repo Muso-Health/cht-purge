@@ -77,6 +77,8 @@ def encode(record: BatchRecord) -> dict[str, Any]:
                 "seconds": c.seconds,
                 "pending_changes": c.pending_changes,
                 "purge_seq_behind": c.purge_seq_behind,
+                "initial_pending_changes": c.initial_pending_changes,
+                "initial_purge_seq_behind": c.initial_purge_seq_behind,
             }
             for c in record.catch_up
         ],
@@ -395,6 +397,8 @@ def decode(data: dict[str, Any]) -> BatchRecord:
                 c["seconds"],
                 int(c["pending_changes"]),
                 int(c["purge_seq_behind"]),
+                c.get("initial_pending_changes"),
+                c.get("initial_purge_seq_behind"),
             )
             for c in data["catch_up"]
         ),

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
+from statistics import median
 from types import MappingProxyType
 
 
@@ -100,3 +101,23 @@ class RunTiming:
         if self.wall_seconds <= 0:
             return None
         return count * 3600 / self.wall_seconds
+
+
+LONG_CATCH_UP_SECONDS = 30.0
+"""A batch that waits longer than this for its indexes counts as a long wait."""
+
+
+@dataclass(frozen=True)
+class CatchUpWaits:
+    """How long the batches of a run waited for the indexes, before and after their purge."""
+
+    median_seconds: float
+    max_seconds: float
+    long_waits: int
+    """Batches that waited more than ``LONG_CATCH_UP_SECONDS``."""
+
+    @classmethod
+    def of(cls, seconds: Sequence[float]) -> CatchUpWaits | None:
+        if not seconds:
+            return None
+        return cls(median(seconds), max(seconds), sum(s > LONG_CATCH_UP_SECONDS for s in seconds))

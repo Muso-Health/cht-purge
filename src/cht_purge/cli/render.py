@@ -30,7 +30,7 @@ from cht_purge.domain.run import BatchResult, RunMode
 from cht_purge.domain.schedule import WindowState
 from cht_purge.domain.space import SpaceReading, space_change
 from cht_purge.domain.stop import Stop
-from cht_purge.domain.timing import Phase, RunTiming
+from cht_purge.domain.timing import LONG_CATCH_UP_SECONDS, CatchUpWaits, Phase, RunTiming
 from cht_purge.domain.verification import VerificationBatch, VerificationPass, VerificationScope
 
 from .config import Config, ConfigFile
@@ -377,6 +377,14 @@ def times_lines(
     return lines
 
 
+def catch_up_waits_line(waits: CatchUpWaits) -> str:
+    return (
+        f"index catch-up per batch: median {duration(waits.median_seconds)}, "
+        f"longest {duration(waits.max_seconds)}, "
+        f"{waits.long_waits} batch(es) over {LONG_CATCH_UP_SECONDS:g}s"
+    )
+
+
 def limits_line(limits: PurgeLimits) -> str:
     def known(value: int | None) -> str:
         return "unknown" if value is None else str(value)
@@ -402,6 +410,8 @@ def run_summary(report: RunReport) -> list[str]:
             report.started_at, report.finished_at, report.timing, report.batches, report.purged
         )
     )
+    if report.catch_up_waits is not None:
+        lines.append(catch_up_waits_line(report.catch_up_waits))
     lines.extend(compaction_lines(report.compactions))
     lines.extend(pace_lines(report.paces, report.pace_override))
     lines.extend(space_lines(report.space_start, report.space_end))

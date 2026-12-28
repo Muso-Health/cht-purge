@@ -1,3 +1,5 @@
+import dataclasses
+
 import pytest
 
 from cht_purge.domain.batch import BatchSize, PurgeStatus
@@ -17,6 +19,7 @@ from cht_purge.domain.run import (
     RunMode,
 )
 from cht_purge.domain.stop import RunEnd, Stop, StopReason, run_end
+from cht_purge.domain.timing import CatchUpWaits, Phase, PhaseTimes
 
 from .builders import record
 
@@ -258,3 +261,13 @@ class TestPartitionLimit:
     def test_must_name_a_partition(self) -> None:
         with pytest.raises(ValueError, match="partition"):
             PartitionLimit(" ")
+
+
+def test_the_run_keeps_the_catch_up_wait_of_every_batch_that_waited() -> None:
+    run = start()
+    assert run.catch_up_waits is None
+    waits = (PhaseTimes({Phase.CATCH_UP: 2.0}), PhaseTimes(), PhaseTimes({Phase.CATCH_UP: 62.0}))
+    for number, phases in enumerate(waits, start=1):
+        run.begin(slice_of("a", "b"))
+        run.record(dataclasses.replace(record(number=number), phases=phases))
+    assert run.catch_up_waits == CatchUpWaits(32.0, 62.0, 1)

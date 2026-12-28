@@ -1,6 +1,6 @@
 import pytest
 
-from cht_purge.domain.timing import Phase, PhaseTimes, RunTiming
+from cht_purge.domain.timing import CatchUpWaits, Phase, PhaseTimes, RunTiming
 
 
 class TestPhaseTimes:
@@ -40,3 +40,12 @@ class TestRunTiming:
 
     def test_no_rate_for_an_instant_run(self) -> None:
         assert RunTiming.of(0.0, PhaseTimes()).per_hour(5) is None
+
+
+class TestCatchUpWaits:
+    def test_nothing_measured(self) -> None:
+        assert CatchUpWaits.of([]) is None
+
+    def test_median_maximum_and_long_waits(self) -> None:
+        assert CatchUpWaits.of([1.0, 62.0, 30.0, 3.0]) == CatchUpWaits(16.5, 62.0, 1)
+        assert CatchUpWaits.of([63.0, 1.0, 40.0]) == CatchUpWaits(40.0, 63.0, 2)

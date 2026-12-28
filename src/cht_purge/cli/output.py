@@ -28,6 +28,7 @@ from cht_purge.domain.health import ActiveTask
 from cht_purge.domain.retry import Retry
 from cht_purge.domain.space import space_change
 from cht_purge.domain.stop import RunEnd
+from cht_purge.domain.timing import LONG_CATCH_UP_SECONDS, CatchUpWaits
 from cht_purge.domain.verification import VerificationBatch
 
 from . import render
@@ -249,6 +250,7 @@ class JsonOutput:
                 }
                 for c in space_change(report.space_start, report.space_end)
             ],
+            catch_up_wait=_waits(report.catch_up_waits),
             exit_code=exit_code,
         )
 
@@ -371,6 +373,16 @@ class JsonOutput:
             **fields,
         }
         print(json.dumps(entry, default=str, separators=(",", ":")), file=stream, flush=True)
+
+
+def _waits(waits: CatchUpWaits | None) -> dict[str, float] | None:
+    if waits is None:
+        return None
+    return {
+        "median_seconds": waits.median_seconds,
+        "max_seconds": waits.max_seconds,
+        f"batches_over_{LONG_CATCH_UP_SECONDS:g}s": waits.long_waits,
+    }
 
 
 def _task(task: ActiveTask) -> dict[str, object]:

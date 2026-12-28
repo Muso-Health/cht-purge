@@ -116,6 +116,19 @@ def test_the_stop_event_carries_the_times(cli: Cli) -> None:
     assert stop["batches_per_hour"] == 240.0
     (batch, _) = of_kind(cli, "batch")
     assert batch["batch"]["duration_seconds"] == 0.0
+    assert stop["catch_up_wait"] == {
+        "median_seconds": 0.0,
+        "max_seconds": 0.0,
+        "batches_over_30s": 0,
+    }
+
+
+def test_the_summary_shows_the_catch_up_waits(cli: Cli) -> None:
+    assert cli("run", *EXECUTE) == EXIT_OK
+    assert (
+        "index catch-up per batch: median 0.0s, longest 0.0s, 0 batch(es) over 30s"
+        in cli.out.getvalue()
+    )
 
 
 VIEW_COMPACTION = {

@@ -34,6 +34,9 @@ class IndexCatchUp:
     seconds: float | None
     pending_changes: int
     purge_seq_behind: int
+    initial_pending_changes: int | None = None
+    initial_purge_seq_behind: int | None = None
+    """How far behind the first observation of the wait found it; ``None`` in older records."""
 
 
 @dataclass(frozen=True)

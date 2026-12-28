@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from cht_purge.adapters.audit_codec import decode, encode
 from cht_purge.adapters.jsonl_audit import AuditLogError, JsonlAuditLog
 from cht_purge.application.ports import AuditLogBusyError
 from cht_purge.domain.audit import BatchRecord, IndexCatchUp, PurgeOutcome, RunRecord
@@ -103,7 +104,7 @@ def full_record(number: int = 1) -> BatchRecord:
         database_after=db_after,
         catch_up=(
             IndexCatchUp(WatchedIndex.view("medic"), True, 10.0, 0, 0),
-            IndexCatchUp(WatchedIndex.nouveau("medic", "contacts"), False, None, 4, 1),
+            IndexCatchUp(WatchedIndex.nouveau("medic", "contacts"), False, None, 4, 1, 9, 100),
         ),
         health=HealthSnapshot(
             taken_at=T0.replace(minute=1),
@@ -312,3 +313,12 @@ def test_reads_indexer_tasks_of_earlier_records_as_tasks_of_unknown_type(tmp_pat
         55988339,
     )
     assert not task.builds_index
+
+
+def test_reads_records_written_before_the_initial_lag_was_kept() -> None:
+    line = encode(full_record())
+    for index in line["catch_up"]:
+        del index["initial_pending_changes"], index["initial_purge_seq_behind"]
+    second = decode(line).catch_up[1]
+    assert (second.initial_pending_changes, second.initial_purge_seq_behind) == (None, None)
+    assert (second.pending_changes, second.purge_seq_behind) == (4, 1)

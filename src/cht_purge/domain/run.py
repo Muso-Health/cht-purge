@@ -14,6 +14,7 @@ from .candidates import CandidateCursor, CandidateSlice
 from .pace import Pace
 from .run_mode import RunMode
 from .stop import Stop, StopReason
+from .timing import CatchUpWaits, Phase
 
 __all__ = [
     "BatchResult",
@@ -107,6 +108,7 @@ class PurgeRun:
         self.retries = 0
         self.paces: tuple[Pace, ...] = ()
         self._results: Counter[BatchResult] = Counter()
+        self._catch_up_seconds: list[float] = []
         self._next_batch_number = next_batch_number
         self._cursor: CandidateCursor | None = None
         self._open: tuple[int, CandidateSlice] | None = None
@@ -175,6 +177,11 @@ class PurgeRun:
             (result, self._results[result]) for result in BatchResult if self._results[result]
         )
 
+    @property
+    def catch_up_waits(self) -> CatchUpWaits | None:
+        """Over the batches that waited for the indexes at all, however shortly."""
+        return CatchUpWaits.of(self._catch_up_seconds)
+
     def record(self, record: BatchRecord) -> BatchRecord:
         """Close the open batch; return its record with the stop reason the run reached, if any."""
         if self._open is None:
@@ -190,6 +197,8 @@ class PurgeRun:
         self.purged += len(record.purged)
         self._results[BatchResult.of(record)] += 1
         self.retries += len(record.retries)
+        if Phase.CATCH_UP in record.phases.seconds:
+            self._catch_up_seconds.append(record.phases[Phase.CATCH_UP])
         if record.pace is not None and record.pace not in self.paces:
             self.paces = (*self.paces, record.pace)
         if record.stop is not None:

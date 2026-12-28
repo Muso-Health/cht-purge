@@ -40,7 +40,7 @@ from cht_purge.domain.run import BatchResult, CandidateSourceChangedError, Purge
 from cht_purge.domain.schedule import Proceed, WaitUntil, WhenClosed, WindowSpan, gate
 from cht_purge.domain.space import SpaceReading
 from cht_purge.domain.stop import Stop, StopReason
-from cht_purge.domain.timing import Phase, RunTiming
+from cht_purge.domain.timing import CatchUpWaits, Phase, RunTiming
 
 from .check_health import CheckHealth, HealthReport
 from .execute_next_batch import ExecuteNextBatch
@@ -87,6 +87,7 @@ class RunReport:
     space_end: SpaceReading | None = None
     paces: tuple[Pace, ...] = ()
     pace_override: PaceOverride | None = None
+    catch_up_waits: CatchUpWaits | None = None
 
 
 class RunUntilStopped:
@@ -213,6 +214,7 @@ class RunUntilStopped:
                 space_end=finished.space_end,
                 paces=finished.paces,
                 pace_override=finished.pace_override,
+                catch_up_waits=run.catch_up_waits,
             )
 
     def _loop(

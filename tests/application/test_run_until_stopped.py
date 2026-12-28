@@ -38,7 +38,7 @@ from cht_purge.domain.schedule import (
     WindowSpan,
 )
 from cht_purge.domain.stop import StopReason
-from cht_purge.domain.timing import Phase, PhaseTimes
+from cht_purge.domain.timing import CatchUpWaits, Phase, PhaseTimes
 
 from .world import INFO, NOUVEAU, VIEW, World, eligible, ineligible, settings
 
@@ -124,6 +124,17 @@ class TestExecute:
         assert [(c.index, c.caught_up) for c in record.catch_up] == [(VIEW, True), (NOUVEAU, True)]
         assert record.catch_up[0].seconds == 15.0
         assert world.clock.sleeps.count(5.0) == 3
+
+    def test_records_how_far_behind_each_index_was_at_first(self) -> None:
+        world = World()
+        world.monitor.polls_to_catch_up = 3
+        world.monitor.pending[VIEW] = 0
+        world.store.before_purge = lambda _: world.store.write(eligible("written-meanwhile"))
+        report = world.runner().execute(RunMode.EXECUTE, max_batches=1)
+        for index in report.records[0].catch_up:
+            assert (index.initial_pending_changes, index.initial_purge_seq_behind) == (1, 1)
+            assert (index.pending_changes, index.purge_seq_behind) == (0, 0)
+        assert report.catch_up_waits == CatchUpWaits(15.0, 15.0, 0)
 
     def test_index_never_more_than_one_batch_behind(self) -> None:
         world = World()
