@@ -6,6 +6,7 @@ Facts encoded here:
 - purge_seq and update_seq are "<number>-<opaque>";
 - POST /{db}/_purge accepts at most 100 ids;
 - GET /{db}/_design/{ddoc}/_info and GET /{db}/_design/{ddoc}/_nouveau_info/{index};
+- GET /{db}/_design/{ddoc} is passed through, and so is GET /{db}/_design/{ddoc}/_view/{view};
 - GET /_active_tasks, /_membership, /_node/{node}/_system, /api/v2/monitoring.
 
 Not verified on the target, taken from the CouchDB 3 documentation and source:
@@ -16,7 +17,9 @@ Not verified on the target, taken from the CouchDB 3 documentation and source:
   in request order;
 - POST /{db}/_all_docs {"keys": [...]} answers one row per key, in order: {"id", "key", "value":
   {"rev"}} for a document, with "deleted": true in value for a deleted one, and
-  {"key", "error": "not_found"} for one that does not exist (purged documents included).
+  {"key", "error": "not_found"} for one that does not exist (purged documents included);
+- a view query with update=true, or GET /{db}/_design/{ddoc}/_nouveau/{index} with q, limit above 0
+  and update=true, answers once the index holds every change made before the request.
 """
 
 from __future__ import annotations
@@ -48,6 +51,8 @@ class FakeCouch:
     purge_seq: int = 0
     views: dict[str, dict[str, Any]] = field(default_factory=dict)
     nouveau: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+    view_functions: dict[str, dict[str, Any]] = field(default_factory=dict)
+    """The ``views`` member of a design document, where a test needs its own."""
     all_nodes: list[str] = field(default_factory=lambda: ["couchdb@node1", "couchdb@node2"])
     cluster_nodes: list[str] = field(default_factory=lambda: ["couchdb@node1", "couchdb@node2"])
     down_nodes: set[str] = field(default_factory=set)
@@ -161,6 +166,12 @@ class FakeCouch:
             and parts[3] == "_nouveau_info"
         ):
             return self._nouveau_info(parts[2], parts[4])
+        if method == "GET" and len(parts) == 3 and parts[1] == "_design":
+            return self._design_document(parts[2])
+        if method == "GET" and len(parts) == 5 and parts[1] == "_design" and parts[3] == "_view":
+            return self._query_view(request, parts[2], parts[4])
+        if method == "GET" and len(parts) == 5 and parts[1] == "_design" and parts[3] == "_nouveau":
+            return self._search_nouveau(request, parts[2], parts[4])
         if method == "GET" and len(parts) == 2:
             return self._open_revs(request, parts[1])
         return httpx.Response(404, json={"error": "not_found"})
@@ -303,7 +314,7 @@ class FakeCouch:
                     "sizes": {"file": 4096, "external": 10, "active": 2048},
                     "signature": "abc",
                     "language": "javascript",
-                    "compact_running": False,
+                    "compact_running": state.get("compacting", False),
                 },
             },
         )
@@ -325,6 +336,29 @@ class FakeCouch:
                 },
             },
         )
+
+    def _design_document(self, ddoc: str) -> httpx.Response:
+        if ddoc not in self.views:
+            return httpx.Response(404, json={"error": "not_found", "reason": "missing"})
+        views = self.view_functions.get(ddoc, {"by_type": {"map": "function (doc) {}"}})
+        return httpx.Response(200, json={"_id": f"_design/{ddoc}", "_rev": "1-a", "views": views})
+
+    def _query_view(self, request: httpx.Request, ddoc: str, view: str) -> httpx.Response:
+        if ddoc not in self.views:
+            return httpx.Response(404, json={"error": "not_found", "reason": "missing"})
+        if request.url.params.get("update", "true") == "true":
+            self.views[ddoc] = {}
+        return httpx.Response(200, json={"total_rows": 7, "offset": 0, "rows": []})
+
+    def _search_nouveau(self, request: httpx.Request, ddoc: str, index: str) -> httpx.Response:
+        params = request.url.params
+        if (ddoc, index) not in self.nouveau:
+            return httpx.Response(404, json={"error": "not_found"})
+        if "q" not in params or int(params.get("limit", "25")) < 1:
+            return httpx.Response(400, json={"error": "query_parse_error"})
+        if params.get("update", "true") == "true":
+            self.nouveau[ddoc, index] = {}
+        return httpx.Response(200, json={"total_hits": 42, "hits": [], "bookmark": "x"})
 
     def _system(self, node: str) -> httpx.Response:
         if node in self.down_nodes or node not in self.all_nodes:

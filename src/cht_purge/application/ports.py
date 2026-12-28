@@ -15,7 +15,7 @@ from cht_purge.domain.candidates import Candidate, CandidateCursor, CandidateSli
 from cht_purge.domain.documents import StoredDocument
 from cht_purge.domain.health import ActiveTask, ApplicationHealth, ClusterHealth
 from cht_purge.domain.identifiers import CandidateId, DocumentId, Revision
-from cht_purge.domain.indexes import DatabaseInfo, IndexState, WatchedIndex
+from cht_purge.domain.indexes import DatabaseInfo, ForcedUpdate, IndexState, WatchedIndex
 from cht_purge.domain.outcomes import Outcome
 from cht_purge.domain.progress import Alert, PartitionProgress
 from cht_purge.domain.retry import Retry
@@ -238,7 +238,21 @@ class VerificationLog(Protocol):
 
 
 class IndexMonitor(Protocol):
-    def observe(self, indexes: Sequence[WatchedIndex]) -> tuple[IndexState, ...]: ...
+    def observe(self, indexes: Sequence[WatchedIndex]) -> tuple[IndexState, ...]:
+        """The state of each index, in order. Read-only: it updates no index."""
+        ...
+
+
+class IndexUpdater(Protocol):
+    """Makes the server bring indexes up to date now. Kept apart from :class:`IndexMonitor`,
+    which only ever reads."""
+
+    def update(
+        self, indexes: Sequence[WatchedIndex], timeout_seconds: float
+    ) -> tuple[ForcedUpdate, ...]:
+        """One result per index, in order, all asked for at once and each within the timeout.
+        Never raises for a request that failed, and never repeats one."""
+        ...
 
 
 class ClusterHealthProbe(Protocol):

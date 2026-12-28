@@ -166,6 +166,12 @@ class TestIndexMonitor:
         assert state.active_bytes == 2048
         assert couch.requests[-1].url.path == "/medic/_design/medic/_info"
 
+    def test_a_view_index_says_whether_it_is_being_compacted(self, couch: FakeCouch) -> None:
+        monitor = CouchDB3IndexMonitor(http(couch), "medic")
+        assert monitor.observe([WatchedIndex.view("medic")])[0].compacting is False
+        couch.views["medic"] = {"compacting": True}
+        assert monitor.observe([WatchedIndex.view("medic")])[0].compacting is True
+
     def test_nouveau_state_from_nouveau_info(self, couch: FakeCouch) -> None:
         index = WatchedIndex.nouveau("medic", "contacts")
         (state,) = CouchDB3IndexMonitor(http(couch), "medic").observe([index])

@@ -44,6 +44,7 @@ class CouchDB3IndexMonitor:
         pending = as_object(field(view_index, "updates_pending", what), what)
         sizes = view_index.get("sizes")
         running = view_index.get("updater_running")
+        compacting = view_index.get("compact_running")
         return IndexState(
             index=index,
             updates_pending=as_int(field(pending, "total", what), f"{what} updates_pending.total"),
@@ -52,6 +53,7 @@ class CouchDB3IndexMonitor:
             size_bytes=optional_int(sizes, "file") if isinstance(sizes, dict) else None,
             updater_running=running if isinstance(running, bool) else None,
             active_bytes=optional_int(sizes, "active") if isinstance(sizes, dict) else None,
+            compacting=compacting if isinstance(compacting, bool) else None,
         )
 
     def _nouveau(self, index: WatchedIndex, design: str) -> IndexState:

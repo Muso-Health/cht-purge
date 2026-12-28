@@ -38,7 +38,14 @@ from cht_purge.domain.health import (
     ProbeSample,
 )
 from cht_purge.domain.identifiers import CandidateId, DocumentId, Revision, SequenceNumber
-from cht_purge.domain.indexes import DatabaseInfo, IndexKind, IndexState, WatchedIndex
+from cht_purge.domain.indexes import (
+    DatabaseInfo,
+    ForcedUpdate,
+    ForcedUpdateResult,
+    IndexKind,
+    IndexState,
+    WatchedIndex,
+)
 from cht_purge.domain.outcomes import SATISFIES_PREREQUISITE, Outcome, OutcomeStatus
 from cht_purge.domain.progress import (
     Alert,
@@ -481,10 +488,48 @@ class InMemoryIndexMonitor:
             size_bytes=size,
         )
 
+    def bring_up_to_date(self, index: WatchedIndex) -> None:
+        self._seen[index] = (self._store.update_seq, self._store.purge_seq)
+        self._lagging_polls[index] = 0
+        self.pending.pop(index, None)
+
     def max_purge_seq_behind(self) -> int:
         return max(
             (self._store.purge_seq - purge_seq for _, purge_seq in self._seen.values()), default=0
         )
+
+
+class InMemoryIndexUpdater:
+    """Brings indexes of the monitor up to date, unless a result is scripted for them.
+
+    ``results`` holds, per index, what its next updates come to; ``seconds`` is how long each
+    call takes on the clock.
+    """
+
+    def __init__(self, monitor: InMemoryIndexMonitor, clock: FakeClock) -> None:
+        self._monitor = monitor
+        self._clock = clock
+        self.seconds = 0.0
+        self.calls: list[tuple[tuple[WatchedIndex, ...], float]] = []
+        self.results: dict[WatchedIndex, list[ForcedUpdate]] = {}
+        self.after_update: Callable[[], None] | None = None
+
+    def update(
+        self, indexes: Sequence[WatchedIndex], timeout_seconds: float
+    ) -> tuple[ForcedUpdate, ...]:
+        self.calls.append((tuple(indexes), timeout_seconds))
+        self._clock.advance(self.seconds)
+        updates = tuple(self._update(index) for index in indexes)
+        if self.after_update is not None:
+            self.after_update()
+        return updates
+
+    def _update(self, index: WatchedIndex) -> ForcedUpdate:
+        scripted = self.results.get(index)
+        if scripted:
+            return scripted.pop(0)
+        self._monitor.bring_up_to_date(index)
+        return ForcedUpdate(index, ForcedUpdateResult.UPDATED, self.seconds)
 
 
 class InMemoryClusterHealth:
@@ -702,5 +747,9 @@ class FakeClock:
 
     def sleep(self, seconds: float) -> None:
         self.sleeps.append(seconds)
+        self.advance(seconds)
+
+    def advance(self, seconds: float) -> None:
+        """Time that passes without anyone sleeping."""
         self._monotonic += seconds
         self._now += timedelta(seconds=seconds)
