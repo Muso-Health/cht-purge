@@ -196,6 +196,23 @@ indexes:
   caught_up_tolerance: 0
   # Also require each index's purge_seq to reach the database's purge_seq.
   compare_purge_seq: true
+  # CouchDB updates indexes in the background, and may put an update off for about
+  # a minute. When enabled, the tool asks for the update itself, by querying the
+  # indexes that are still behind; only the polling above ever says that an index
+  # has caught up. Never done in a dry run, nor to an index being compacted. For
+  # one run: --forced-index-update or --no-forced-index-update.
+  forced_update:
+    enabled: false
+    # Leave CouchDB this long to do it first; less than catch_up_timeout_seconds.
+    after_seconds: 5
+    # Indexes updated at once (1 to 16), the most behind first.
+    concurrency: 2
+    # Longest wait for one update; the server may finish it afterwards.
+    timeout_seconds: 20
+    # Per index, in each wait.
+    max_attempts: 5
+    # An index with more pending changes than this is left to CouchDB.
+    max_pending_changes: 5000
 
 thresholds:
   # Pending changes in one index (or one indexer or search_indexer task on the

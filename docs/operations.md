@@ -392,6 +392,114 @@ then 1.5 times later each time (`poll_backoff`), never more than
 `poll_interval_seconds` (5) apart. A wait therefore ends soon after the indexes
 catch up, while a long catch-up is polled no more than every 5 seconds.
 
+The summary gives the median and the longest wait of a batch, and how many
+batches waited more than 30 seconds:
+
+```
+index catch-up per batch: median 7.0s, longest 63.4s, 6 batch(es) over 30s
+```
+
+A wait covers both polls of a batch, before and after its purge. The
+`run_stopped` event has the same figures as `catch_up_wait`. In each batch
+record, every index of `catch_up` has the lag the first poll found
+(`initial_pending_changes`, `initial_purge_seq_behind`) besides the last one.
+An index that starts with `initial_purge_seq_behind` above 0 and stays there
+for about a minute, on batches that otherwise take seconds, is waiting for
+CouchDB to start its update, not being updated: see the next section.
+
+### Forcing index updates
+
+CouchDB updates indexes in the background, and puts the update of a whole shard
+off for 60 seconds when it cannot start one of that shard's updates at once: for
+example when one is still running as a new change arrives, or ran a few seconds
+ago on a busy node. Until then, a small index waits as long as a large one. A
+query makes CouchDB update the index at once. With forced updates, the tool sends
+that query for the indexes still behind, instead of only waiting:
+
+```yaml
+indexes:
+  forced_update:
+    enabled: true      # default false
+```
+
+`run --forced-index-update` and `run --no-forced-index-update` replace
+`indexes.forced_update.enabled` for one run; `verify --repair` follows the
+configuration. Every run says what applies when it starts:
+
+```
+pace for this run: batch size 500, pause 6s, fetch concurrency 8
+forced index updates for this run: on (after 5s, 2 at once, 20s each, at most 5 per index and wait)
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `after_seconds` | 5 | Time CouchDB is given to do it alone. The first poll after it forces. Must be less than `catch_up_timeout_seconds`. |
+| `concurrency` | 2 | Indexes updated at once (1 to 16), the most behind first. |
+| `timeout_seconds` | 20 | Longest wait for one update, never beyond the end of the wait itself. |
+| `max_attempts` | 5 | Forced updates per index in each wait. |
+| `max_pending_changes` | 5000 | An index with more pending changes is not forced. |
+
+**What is sent.** For a view index, a query of one view of the design document
+(`_view/{view}?limit=0&reduce=false&update=true`), which updates all of its views;
+the view's name is read from the design document once per run. For a Nouveau
+index, a search (`_nouveau/{index}?q=*:*&limit=1&update=true`). The account needs
+to read design documents and query views. These requests are never retried.
+
+**What does not change.** Only polling says that an index has caught up, so no
+batch starts while an index is behind, and `catch_up_timeout_seconds` still
+applies. `index_rebuild_alarm` is checked before anything is forced. An index
+that falls behind again, because the application wrote meanwhile, is forced
+again after the next poll. A dry run never forces. With the feature off, the
+tool sends exactly the requests of a plain wait.
+
+**When the tool goes back to plain waiting.** A forced update that fails or
+times out is recorded and never fails the batch. The server may still finish an
+update that timed out.
+
+| Case | Effect |
+|---|---|
+| 3 failures or timeouts in a row | No index is forced again in this run. |
+| HTTP 401, 403 or 404, or a design document without views | That index is not forced again in this run. |
+| `max_attempts` reached | That index is not forced again in this wait. |
+| More than `max_pending_changes` pending | That index is not forced while so far behind. |
+| The view index is being compacted | It is not forced meanwhile. CouchDB does not report this for Nouveau. |
+
+**Where it shows.** A batch line has `view:medic 7.1s (forced 1, updated)`. In the
+batch record, each index has `forced_attempts`, `forced_seconds`, `forced_result`
+(`updated`, `timed_out`, `failed`) and `forced_detail`, over both waits of the
+batch. The summary ends with `forced index updates: 14 in 7 batch(es), 0 timed
+out`, and says if forcing was given up or refused; the `run_stopped` event has the
+same as `forced_updates`.
+
+**Load.** CouchDB would do the same indexing later. Forcing does it sooner, beside
+the application's own queries, so watch the application's response time and raise
+`concurrency` only with care.
+
+#### Comparing runs with and without
+
+Compare 20 batches of each, on the same target and partition, at the same pace and
+a similar time of day, outside CHT's scheduled purge and compactions:
+
+```sh
+RUN="cht-purge run --config target.yaml --execute --confirm-host cht.example.org \
+  --max-batches 20 --batch-size 500 --pause-seconds 6"
+$RUN --no-forced-index-update
+$RUN --forced-index-update
+```
+
+These are real purges: each run removes its own 20 batches. From the two
+summaries (or `run_stopped` events), compare:
+
+1. the batches over 30 s and the longest wait: the effect looked for;
+2. the median wait, and documents per hour;
+3. timeouts, refusals, and whether forcing was given up;
+4. the application's response time in the batch lines, which must not grow.
+
+If the first run has no long wait, the comparison only shows that forcing does no
+harm. An instance without users may never show one; a shorter pause makes them
+more likely. Repeat the pair in the other order before deciding, since 20 batches
+are few.
+
 ### Limiting a run to some partitions
 
 `--up-to-partition P` keeps `run` and `plan` within the partitions up to and
@@ -444,7 +552,8 @@ pace for this run: batch size 500, pause 0s, fetch concurrency 16
 pace used: batch size 500, pause 0s, fetch concurrency 16 (given for this run: batch size, pause, fetch concurrency)
 ```
 
-A run that crossed windows with different paces lists one `pace used` line per
+The first line is printed at the start of every run, with or without options,
+followed by one line for each window whose pace differs. A run that crossed windows with different paces lists one `pace used` line per
 pace. In PostgreSQL, `report_batch_timing` has the pace of every batch, and
 `report_runs` the paces of a run (`paces`) and the options given
 (`option_batch_size`, `option_pause_seconds`, `option_fetch_concurrency`, NULL
@@ -658,7 +767,8 @@ application uses, and every Nouveau index on it. List the design documents with
 document, so a design document is watched once.
 
 Indexes are kept up to date in the background by CouchDB. The tool only reads
-their state; it never queries a view.
+their state, unless [forced index updates](#forcing-index-updates) are on: it then
+queries the ones that stay behind.
 
 ## Deploying on Google Cloud
 
@@ -924,8 +1034,8 @@ ends (`outcome`: `resumed`, `exceeded`, or `cut_short` by the run's deadline, a
 closing window, a refused answer or the operator; `waited_seconds`; `readings`
 of the running tasks; `stalled`, the compactions it ignored as stalled), a
 `compaction_stalled` event when a compaction is first ignored as stalled, and a `run_stopped` event per run (end, stop
-reason, batches, purged, paces used, compactions seen, sizes at the start and
-end, exit code).
+reason, batches, purged, paces used, index catch-up waits, forced index updates,
+compactions seen, sizes at the start and end, exit code).
 
 ```sh
 gcloud logging read --project $P --freshness 1d \
@@ -1177,7 +1287,7 @@ than of the tool. Some seen in practice:
 | `partition_limit_reached` | Normal end: nothing is pending up to the partition given with `--up-to-partition` (or `UP_TO_PARTITION`); the detail names the partition of the next pending candidate. | Check the partitions with `status`. To go on, raise the limit, or drop it. |
 | `purge_failed` | `_purge` returned an error or no usable response. Nothing in the batch is counted as done. | Read `purge.detail`. Check CouchDB logs and health. Rerun once understood: purged documents will show as missing, the rest are retried. |
 | `partial_purge` | Some requested revisions were not confirmed. | Usually a document changed between fetch and purge, so the revision sent was no longer a leaf. Rerun: the document is fetched again and rechecked. If it repeats for the same ids, inspect them. |
-| `index_catch_up_timeout` | A watched index did not catch up in time, before or after a purge. | Check `_active_tasks` and the index with `health`. Wait until it catches up. Raise `catch_up_timeout_seconds` only if catching up is slow but steady; lower `batch.size` or raise `pause_seconds` otherwise. If normal traffic keeps a few changes pending, set `caught_up_tolerance` slightly above that. |
+| `index_catch_up_timeout` | A watched index did not catch up in time, before or after a purge. | Check `_active_tasks` and the index with `health`. Wait until it catches up. Raise `catch_up_timeout_seconds` only if catching up is slow but steady; lower `batch.size` or raise `pause_seconds` otherwise. If normal traffic keeps a few changes pending, set `caught_up_tolerance` slightly above that. If nothing is updating the index, try [forced updates](#forcing-index-updates). |
 | `index_rebuild_alarm` | A watched index, or an `indexer` or `search_indexer` task on the database, has more pending changes than `rebuild_pending_changes`. The detail names the index or the task seen. Compactions never raise it. | Something is rebuilding an index, such as a design document change, a deployment or an index reset. Do not purge until it has finished. Check `_active_tasks`. |
 | `compaction_wait_exceeded` | Normal end: under a `wait` compaction policy, a compaction of the target database or of one of its indexes was still running after `max_wait_seconds`. The detail names it, or says that the running tasks stayed unreadable. Exit code `0`, run end `stopped`. | Nothing is wrong. Rerun after the compaction, raise `max_wait_seconds`, or set the policy to `continue`. A large index compacts shard after shard, for hours. |
 | `application_slow` | Median probe response time above `max_response_time_ms`. | Check the application and its load. Resume at a quieter time, with smaller batches or longer pauses. |

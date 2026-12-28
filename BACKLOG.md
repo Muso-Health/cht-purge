@@ -100,6 +100,21 @@ Deliberately left out, or unresolved.
   reported. Verify on a cluster with `n > 1` that index `purge_seq` and Nouveau
   `update_seq` can be compared with the database values, or adapt the
   comparison.
+- **Forced index updates with several copies per shard.** Tried only with one
+  copy (`n = 1`). With `n > 1`, a query may update a single copy of each shard
+  and leave the others to the background indexer. Validate on such a cluster
+  that a forced update brings `_info` and `_nouveau_info` up to date.
+- **Contract test against a real CouchDB with Nouveau.** The tests use a
+  simulated server. An optional suite, left out of the normal one, would run the
+  index monitor and updater against a disposable CouchDB 3.5.3 with a Nouveau
+  server. Forced updates of views were checked by hand on CouchDB 3.3.3; the
+  Nouveau search was not.
+- **Purge limits assumed when the server does not set them.** For an unset key
+  the tool assumes 100 document ids and 1000 revisions per request, the defaults
+  of earlier 3.x versions. CouchDB 3.5.3 no longer reads
+  `max_document_id_number`, and its `max_revisions_number` is unlimited by
+  default. There, the tool refuses batches over 100 documents that the server
+  would accept, until the key is set. Choose the defaults by server version.
 - **Bulk fetch not tried on a real instance.** Revisions are fetched with
   `POST /{db}/_bulk_get` without revisions, which CouchDB answers with every
   leaf as `open_revs=all` does, and fall back to one request per document if
@@ -165,6 +180,11 @@ Deliberately left out, or unresolved.
 - **Compaction wait and the health check.** Under a `wait` rule, the tasks are
   read before each batch and while waiting; a compaction that starts during a
   batch is only seen in that batch's health snapshot and delays the next one.
+- **Catch-up waits and forced updates on the dashboard.** The lag at the start of
+  each wait, the forced updates (attempts, seconds, result) and the long waits
+  are in the batch records and the `run_stopped` event only. Showing them in
+  Grafana needs reporting views over the stored records, and an alert when
+  forcing is given up.
 - **Stalled compactions on the dashboard.** `report_compactions.stalled_seconds`
   and the `compaction_stalled` event say when a run ignored a compaction that
   had stopped progressing, but no panel or alert shows it. Open question: what

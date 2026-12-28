@@ -150,6 +150,7 @@ PostgreSQL driver inside its adapter package.
 | `CandidateSource` | Hands out the next pending candidates of a target, one partition at a time, in partition order (the text order of the keys); keeps outcomes; reports progress; fingerprints its content. | `PostgresCandidateSource`, `CsvCandidateSource`, `InMemoryCandidateSource` |
 | `DocumentStore` | Database info (counts, sequences and sizes), documents with every leaf revision (fetched in bulk or one per request, with bounded concurrency), purge, and the purge limits of the server as far as they can be read. | `CouchDB3DocumentStore`, `InMemoryDocumentStore` |
 | `IndexMonitor` | Current state and sizes of each watched index, read without querying it. | `CouchDB3IndexMonitor`, `InMemoryIndexMonitor` |
+| `IndexUpdater` | Makes the server update given indexes now, by querying them; one result each, never retried. | `CouchDB3IndexUpdater`, `InMemoryIndexUpdater` |
 | `ClusterHealthProbe` | Membership, per-node state, every running task, as reported. | `CouchDB3ClusterHealth`, `InMemoryClusterHealth` |
 | `ApplicationHealthProbe` | Response time, error rate, sentinel backlog of the application. | `CHTApplicationHealth`, `InMemoryApplicationHealth` |
 | `VerificationSource` | Purged candidates of a target in a verification scope, after a cursor, one partition at a time; how many are purged per partition; given ids, those recorded as purged. | `PostgresCandidateSource`, `InMemoryCandidateSource` |
