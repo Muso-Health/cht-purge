@@ -16,6 +16,7 @@ from cht_purge.cli.config import (
     VerificationConfig,
     load_config,
     load_config_file,
+    parse_config,
     read_credentials,
     read_database_password,
     read_dsn,
@@ -25,7 +26,7 @@ from cht_purge.domain.candidate_files import CandidateFields, FileFormat
 from cht_purge.domain.compaction import CompactionAction, CompactionPolicy, CompactionRule
 from cht_purge.domain.eligibility import DateBefore, DateFormat, FieldEquals, FieldIn
 from cht_purge.domain.identifiers import DocumentIdTemplate
-from cht_purge.domain.indexes import PollSchedule, WatchedIndex
+from cht_purge.domain.indexes import ForcedUpdatePolicy, PollSchedule, WatchedIndex
 from cht_purge.domain.pace import Pace
 from cht_purge.domain.retry import RetryPolicy
 from cht_purge.domain.schedule import (
@@ -695,3 +696,50 @@ class TestCompactionPolicy:
         assert "compaction.index.action: must be one of continue, wait" in errors
         assert "compaction.index.max_wait_seconds: must be greater than 0" in errors
         assert "compaction.database.color: unknown key" in errors
+
+
+class TestForcedUpdate:
+    def test_off_by_default(self, tmp_path: Path) -> None:
+        settings = parse_config(config_data(), tmp_path).settings
+        assert settings.forced_update == ForcedUpdatePolicy()
+        assert not settings.forced_update.enabled
+
+    def test_read_from_the_indexes_section(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["indexes"]["forced_update"] = {
+            "enabled": True,
+            "after_seconds": 0,
+            "concurrency": 3,
+            "timeout_seconds": 10,
+            "max_attempts": 2,
+            "max_pending_changes": 900,
+        }
+        settings = parse_config(data, tmp_path).settings
+        assert settings.forced_update == ForcedUpdatePolicy(True, 0.0, 3, 10.0, 2, 900)
+
+    def test_invalid_values_are_all_reported(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["indexes"]["forced_update"] = {
+            "enabled": "yes",
+            "after_seconds": -1,
+            "concurrency": 17,
+            "timeout_seconds": 0,
+            "max_attempts": 0,
+            "max_pending_changes": 0,
+            "extra": 1,
+        }
+        with pytest.raises(ConfigError) as caught:
+            parse_config(data, tmp_path)
+        for key in data["indexes"]["forced_update"]:
+            assert f"indexes.forced_update.{key}: " in str(caught.value)
+
+    def test_forcing_must_start_within_the_wait(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["indexes"]["forced_update"] = {"enabled": True, "after_seconds": 60}
+        with pytest.raises(ConfigError, match="after_seconds must be less than"):
+            parse_config(data, tmp_path)
+
+    def test_the_wait_limit_is_free_while_the_feature_is_off(self, tmp_path: Path) -> None:
+        data = config_data()
+        data["indexes"]["catch_up_timeout_seconds"] = 3
+        assert not parse_config(data, tmp_path).settings.forced_update.enabled

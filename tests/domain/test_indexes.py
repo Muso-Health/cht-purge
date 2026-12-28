@@ -1,10 +1,17 @@
+from typing import Any
+
 import pytest
 
 from cht_purge.domain.identifiers import SequenceNumber
 from cht_purge.domain.indexes import (
     CatchUpPolicy,
     DatabaseInfo,
+    ForcedUpdate,
+    ForcedUpdateHistory,
+    ForcedUpdatePolicy,
+    ForcedUpdateResult,
     IndexKind,
+    IndexLag,
     IndexState,
     PollSchedule,
     WatchedIndex,
@@ -120,3 +127,98 @@ class TestPollSchedule:
     ) -> None:
         with pytest.raises(ValueError, match=message):
             PollSchedule(**values)
+
+
+SMS = WatchedIndex.view("medic-sms")
+ON = ForcedUpdatePolicy(enabled=True)
+
+
+def lag(
+    index: WatchedIndex, pending: int = 1, purges: int = 0, compacting: bool = False
+) -> IndexLag:
+    return IndexLag(index, pending, purges, compacting)
+
+
+class TestForcedUpdatePolicy:
+    def test_off_by_default(self) -> None:
+        assert ForcedUpdatePolicy() == ForcedUpdatePolicy(False, 5.0, 2, 20.0, 5, 5000)
+        assert ForcedUpdatePolicy().choose([lag(VIEW)], 100.0, {}, ForcedUpdateHistory()) == ()
+
+    def test_waits_before_forcing(self) -> None:
+        assert ON.choose([lag(VIEW)], 4.9, {}, ForcedUpdateHistory()) == ()
+        assert ON.choose([lag(VIEW)], 5.0, {}, ForcedUpdateHistory()) == (VIEW,)
+
+    def test_the_most_behind_first_up_to_the_concurrency(self) -> None:
+        behind = [lag(VIEW, 3), lag(NOUVEAU, 1, 500), lag(SMS, 4)]
+        assert ON.choose(behind, 10.0, {}, ForcedUpdateHistory()) == (NOUVEAU, SMS)
+
+    def test_an_index_with_too_much_pending_is_left_alone(self) -> None:
+        behind = [lag(VIEW, 5001), lag(SMS, 5000)]
+        assert ON.choose(behind, 10.0, {}, ForcedUpdateHistory()) == (SMS,)
+
+    def test_an_index_being_compacted_is_left_alone(self) -> None:
+        behind = [lag(VIEW, compacting=True), lag(SMS)]
+        assert ON.choose(behind, 10.0, {}, ForcedUpdateHistory()) == (SMS,)
+
+    def test_attempts_per_index_are_bounded(self) -> None:
+        behind = [lag(VIEW), lag(SMS)]
+        assert ON.choose(behind, 10.0, {VIEW: 5, SMS: 4}, ForcedUpdateHistory()) == (SMS,)
+
+    @pytest.mark.parametrize(
+        ("change", "message"),
+        [
+            ({"after_seconds": -1.0}, "after_seconds"),
+            ({"concurrency": 0}, "concurrency"),
+            ({"concurrency": 17}, "concurrency"),
+            ({"timeout_seconds": 0.0}, "timeout_seconds"),
+            ({"max_attempts": 0}, "max_attempts"),
+            ({"max_pending_changes": 0}, "max_pending_changes"),
+        ],
+    )
+    def test_invalid_values(self, change: dict[str, Any], message: str) -> None:
+        with pytest.raises(ValueError, match=message):
+            ForcedUpdatePolicy(**change)
+
+
+class TestForcedUpdateHistory:
+    @staticmethod
+    def result(
+        result: ForcedUpdateResult, index: WatchedIndex = VIEW, refused: bool = False
+    ) -> ForcedUpdate:
+        return ForcedUpdate(index, result, 1.0, "", refused)
+
+    def test_three_failures_in_a_row_end_forcing_for_the_run(self) -> None:
+        history = ForcedUpdateHistory()
+        failed, timed_out = ForcedUpdateResult.FAILED, ForcedUpdateResult.TIMED_OUT
+        history.record([self.result(failed), self.result(timed_out, SMS)])
+        assert ON.choose([lag(VIEW)], 10.0, {}, history) == (VIEW,)
+        history.record([self.result(failed)])
+        assert history.disabled
+        assert ON.choose([lag(VIEW), lag(SMS)], 10.0, {}, history) == ()
+        history.record([self.result(ForcedUpdateResult.UPDATED)])
+        assert history.disabled
+        assert (history.attempts, history.timeouts) == (4, 1)
+
+    def test_a_success_starts_the_count_again(self) -> None:
+        history = ForcedUpdateHistory()
+        failed, updated = ForcedUpdateResult.FAILED, ForcedUpdateResult.UPDATED
+        history.record([self.result(r) for r in (failed, failed, updated, failed, failed)])
+        assert not history.disabled
+
+    def test_a_refused_index_is_left_alone_and_the_others_are_not(self) -> None:
+        history = ForcedUpdateHistory()
+        failed = ForcedUpdateResult.FAILED
+        history.record([self.result(failed, refused=True)])
+        assert history.refused == (VIEW,)
+        assert ON.choose([lag(VIEW), lag(SMS)], 10.0, {}, history) == (SMS,)
+
+    def test_refusals_do_not_count_as_failures_in_a_row(self) -> None:
+        history = ForcedUpdateHistory()
+        failed = ForcedUpdateResult.FAILED
+        history.record([self.result(failed, i, True) for i in (VIEW, SMS, NOUVEAU)])
+        assert not history.disabled
+
+
+def test_the_lag_says_whether_the_index_is_being_compacted() -> None:
+    assert lag_of(IndexState(VIEW, 1, None, 10, compacting=True), db()).compacting
+    assert not lag_of(IndexState(VIEW, 1, None, 10), db()).compacting

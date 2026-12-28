@@ -30,8 +30,10 @@ from cht_purge.domain.eligibility import (
 from cht_purge.domain.health import HealthThresholds
 from cht_purge.domain.identifiers import DocumentIdTemplate
 from cht_purge.domain.indexes import (
+    MAX_FORCED_CONCURRENCY,
     MIN_POLL_SECONDS,
     CatchUpPolicy,
+    ForcedUpdatePolicy,
     PollSchedule,
     WatchedIndex,
 )
@@ -706,6 +708,30 @@ class _IndexOptions:
     catch_up_timeout_seconds: float
     tolerance: int
     compare_purge_seq: bool
+    forced_update: ForcedUpdatePolicy
+
+
+def _forced_update(owner: _Section) -> ForcedUpdatePolicy:
+    section = owner.section("forced_update", required=False)
+    default = ForcedUpdatePolicy()
+    build = partial(
+        ForcedUpdatePolicy,
+        enabled=section.flag("enabled", default.enabled),
+        after_seconds=section.number("after_seconds", default.after_seconds),
+        concurrency=section.integer(
+            "concurrency", default.concurrency, low=1, high=MAX_FORCED_CONCURRENCY
+        ),
+        timeout_seconds=section.number("timeout_seconds", default.timeout_seconds, positive=True),
+        max_attempts=section.integer("max_attempts", default.max_attempts, low=1),
+        max_pending_changes=section.integer(
+            "max_pending_changes", default.max_pending_changes, low=1
+        ),
+    )
+    section.finish()
+    try:
+        return build()
+    except ValueError:
+        return default  # every bad value is already reported under its own key
 
 
 def _index_options(owner: _Section) -> _IndexOptions:
@@ -731,6 +757,7 @@ def _index_options(owner: _Section) -> _IndexOptions:
         catch_up_timeout_seconds=section.number("catch_up_timeout_seconds", 900.0, positive=True),
         tolerance=section.integer("caught_up_tolerance", 0),
         compare_purge_seq=section.flag("compare_purge_seq", True),
+        forced_update=_forced_update(section),
     )
     section.finish()
     return options
@@ -951,5 +978,6 @@ def _settings(
             schedule=schedule.schedule,
             max_run_seconds=schedule.max_run_seconds,
             compaction=compaction,
+            forced_update=options.forced_update,
         ),
     )

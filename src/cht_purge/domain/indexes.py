@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -67,6 +67,8 @@ class IndexState:
     size_bytes: int | None = None
     updater_running: bool | None = None
     active_bytes: int | None = None
+    compacting: bool | None = None
+    """Whether the index is being compacted; ``None`` when it does not say (Nouveau)."""
 
     def __post_init__(self) -> None:
         if self.updates_pending is None and self.update_seq is None:
@@ -78,6 +80,7 @@ class IndexLag:
     index: WatchedIndex
     pending_changes: int
     purge_seq_behind: int
+    compacting: bool = False
 
 
 def lag_of(state: IndexState, database: DatabaseInfo) -> IndexLag:
@@ -91,6 +94,7 @@ def lag_of(state: IndexState, database: DatabaseInfo) -> IndexLag:
         index=state.index,
         pending_changes=max(0, pending),
         purge_seq_behind=max(0, database.purge_seq.number - state.purge_seq),
+        compacting=state.compacting is True,
     )
 
 
@@ -148,3 +152,103 @@ class PollSchedule:
 
     def delay(self, polls_done: int) -> float:
         return min(self.first_seconds * self.factor**polls_done, self.max_seconds)
+
+
+class ForcedUpdateResult(StrEnum):
+    UPDATED = "updated"
+    """The server answered that the index is up to date with the request; only the next
+    observation says whether it has caught up."""
+    TIMED_OUT = "timed_out"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class ForcedUpdate:
+    """What came of asking the server to update one index now."""
+
+    index: WatchedIndex
+    result: ForcedUpdateResult
+    seconds: float
+    detail: str = ""
+    refused: bool = False
+    """The server will not do it for this index, so asking again is useless."""
+
+
+MAX_FORCED_FAILURES_IN_A_ROW = 3
+MAX_FORCED_CONCURRENCY = 16
+
+
+class ForcedUpdateHistory:
+    """The forced updates of one run, and what they rule out for the rest of it."""
+
+    def __init__(self) -> None:
+        self.attempts = 0
+        self.timeouts = 0
+        self.disabled = False
+        """Too many failures in a row: no index is forced again in this run."""
+        self._failures_in_a_row = 0
+        self._refused: dict[WatchedIndex, None] = {}
+
+    @property
+    def refused(self) -> tuple[WatchedIndex, ...]:
+        return tuple(self._refused)
+
+    def record(self, updates: Iterable[ForcedUpdate]) -> None:
+        for update in updates:
+            self.attempts += 1
+            self.timeouts += update.result is ForcedUpdateResult.TIMED_OUT
+            if update.result is ForcedUpdateResult.UPDATED:
+                self._failures_in_a_row = 0
+            elif update.refused:
+                self._refused[update.index] = None
+            else:
+                self._failures_in_a_row += 1
+                if self._failures_in_a_row >= MAX_FORCED_FAILURES_IN_A_ROW:
+                    self.disabled = True
+
+
+@dataclass(frozen=True)
+class ForcedUpdatePolicy:
+    """Which lagging indexes to update by request instead of waiting for the server to do it."""
+
+    enabled: bool = False
+    after_seconds: float = 5.0
+    concurrency: int = 2
+    timeout_seconds: float = 20.0
+    max_attempts: int = 5
+    """Per index and wait."""
+    max_pending_changes: int = 5000
+
+    def __post_init__(self) -> None:
+        if self.after_seconds < 0:
+            raise ValueError("after_seconds must not be negative")
+        if not 1 <= self.concurrency <= MAX_FORCED_CONCURRENCY:
+            raise ValueError(f"concurrency must be between 1 and {MAX_FORCED_CONCURRENCY}")
+        if self.timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be positive")
+        if self.max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1")
+        if self.max_pending_changes < 1:
+            raise ValueError("max_pending_changes must be at least 1")
+
+    def choose(
+        self,
+        behind: Iterable[IndexLag],
+        waited_seconds: float,
+        attempts: Mapping[WatchedIndex, int],
+        history: ForcedUpdateHistory,
+    ) -> tuple[WatchedIndex, ...]:
+        """The indexes to force now, the most behind first; ``attempts`` are those of this
+        wait."""
+        if not self.enabled or history.disabled or waited_seconds < self.after_seconds:
+            return ()
+        eligible = [
+            lag
+            for lag in behind
+            if not lag.compacting
+            and lag.pending_changes <= self.max_pending_changes
+            and attempts.get(lag.index, 0) < self.max_attempts
+            and lag.index not in history.refused
+        ]
+        eligible.sort(key=lambda lag: lag.pending_changes + lag.purge_seq_behind, reverse=True)
+        return tuple(lag.index for lag in eligible[: self.concurrency])
