@@ -3,7 +3,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 from cht_purge.application.monitoring import read_space, sleep_until
@@ -35,6 +35,7 @@ from cht_purge.domain.compaction import (
     WaitVerdict,
 )
 from cht_purge.domain.health import ActiveTask, HealthSnapshot
+from cht_purge.domain.indexes import ForcedUpdateTotals
 from cht_purge.domain.pace import Pace, PaceOverride
 from cht_purge.domain.run import BatchResult, CandidateSourceChangedError, PurgeRun, RunMode
 from cht_purge.domain.schedule import Proceed, WaitUntil, WhenClosed, WindowSpan, gate
@@ -88,6 +89,7 @@ class RunReport:
     paces: tuple[Pace, ...] = ()
     pace_override: PaceOverride | None = None
     catch_up_waits: CatchUpWaits | None = None
+    forced_updates: ForcedUpdateTotals = field(default_factory=ForcedUpdateTotals)
 
 
 class RunUntilStopped:
@@ -215,6 +217,14 @@ class RunUntilStopped:
                 paces=finished.paces,
                 pace_override=finished.pace_override,
                 catch_up_waits=run.catch_up_waits,
+                forced_updates=ForcedUpdateTotals(
+                    enabled=self._settings.forced_update.enabled and mode is RunMode.EXECUTE,
+                    batches=run.forced_batches,
+                    attempts=run.forced_updates.attempts,
+                    timeouts=run.forced_updates.timeouts,
+                    disabled=run.forced_updates.disabled,
+                    refused=run.forced_updates.refused,
+                ),
             )
 
     def _loop(

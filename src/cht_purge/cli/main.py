@@ -169,6 +169,13 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         help="revision fetches in parallel for this run only (1 to 32)",
     )
+    run.add_argument(
+        "--forced-index-update",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="for this run only, update lagging indexes by request instead of only waiting for "
+        "CouchDB (default: indexes.forced_update.enabled)",
+    )
     _partition_limit_option(run)
     _verify_parser(commands, common)
     return parser
@@ -431,7 +438,14 @@ def _run(context: _Context) -> int:
     override = _pace_override(args)
     if override is not None:
         config = dataclasses.replace(config, settings=config.settings.paced(override))
-        say(render.pace_line("pace for this run", config.settings.pace))
+    if args.forced_index_update is not None:
+        try:
+            settings = config.settings.forcing_updates(args.forced_index_update)
+        except ValueError as error:
+            raise ConfigError(f"--forced-index-update: {error}") from None
+        config = dataclasses.replace(config, settings=settings)
+    for line in render.starting_lines(config.settings, mode):
+        say(line)
     read_credentials(config.instance, context.environ)
     say(render.mode_banner(mode, args.max_batches))
     if up_to is not None:

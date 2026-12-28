@@ -15,6 +15,7 @@ from cht_purge.adapters.couchdb3 import (
     CouchDB3ClusterHealth,
     CouchDB3DocumentStore,
     CouchDB3IndexMonitor,
+    CouchDB3IndexUpdater,
     FetchMethod,
     PresenceCheckMode,
 )
@@ -169,6 +170,7 @@ def report_status(config: Config, books: Bookkeeping, clock: Clock) -> ReportSta
 class Remote:
     store: CouchDB3DocumentStore
     monitor: CouchDB3IndexMonitor
+    updater: CouchDB3IndexUpdater
     cluster: CouchDB3ClusterHealth
     application: CHTApplicationHealth
     retries: RetryRecorder
@@ -201,6 +203,7 @@ def remote(
                 FetchMethod(config.instance.fetch_revisions),
             ),
             monitor=CouchDB3IndexMonitor(http, database),
+            updater=CouchDB3IndexUpdater(http, database),
             cluster=CouchDB3ClusterHealth(http),
             application=CHTApplicationHealth(
                 http, config.probes.probe_paths, config.probes.probes_per_path
@@ -231,6 +234,7 @@ def run_until_stopped(
             clock,
             settings,
             retries=ports.retries,
+            updater=ports.updater,
         ),
         check_health(config, ports, clock),
         books.source,
@@ -269,6 +273,7 @@ def verify_purged(config: Config, books: Bookkeeping, ports: Remote, clock: Cloc
             clock,
             config.settings,
             retries=ports.retries,
+            updater=ports.updater,
         ),
         retries=ports.retries,
     )

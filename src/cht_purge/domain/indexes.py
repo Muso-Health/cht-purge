@@ -208,6 +208,19 @@ class ForcedUpdateHistory:
 
 
 @dataclass(frozen=True)
+class ForcedUpdateTotals:
+    """The forced updates of a whole run."""
+
+    enabled: bool = False
+    batches: int = 0
+    """Batches with at least one."""
+    attempts: int = 0
+    timeouts: int = 0
+    disabled: bool = False
+    refused: tuple[WatchedIndex, ...] = ()
+
+
+@dataclass(frozen=True)
 class ForcedUpdatePolicy:
     """Which lagging indexes to update by request instead of waiting for the server to do it."""
 

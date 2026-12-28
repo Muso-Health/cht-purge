@@ -25,6 +25,7 @@ from cht_purge.domain.audit import BatchRecord
 from cht_purge.domain.candidate_files import FileImport, ImportResult, ImportSummary
 from cht_purge.domain.compaction import CompactionWaitEnd, StalledCompaction
 from cht_purge.domain.health import ActiveTask
+from cht_purge.domain.indexes import ForcedUpdateTotals
 from cht_purge.domain.retry import Retry
 from cht_purge.domain.space import space_change
 from cht_purge.domain.stop import RunEnd
@@ -251,6 +252,7 @@ class JsonOutput:
                 for c in space_change(report.space_start, report.space_end)
             ],
             catch_up_wait=_waits(report.catch_up_waits),
+            forced_updates=_forced(report.forced_updates),
             exit_code=exit_code,
         )
 
@@ -382,6 +384,17 @@ def _waits(waits: CatchUpWaits | None) -> dict[str, float] | None:
         "median_seconds": waits.median_seconds,
         "max_seconds": waits.max_seconds,
         f"batches_over_{LONG_CATCH_UP_SECONDS:g}s": waits.long_waits,
+    }
+
+
+def _forced(totals: ForcedUpdateTotals) -> dict[str, object]:
+    return {
+        "enabled": totals.enabled,
+        "batches": totals.batches,
+        "attempts": totals.attempts,
+        "timeouts": totals.timeouts,
+        "disabled": totals.disabled,
+        "refused": [index.label for index in totals.refused],
     }
 
 

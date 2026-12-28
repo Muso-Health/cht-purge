@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
-from cht_purge.application.monitoring import health_after, wait_for_indexes
+from cht_purge.application.monitoring import Forcing, health_after, wait_for_indexes
 from cht_purge.application.ports import (
     ApplicationHealthProbe,
     AuditLog,
@@ -12,6 +12,7 @@ from cht_purge.application.ports import (
     ClusterHealthProbe,
     DocumentStore,
     IndexMonitor,
+    IndexUpdater,
     RetryCounter,
     UnexpectedResponseError,
 )
@@ -83,8 +84,10 @@ class ExecuteNextBatch:
         settings: PurgeSettings,
         *,
         retries: RetryCounter | None = None,
+        updater: IndexUpdater | None = None,
     ) -> None:
         self._retries = retries
+        self._updater = updater
         self._source = source
         self._store = store
         self._monitor = monitor
@@ -161,8 +164,11 @@ class ExecuteNextBatch:
         target = self._settings.target
         ids = candidates.ids
         timer = progress.timer
+        forcing = self._forcing(run)
         with timer.measure(Phase.CATCH_UP):
-            ready = wait_for_indexes(self._store, self._monitor, self._clock, self._settings)
+            ready = wait_for_indexes(
+                self._store, self._monitor, self._clock, self._settings, forcing
+            )
         progress.database_before = ready.database
         progress.catch_up = ready.catch_up
         if ready.stop is not None:
@@ -225,10 +231,21 @@ class ExecuteNextBatch:
         progress.consumed = len(ids)
 
         with timer.measure(Phase.CATCH_UP):
-            caught_up = wait_for_indexes(self._store, self._monitor, self._clock, self._settings)
+            caught_up = wait_for_indexes(
+                self._store, self._monitor, self._clock, self._settings, forcing
+            )
         progress.database_after = caught_up.database
-        progress.catch_up = caught_up.catch_up
+        progress.catch_up = tuple(
+            after.following(before)
+            for before, after in zip(ready.catch_up, caught_up.catch_up, strict=True)
+        )
         progress.stop = caught_up.stop
+
+    def _forcing(self, run: PurgeRun) -> Forcing | None:
+        policy = self._settings.forced_update
+        if self._updater is None or not policy.enabled or run.mode is RunMode.DRY_RUN:
+            return None
+        return Forcing(self._updater, policy, run.forced_updates)
 
     def _purge(self, request: PurgeRequest, timer: PhaseTimer) -> _Purged:
         """Send the request in the fewest parts the server accepts, one after another, stopping

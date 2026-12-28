@@ -6,6 +6,7 @@ from collections import Counter
 from datetime import datetime
 from typing import TYPE_CHECKING
 
+from cht_purge.application.settings import PurgeSettings
 from cht_purge.application.use_cases import (
     HealthReport,
     Preview,
@@ -13,7 +14,7 @@ from cht_purge.application.use_cases import (
     StatusReport,
     VerificationReport,
 )
-from cht_purge.domain.audit import BatchRecord, RunRecord
+from cht_purge.domain.audit import BatchRecord, IndexCatchUp, RunRecord
 from cht_purge.domain.batch import PurgeLimits
 from cht_purge.domain.candidate_files import FileImport, ImportResult, ImportSummary
 from cht_purge.domain.candidates import PartitionLimit
@@ -24,6 +25,7 @@ from cht_purge.domain.compaction import (
     WaitOutcome,
 )
 from cht_purge.domain.health import ActiveTask, CompactionKind, HealthSnapshot
+from cht_purge.domain.indexes import ForcedUpdateTotals
 from cht_purge.domain.pace import Pace, PaceOverride
 from cht_purge.domain.retry import Retry
 from cht_purge.domain.run import BatchResult, RunMode
@@ -119,6 +121,14 @@ def _compacting(snapshot: HealthSnapshot | None) -> str:
     return f" | compacting {', '.join(seen)}" if seen else ""
 
 
+def _catch_up(entry: IndexCatchUp) -> str:
+    took = f"{entry.seconds:.1f}s" if entry.seconds is not None else "LATE"
+    forced = ""
+    if entry.forced_attempts:
+        forced = f" (forced {entry.forced_attempts}, {entry.forced_result})"
+    return f"{entry.index.label} {took}{forced}"
+
+
 def batch_line(record: BatchRecord) -> str:
     kinds = Counter(d.kind.value for d in record.discarded)
     discarded = f"discarded {len(record.discarded)}"
@@ -130,10 +140,7 @@ def batch_line(record: BatchRecord) -> str:
         purge += f" {record.purge.latency_ms:.0f} ms"
     if record.purge.detail:
         purge += f" ({record.purge.detail})"
-    catch_up = ", ".join(
-        f"{c.index.label} {c.seconds:.1f}s" if c.seconds is not None else f"{c.index.label} LATE"
-        for c in record.catch_up
-    )
+    catch_up = ", ".join(map(_catch_up, record.catch_up))
     window = f" [window {record.window}]" if record.window else ""
     retries = f" | retries {len(record.retries)}" if record.retries else ""
     took = f" {record.duration_seconds:.1f}s," if record.duration_seconds is not None else ""
@@ -300,6 +307,28 @@ def pace_line(label: str, pace: Pace, override: PaceOverride | None = None) -> s
     return line
 
 
+def starting_lines(settings: PurgeSettings, mode: RunMode) -> list[str]:
+    """What this run starts with: its pace, that of any window with its own, forced updates."""
+    windows = settings.schedule.windows if settings.schedule else ()
+    lines = [pace_line("pace for this run", settings.pace)]
+    lines.extend(
+        pace_line(f"pace in window {window.name}", window.pace)
+        for window in windows
+        if window.pace != settings.pace
+    )
+    forced = settings.forced_update
+    if not forced.enabled:
+        state = "off"
+    elif mode is RunMode.DRY_RUN:
+        state = "off (a dry run never forces one)"
+    else:
+        state = (
+            f"on (after {forced.after_seconds:g}s, {forced.concurrency} at once, "
+            f"{forced.timeout_seconds:g}s each, at most {forced.max_attempts} per index and wait)"
+        )
+    return [*lines, f"forced index updates for this run: {state}"]
+
+
 def pace_lines(paces: tuple[Pace, ...], override: PaceOverride | None) -> list[str]:
     return [pace_line("pace used", pace, override) for pace in paces]
 
@@ -385,6 +414,18 @@ def catch_up_waits_line(waits: CatchUpWaits) -> str:
     )
 
 
+def forced_updates_line(totals: ForcedUpdateTotals) -> str:
+    line = (
+        f"forced index updates: {totals.attempts} in {totals.batches} batch(es), "
+        f"{totals.timeouts} timed out"
+    )
+    if totals.disabled:
+        line += "; given up for the run after too many failures in a row"
+    if totals.refused:
+        line += f"; refused for {', '.join(index.label for index in totals.refused)}"
+    return line
+
+
 def limits_line(limits: PurgeLimits) -> str:
     def known(value: int | None) -> str:
         return "unknown" if value is None else str(value)
@@ -412,6 +453,8 @@ def run_summary(report: RunReport) -> list[str]:
     )
     if report.catch_up_waits is not None:
         lines.append(catch_up_waits_line(report.catch_up_waits))
+    if report.forced_updates.enabled:
+        lines.append(forced_updates_line(report.forced_updates))
     lines.extend(compaction_lines(report.compactions))
     lines.extend(pace_lines(report.paces, report.pace_override))
     lines.extend(space_lines(report.space_start, report.space_end))

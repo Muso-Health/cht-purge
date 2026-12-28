@@ -15,6 +15,7 @@ from cht_purge.adapters.memory import (
     InMemoryClusterHealth,
     InMemoryDocumentStore,
     InMemoryIndexMonitor,
+    InMemoryIndexUpdater,
     InMemoryVerificationLog,
 )
 from cht_purge.adapters.retries import RetryRecorder
@@ -90,6 +91,7 @@ class World:
         self.source = InMemoryCandidateSource(self.partitions)
         self.store = InMemoryDocumentStore(self.documents)
         self.monitor = InMemoryIndexMonitor(self.store)
+        self.updater = InMemoryIndexUpdater(self.monitor, self.clock)
         self.cluster = InMemoryClusterHealth.healthy(("couchdb@a", "couchdb@b"))
         self.application = InMemoryApplicationHealth.healthy()
         self.audit = InMemoryAuditLog()
@@ -116,6 +118,7 @@ class World:
             self.clock,
             self.config,
             retries=self.retries,
+            updater=self.updater,
         )
 
     def runner(self) -> RunUntilStopped:

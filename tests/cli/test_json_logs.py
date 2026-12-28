@@ -345,8 +345,23 @@ class TestPaceOptions:
 
     def test_without_options_the_configured_pace_is_shown(self, cli: Cli) -> None:
         assert cli("run", *EXECUTE) == EXIT_OK
-        assert "pace used: batch size 2, pause 30s, fetch concurrency 1\n" in cli.out.getvalue()
-        assert "pace for this run" not in cli.out.getvalue()
+        text = cli.out.getvalue()
+        assert "pace used: batch size 2, pause 30s, fetch concurrency 1\n" in text
+        assert "pace for this run: batch size 2, pause 30s, fetch concurrency 1\n" in text
+
+    def test_a_window_with_its_own_pace_is_named(self, cli: Cli) -> None:
+        window = {"days": ["sun"], "hours": "00:00-00:00"}
+        cli.data["schedule"] = {
+            "time_zone": "UTC",
+            "windows": [
+                {"name": "fast", **window, "batch": {"size": 3}},
+                {"name": "usual", "days": ["mon"], "hours": "00:00-00:00"},
+            ],
+        }
+        assert cli("run") == EXIT_OK
+        text = cli.out.getvalue()
+        assert "pace in window fast: batch size 3, pause 30s, fetch concurrency 1\n" in text
+        assert "pace in window usual" not in text
 
     def test_only_the_given_values_change(self, cli: Cli) -> None:
         assert cli("run", *EXECUTE, "--fetch-concurrency", "4") == EXIT_OK
@@ -388,3 +403,98 @@ def test_the_stop_event_counts_batches_by_result(cli: Cli) -> None:
     (stop,) = of_kind(cli, "run_stopped")
     assert stop["batches"] == 2
     assert stop["batch_results"] == {"dry_run": 2}
+
+
+def catching_up_only_when_forced(cli: Cli) -> None:
+    """The index is one purge behind until something queries it."""
+    cli.couch.views["medic"] = {"purge_seq": 0}
+
+
+INDEX_PATHS = [
+    "/_dbs_info",
+    "/medic/_design/medic/_info",
+    "/medic/_design/medic/_nouveau_info/contacts",
+]
+
+
+class TestForcedUpdates:
+    ON = "--forced-index-update"
+    OFF = "--no-forced-index-update"
+
+    @pytest.fixture(autouse=True)
+    def lagging(self, cli: Cli) -> None:
+        catching_up_only_when_forced(cli)
+
+    @staticmethod
+    def after_the_purge(cli: Cli) -> list[str]:
+        paths = [r.url.path for r in cli.couch.requests]
+        return paths[paths.index("/medic/_purge") + 1 :]
+
+    def test_the_option_turns_them_on_for_one_run(self, cli: Cli) -> None:
+        assert cli("run", *EXECUTE, self.ON, "--log-format", "json") == EXIT_OK
+        assert "/medic/_design/medic/_view/by_type" in self.after_the_purge(cli)
+        (batch,) = of_kind(cli, "batch")
+        view, nouveau = batch["batch"]["catch_up"]
+        assert view["caught_up"]
+        assert view["initial_purge_seq_behind"] == 1
+        assert (view["forced_attempts"], view["forced_result"]) == (1, "updated")
+        assert view["forced_seconds"] >= 0
+        assert (nouveau["forced_attempts"], nouveau["forced_result"]) == (0, None)
+        (stop,) = of_kind(cli, "run_stopped")
+        assert stop["forced_updates"] == {
+            "enabled": True,
+            "batches": 1,
+            "attempts": 1,
+            "timeouts": 0,
+            "disabled": False,
+            "refused": [],
+        }
+
+    def test_the_start_of_the_run_says_what_applies(self, cli: Cli) -> None:
+        assert cli("run", *EXECUTE, self.ON) == EXIT_OK
+        text = cli.out.getvalue()
+        assert (
+            "forced index updates for this run: on (after 5s, 2 at once, 20s each, "
+            "at most 5 per index and wait)\n"
+        ) in text
+        assert "s (forced 1, updated), nouveau:medic/contacts 0.0s |" in text
+        assert "forced index updates: 1 in 1 batch(es), 0 timed out" in text
+
+    def test_off_by_default_the_requests_are_those_of_a_plain_wait(self, cli: Cli) -> None:
+        assert cli("run", *EXECUTE) == EXIT_ALERT
+        text = cli.out.getvalue()
+        assert "forced index updates for this run: off\n" in text
+        assert "forced index updates: " not in text
+        paths = self.after_the_purge(cli)
+        assert set(paths[: paths.index("/_membership")]) == set(INDEX_PATHS)
+        assert not any("_view" in p or "_nouveau/" in p for p in paths)
+        assert "/medic/_design/medic" not in paths
+
+    def test_the_option_turns_a_configured_feature_off(self, cli: Cli) -> None:
+        cli.data["indexes"]["forced_update"] = {"enabled": True}
+        assert cli("run", *EXECUTE, self.OFF) == EXIT_ALERT
+        assert "forced index updates for this run: off\n" in cli.out.getvalue()
+        assert "/medic/_design/medic" not in self.after_the_purge(cli)
+
+    def test_the_configuration_alone_turns_them_on(self, cli: Cli) -> None:
+        cli.data["indexes"]["forced_update"] = {"enabled": True}
+        assert cli("run", *EXECUTE) == EXIT_OK
+
+    def test_a_dry_run_says_it_never_forces(self, cli: Cli) -> None:
+        cli.couch.views["medic"] = {}
+        assert cli("run", self.ON) == EXIT_OK
+        assert "forced index updates for this run: off (a dry run never forces one)\n" in (
+            cli.out.getvalue()
+        )
+
+    def test_the_option_is_checked_against_the_wait_limit(self, cli: Cli) -> None:
+        cli.data["indexes"]["catch_up_timeout_seconds"] = 5
+        assert cli("run", *EXECUTE, self.ON) == EXIT_ERROR
+        assert "after_seconds must be less than catch_up_timeout_seconds" in cli.output
+        assert cli.couch.requests == []
+
+    def test_a_refusal_is_named_in_the_summary(self, cli: Cli) -> None:
+        cli.couch.overrides["GET", "/medic/_design/medic"] = httpx.Response(403, json={})
+        assert cli("run", *EXECUTE, self.ON) == EXIT_ALERT
+        text = cli.out.getvalue()
+        assert "refused for view:medic" in text

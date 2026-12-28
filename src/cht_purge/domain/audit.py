@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -9,7 +10,7 @@ from .batch import Discarded, PurgeStatus
 from .compaction import CompactionSighting
 from .health import HealthSnapshot
 from .identifiers import CandidateId, DocumentId
-from .indexes import DatabaseInfo, WatchedIndex
+from .indexes import DatabaseInfo, ForcedUpdateResult, WatchedIndex
 from .pace import Pace, PaceOverride
 from .retry import Retry
 from .run_mode import RunMode
@@ -37,6 +38,23 @@ class IndexCatchUp:
     initial_pending_changes: int | None = None
     initial_purge_seq_behind: int | None = None
     """How far behind the first observation of the wait found it; ``None`` in older records."""
+    forced_attempts: int = 0
+    """Forced updates asked for in this batch, in the waits before and after the purge."""
+    forced_seconds: float = 0.0
+    forced_result: ForcedUpdateResult | None = None
+    """What the last one came to."""
+    forced_detail: str = ""
+
+    def following(self, earlier: IndexCatchUp) -> IndexCatchUp:
+        """This wait, with the forced updates of the batch's ``earlier`` wait added."""
+        last = self if self.forced_attempts else earlier
+        return dataclasses.replace(
+            self,
+            forced_attempts=earlier.forced_attempts + self.forced_attempts,
+            forced_seconds=earlier.forced_seconds + self.forced_seconds,
+            forced_result=last.forced_result,
+            forced_detail=last.forced_detail,
+        )
 
 
 @dataclass(frozen=True)

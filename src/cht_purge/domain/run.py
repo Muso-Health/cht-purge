@@ -11,6 +11,7 @@ from enum import StrEnum
 from .audit import BatchRecord
 from .batch import PurgeStatus
 from .candidates import CandidateCursor, CandidateSlice
+from .indexes import ForcedUpdateHistory
 from .pace import Pace
 from .run_mode import RunMode
 from .stop import Stop, StopReason
@@ -109,6 +110,9 @@ class PurgeRun:
         self.paces: tuple[Pace, ...] = ()
         self._results: Counter[BatchResult] = Counter()
         self._catch_up_seconds: list[float] = []
+        self.forced_updates = ForcedUpdateHistory()
+        self.forced_batches = 0
+        self._attempts_before = 0
         self._next_batch_number = next_batch_number
         self._cursor: CandidateCursor | None = None
         self._open: tuple[int, CandidateSlice] | None = None
@@ -197,6 +201,8 @@ class PurgeRun:
         self.purged += len(record.purged)
         self._results[BatchResult.of(record)] += 1
         self.retries += len(record.retries)
+        self.forced_batches += self.forced_updates.attempts > self._attempts_before
+        self._attempts_before = self.forced_updates.attempts
         if Phase.CATCH_UP in record.phases.seconds:
             self._catch_up_seconds.append(record.phases[Phase.CATCH_UP])
         if record.pace is not None and record.pace not in self.paces:

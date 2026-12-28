@@ -22,7 +22,7 @@ from cht_purge.domain.health import (
     ProbeSample,
 )
 from cht_purge.domain.identifiers import CandidateId, DocumentId, SequenceNumber
-from cht_purge.domain.indexes import DatabaseInfo, WatchedIndex
+from cht_purge.domain.indexes import DatabaseInfo, ForcedUpdateResult, WatchedIndex
 from cht_purge.domain.pace import Pace, PaceOverride
 from cht_purge.domain.retry import Retry
 from cht_purge.domain.run import RunMode
@@ -104,7 +104,19 @@ def full_record(number: int = 1) -> BatchRecord:
         database_after=db_after,
         catch_up=(
             IndexCatchUp(WatchedIndex.view("medic"), True, 10.0, 0, 0),
-            IndexCatchUp(WatchedIndex.nouveau("medic", "contacts"), False, None, 4, 1, 9, 100),
+            IndexCatchUp(
+                WatchedIndex.nouveau("medic", "contacts"),
+                False,
+                None,
+                4,
+                1,
+                9,
+                100,
+                2,
+                21.5,
+                ForcedUpdateResult.TIMED_OUT,
+                "no answer",
+            ),
         ),
         health=HealthSnapshot(
             taken_at=T0.replace(minute=1),
@@ -315,10 +327,12 @@ def test_reads_indexer_tasks_of_earlier_records_as_tasks_of_unknown_type(tmp_pat
     assert not task.builds_index
 
 
-def test_reads_records_written_before_the_initial_lag_was_kept() -> None:
+def test_reads_records_written_before_the_initial_lag_and_forced_updates_were_kept() -> None:
     line = encode(full_record())
-    for index in line["catch_up"]:
-        del index["initial_pending_changes"], index["initial_purge_seq_behind"]
+    old = {"index", "kind", "design_doc", "name", "caught_up", "seconds"}
+    old |= {"pending_changes", "purge_seq_behind"}
+    line["catch_up"] = [{k: v for k, v in c.items() if k in old} for c in line["catch_up"]]
     second = decode(line).catch_up[1]
     assert (second.initial_pending_changes, second.initial_purge_seq_behind) == (None, None)
     assert (second.pending_changes, second.purge_seq_behind) == (4, 1)
+    assert (second.forced_attempts, second.forced_seconds, second.forced_result) == (0, 0.0, None)

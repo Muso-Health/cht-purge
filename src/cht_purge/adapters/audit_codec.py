@@ -22,7 +22,7 @@ from cht_purge.domain.health import (
     ProbeSample,
 )
 from cht_purge.domain.identifiers import CandidateId, DocumentId, SequenceNumber
-from cht_purge.domain.indexes import DatabaseInfo, IndexKind, WatchedIndex
+from cht_purge.domain.indexes import DatabaseInfo, ForcedUpdateResult, IndexKind, WatchedIndex
 from cht_purge.domain.pace import Pace, PaceOverride
 from cht_purge.domain.retry import Retry
 from cht_purge.domain.run import RunMode
@@ -79,6 +79,10 @@ def encode(record: BatchRecord) -> dict[str, Any]:
                 "purge_seq_behind": c.purge_seq_behind,
                 "initial_pending_changes": c.initial_pending_changes,
                 "initial_purge_seq_behind": c.initial_purge_seq_behind,
+                "forced_attempts": c.forced_attempts,
+                "forced_seconds": c.forced_seconds,
+                "forced_result": c.forced_result.value if c.forced_result else None,
+                "forced_detail": c.forced_detail,
             }
             for c in record.catch_up
         ],
@@ -399,6 +403,10 @@ def decode(data: dict[str, Any]) -> BatchRecord:
                 int(c["purge_seq_behind"]),
                 c.get("initial_pending_changes"),
                 c.get("initial_purge_seq_behind"),
+                int(c.get("forced_attempts", 0)),
+                float(c.get("forced_seconds", 0.0)),
+                ForcedUpdateResult(c["forced_result"]) if c.get("forced_result") else None,
+                str(c.get("forced_detail", "")),
             )
             for c in data["catch_up"]
         ),
