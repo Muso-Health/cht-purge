@@ -75,10 +75,14 @@ Deliberately left out, or unresolved.
 - **Reading an execution's output.** The runbook reads job output with
   `gcloud logging read`, filtered on the latest execution; a `release.sh`
   subcommand, or `run jobs execute` printing the logs, would be simpler.
-- **A schedule per target.** A file holding several targets deploys one job,
-  whose own arguments (and so the schedule) run `JOB_TARGET`; the other targets
-  are run by hand with `--args`. A schedule per target, or a run that takes
-  the targets in order, would automate the related documents too.
+- **A schedule per target: the info target has none.** A file holding several
+  targets deploys one job, whose own arguments (and so the schedule) run
+  `JOB_TARGET`; the other targets are run by hand with `--args`, one run of
+  `max_run_minutes` (50 minutes) at a time. Hand-made loops collide with the
+  per-target lock and burn their iterations. To do: let a deployment schedule
+  several targets, one schedule per target, and decide the ordering rule: info
+  documents of a partition only after the document target has finished that
+  partition. Today the prerequisite is checked per document, not per partition.
 - **Alerting.** Failed executions are visible on the platform; alert policies
   and notification channels are left to the operator. A production environment
   therefore starts with nobody told when a scheduled run fails: the one-time
@@ -115,6 +119,19 @@ Deliberately left out, or unresolved.
   `max_document_id_number`, and its `max_revisions_number` is unlimited by
   default. There, the tool refuses batches over 100 documents that the server
   would accept, until the key is set. Choose the defaults by server version.
+- **HTTP 500 from a forced index update.** Upstream apache/couchdb #6132 is
+  "view requests fail with a 500 compaction error if queried in between
+  purges", which is exactly what forced updates do. Not observed on CouchDB
+  3.5.3 so far: every forced result was `updated`. Today a 500 is recorded as
+  `failed` in the batch record, and `run_stopped` counts attempts and timeouts
+  but not failures. To do: make sure a 500 from a forced update is counted,
+  reported in `run_stopped` and visible in the metrics.
+- **A suspended compaction blocks forced updates of its index.** Observed on a
+  test instance: a view compaction suspended by a strict smoosh window keeps
+  `compact_running` true, so the index is never forced and every batch waits
+  60 to 77 s for it. To do: apply the same rule as
+  `compaction.stalled_after_seconds`, so that a compaction without progress for
+  that long does not prevent forcing.
 - **Bulk fetch not tried on a real instance.** Revisions are fetched with
   `POST /{db}/_bulk_get` without revisions, which CouchDB answers with every
   leaf as `open_revs=all` does, and fall back to one request per document if
@@ -152,6 +169,13 @@ Deliberately left out, or unresolved.
 - **Machine-readable status.** `--log-format json` gives structured `batch`,
   `run_stopped` and `health` events; `status` and `plan` are still text lines
   inside JSON events.
+- **Lock collisions look like failures.** A run that finds its target locked
+  exits with code `1` and no `run_stopped` event, so the platform reports a
+  failed execution. To do: emit a `run_stopped` event with a dedicated stop
+  reason, and decide the exit code.
+- **`run_stopped` does not carry the target.** Its JSON payload has no target
+  field, so runs of different targets cannot be told apart in log queries. To
+  do: add the target and its database to the event.
 - **Notifications without Grafana.** The Grafana alert rules notify on alarm
   stops, stalls, slow index catch-up and reappeared documents; without Grafana, the tool itself sends
   nothing (no webhook or e-mail).
@@ -258,6 +282,28 @@ Deliberately left out, or unresolved.
 - **Windows support.** The JSON Lines audit lock uses POSIX `flock`.
 - **CSV records spanning several lines** are not supported.
 - **Live integration tests** against a disposable CouchDB 3 and CHT in CI.
+- **Before any CHT upgrade of a purged instance (required).** Upstream cht-core
+  #11456, "Syncing issues with rebuilt Nouveau index after archiving": after
+  documents were removed with `_purge`, rebuilding a Nouveau index from scratch
+  (for example when an upgrade changes a design document) failed with
+  `invalid_start_purge_seq`, and users could not sync. CHT 5.3.0 and 5.3.1 are
+  affected. The root causes, apache/couchdb #6118 and #6132, are fixed by
+  CouchDB 3.5.3 (cht-core #11495). To do:
+  - before upgrading a purged production instance, run the upgrade on a purged
+    test instance, and verify that every Nouveau index rebuilds and that a
+    device can sync;
+  - document in `docs/operations.md` the manual workaround described in the
+    issue: setting the real purge sequence in Nouveau for a stuck index;
+  - confirm whether the "ancillary problems" mentioned in the upstream issues
+    are all included in CouchDB 3.5.3.
+- **Markers left by CHT's server-side purge.** Out of the tool's scope, to
+  describe in `docs/operations.md`. CHT's server-side purge keeps one
+  `purged:<id>` marker per purged document and role combination in its purge
+  databases, and never removes the marker of a document that no longer exists,
+  so the markers remain after a `_purge` campaign. Note the documented options:
+  purge databases of role combinations with no users can be deleted; deleting
+  an active one makes the next server-side purge rebuild it, with a window
+  where initial syncs are unfiltered and devices read the purged-id list again.
 - **No hold after a serious alarm.** A run that stops on an alarm
   (`partial_purge`, `purge_failed`, `node_missing`, `index_rebuild_alarm`)
   does not prevent the next one: the schedule starts it at the next hour, and
@@ -302,6 +348,19 @@ Deliberately left out, or unresolved.
   CHT's weekly purge was reading contacts, about 12,000 while it was purging
   tasks, and about 30,000 once it was no longer running. Orders of magnitude
   observed there, not targets.
+- **Observed production throughput, to add to the documentation.** Orders of
+  magnitude from one production instance, not targets. Runs last 50 minutes.
+
+  | Target | Batch size | Pause | Forced updates | Documents purged |
+  |---|---|---|---|---|
+  | document, 9 indexes | 100 | 6 s | off | 22,000 per run-hour on average |
+  | document, 9 indexes | 500 | 6 s | off | 63,000 to 86,000 per run |
+  | document, 9 indexes | 500 | 6 s | on, `after_seconds` 5 | 109,000 per run |
+  | document, 9 indexes | 500 | 2 s | on, `after_seconds` 1 | 40,000 in 80 batches (about 9.7 s per batch) |
+  | info, 1 index | 500 | 2 s | not stated | 300,000 to 400,000 per run |
+
+  During the nightly compaction window, one run of the document target waited
+  the whole hour; the others purged 66,000 to 99,000.
 
 ## Project
 
