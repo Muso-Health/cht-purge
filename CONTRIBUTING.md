@@ -32,8 +32,9 @@ make test-all     # every test, none skipped (with pg-up as well)
 make gcs-down
 ```
 
-`release.sh` is linted with `shellcheck` and tested in `tests/deploy` against a
-fake `gcloud`; no test reaches Google Cloud. After changing runtime
+`release.sh` and `import-bigquery.sh` are linted with `shellcheck` and tested in
+`tests/deploy` against fakes of `gcloud`, `bq` and `cloud-sql-proxy`; no test
+reaches Google Cloud. After changing runtime
 dependencies, run `make lock` to regenerate the hash-locked
 `requirements/*.txt` the container image installs, and commit them.
 

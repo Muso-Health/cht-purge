@@ -23,7 +23,7 @@ format:
 lint:
 	$(PY) -m ruff format --check src tests tools
 	$(PY) -m ruff check src tests tools
-	.venv/bin/shellcheck release.sh deploy/grafana/preview/preview.sh
+	.venv/bin/shellcheck release.sh import-bigquery.sh deploy/grafana/preview/preview.sh
 
 typecheck:
 	$(PY) -m mypy

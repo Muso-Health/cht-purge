@@ -1011,6 +1011,53 @@ cht-purge migrate --config target.yaml
 cht-purge import-candidates --config target.yaml --source gs://my-bucket/export/ --expected-total 25512334
 ```
 
+### Importing candidates from a BigQuery table
+
+`import-bigquery.sh` exports a table to Cloud Storage and loads the export into
+the database of one deployment with `import-candidates`. The table has one row
+per document to purge: a column with the full document id (`uuid` by default)
+and a date column whose year is the partition (`year` by default). Other columns
+are ignored.
+
+```sh
+gcloud auth login
+gcloud auth application-default login
+./import-bigquery.sh test --table my-project.my_dataset.my_table --staging gs://my-bucket/task/
+./import-bigquery.sh prod --table my-project.my_dataset.my_table --staging gs://my-bucket/task/
+```
+
+The first argument names `config/<env>.env`, which gives the database and the
+secret holding its password. Your account needs to read the table and run
+queries in its project (or in `--bigquery-project`), write to and read from the
+bucket, connect to Cloud SQL (`roles/cloudsql.client`) and read that secret. The
+bucket must be in a location BigQuery can export the dataset to. The schema must
+be up to date: a release applies the migrations.
+
+Candidates go into the list `task`, or the one given with `--list`, whatever
+list the target configuration names. The script purges nothing and never contacts
+CHT. Purging that list takes a target configuration of its own, with
+`candidates.list: task` and eligibility rules for those documents.
+
+It ends with the rows of the table, of the export and of the import (new and
+already known candidates) per partition, and exits `1` if they differ:
+
+```
+partition           table     exported     imported
+2009                  120          120          120
+2010                 4310         4310         4310
+total                4430         4430         4430
+```
+
+- **Refused tables.** An empty table, a row without an id or a date, or an id
+  listed twice stops the script before the export.
+- **Running it again** exports to a new folder and adds no candidate twice:
+  known candidates are counted as such. An id that moved to another year is
+  refused (see [Loading rules](#loading-rules)).
+- **After a failed import**, the script prints the folder of its export. Give it
+  with `--export` in place of `--staging`: files already loaded are skipped.
+- **Exports are not deleted.** They list document ids: remove them from the
+  bucket once every deployment is loaded.
+
 ### Running the job by hand
 
 ```sh
