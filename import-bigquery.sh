@@ -3,39 +3,45 @@
 #
 #   ./import-bigquery.sh <env> --table <project.dataset.table> --staging <gs://bucket/folder/>
 #   ./import-bigquery.sh <env> --table <project.dataset.table> --export <gs://bucket/folder/export/>
+#   ./import-bigquery.sh <env> --table <project.dataset.table> --check <execution>
 #
 #   --staging          where the table is exported to, in a new folder for every export
 #   --export           load an export already made by this script instead (after a failed import)
+#   --check            compare the counts of an import started earlier; starts nothing
 #   --id-column        column holding the full document id (default: uuid)
 #   --partition-column DATE, DATETIME or TIMESTAMP column; its year is the partition (default: year)
 #   --list             candidate list to load into (default: task)
 #   --bigquery-project project the queries run in (default: the table's project)
 #
-# It counts the table, exports it as JSON Lines, loads the export with
-# `cht-purge import-candidates` through the Cloud SQL Auth Proxy, and compares the rows of the
-# table, of the export and of the import, per partition. It exits 1 if any of them differ.
-# Running it again adds no candidate twice: those the list already holds are counted as known.
-# It purges nothing and never contacts CouchDB or CHT.
+# It counts the table, exports it as JSON Lines and starts `cht-purge import-candidates` in a
+# Cloud Run Job of its own, <JOB_NAME>-import, then returns: nothing keeps running on this machine.
+# The purge job, its configuration and its schedule are not touched. Once the import has ended,
+# --check compares the rows of the table, of the export and of the import, per partition, and
+# exits 1 if any of them differ, 3 if the import is still running.
+# Importing again adds no candidate twice: those the list already holds are counted as known.
+# It purges nothing and never contacts CouchDB or CHT: the import job gets no CouchDB credentials.
 #
-# Names come from config/<env>.env, as for release.sh, and the target configuration it names is
-# read but never changed: only the list and the field names are replaced, in a temporary copy.
-# Needs `gcloud auth login` and `gcloud auth application-default login`, bq, cloud-sql-proxy (v2)
-# and the tool installed in .venv (CHT_PURGE and PYTHON override the commands used).
+# Names come from config/<env>.env, as for release.sh. The import job runs the image the purge job
+# runs, as the same service account. The target configuration is read but never changed: the import
+# job receives a copy in which only the list and the field names are replaced.
+# Needs `gcloud auth login`, bq and the tool installed in .venv (CHT_PURGE and PYTHON override
+# the commands used).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PYTHON="${PYTHON:-$ROOT/.venv/bin/python}"
 CHT_PURGE="${CHT_PURGE:-$ROOT/.venv/bin/cht-purge}"
-PROXY_START_SECONDS=30
+TASK_TIMEOUT=24h
+STILL_RUNNING=3
 MAX_PARTITIONS=10000
 
 REQUIRED=(
-  PROJECT_ID CLOUD_SQL_CONNECTION_NAME DATABASE_NAME DATABASE_USER TARGET_CONFIG_FILE
+  PROJECT_ID REGION JOB_NAME JOB_SERVICE_ACCOUNT JOB_CPU JOB_MEMORY
+  CLOUD_SQL_CONNECTION_NAME DATABASE_NAME DATABASE_USER TARGET_CONFIG_FILE
   DATABASE_PASSWORD_SECRET DATABASE_URL_ENV DATABASE_PASSWORD_ENV
 )
 
 WORK=""
-PROXY_PID=""
 declare -A TABLE_ROWS=() EXPORTED=() IMPORTED=()
 
 fail() {
@@ -48,14 +54,10 @@ step() {
 }
 
 usage() {
-  fail "usage: import-bigquery.sh <env> --table <project.dataset.table> (--staging <gs://...> | --export <gs://...>) [--id-column C] [--partition-column C] [--list NAME] [--bigquery-project P]   (reads config/<env>.env)"
+  fail "usage: import-bigquery.sh <env> --table <project.dataset.table> (--staging <gs://...> | --export <gs://...> | --check <execution>) [--id-column C] [--partition-column C] [--list NAME] [--bigquery-project P]   (reads config/<env>.env)"
 }
 
 cleanup() {
-  if [[ -n "$PROXY_PID" ]]; then
-    kill "$PROXY_PID" 2>/dev/null || true
-    wait "$PROXY_PID" 2>/dev/null || true
-  fi
   [[ -z "$WORK" ]] || rm -rf "$WORK"
 }
 
@@ -63,13 +65,14 @@ parse_arguments() {
   (($# >= 1)) || usage
   ENVIRONMENT="$1"
   shift
-  TABLE="" STAGING="" EXPORT="" ID_COLUMN=uuid PARTITION_COLUMN=year LIST=task BIGQUERY_PROJECT=""
+  TABLE="" STAGING="" EXPORT="" EXECUTION="" ID_COLUMN=uuid PARTITION_COLUMN=year LIST=task BIGQUERY_PROJECT=""
   while (($#)); do
     (($# >= 2)) || usage
     case "$1" in
       --table) TABLE="$2" ;;
       --staging) STAGING="$2" ;;
       --export) EXPORT="$2" ;;
+      --check) EXECUTION="$2" ;;
       --id-column) ID_COLUMN="$2" ;;
       --partition-column) PARTITION_COLUMN="$2" ;;
       --list) LIST="$2" ;;
@@ -90,10 +93,19 @@ parse_arguments() {
     fail "--list must be letters, digits, '.', '_' or '-', not '$LIST'"
   BIGQUERY_PROJECT="${BIGQUERY_PROJECT:-${TABLE%%.*}}"
   [[ "$BIGQUERY_PROJECT" =~ ^[a-z0-9-]+$ ]] || fail "'$BIGQUERY_PROJECT' is not a project id"
-  [[ -n "$STAGING" && -z "$EXPORT" || -z "$STAGING" && -n "$EXPORT" ]] ||
-    fail "give either --staging or --export"
-  [[ "$STAGING$EXPORT" =~ $folder ]] ||
-    fail "--staging and --export must be gs://bucket/folder/, not '$STAGING$EXPORT'"
+  case "${STAGING:+s}${EXPORT:+e}${EXECUTION:+c}" in
+    s | e)
+      [[ "$STAGING$EXPORT" =~ $folder ]] ||
+        fail "--staging and --export must be gs://bucket/folder/, not '$STAGING$EXPORT'"
+      ;;
+    c) [[ "$EXECUTION" =~ ^[a-z0-9-]+$ ]] || fail "'$EXECUTION' is not the name of an execution" ;;
+    *) fail "give one of --staging, --export and --check" ;;
+  esac
+  OTHER_OPTIONS=""
+  [[ "$ID_COLUMN" == uuid ]] || OTHER_OPTIONS+=" --id-column $ID_COLUMN"
+  [[ "$PARTITION_COLUMN" == year ]] || OTHER_OPTIONS+=" --partition-column $PARTITION_COLUMN"
+  [[ "$LIST" == task ]] || OTHER_OPTIONS+=" --list $LIST"
+  [[ "$BIGQUERY_PROJECT" == "${TABLE%%.*}" ]] || OTHER_OPTIONS+=" --bigquery-project $BIGQUERY_PROJECT"
   STAGING="${STAGING%/}"
   EXPORT="${EXPORT%/}"
 }
@@ -116,26 +128,32 @@ load_constants() {
   done
   [[ "$CLOUD_SQL_CONNECTION_NAME" =~ ^[^:/]+:[^:/]+:[^:/]+$ ]] ||
     fail "CLOUD_SQL_CONNECTION_NAME must be PROJECT:REGION:INSTANCE"
+  IMPORT_JOB="$JOB_NAME-import"
+  ((${#IMPORT_JOB} <= 63)) || fail "job name $IMPORT_JOB is longer than 63 characters"
   [[ "$TARGET_CONFIG_FILE" == /* ]] || TARGET_CONFIG_FILE="$ROOT/$TARGET_CONFIG_FILE"
   [[ -f "$TARGET_CONFIG_FILE" ]] || fail "TARGET_CONFIG_FILE $TARGET_CONFIG_FILE does not exist"
 }
 
 check_tools() {
   local tool
-  for tool in gcloud bq cloud-sql-proxy "$CHT_PURGE" "$PYTHON"; do
+  for tool in gcloud bq "$CHT_PURGE" "$PYTHON"; do
     command -v "$tool" >/dev/null || fail "$tool is not installed"
   done
 }
 
-# The deployment's own configuration, with this list and the field names of the export.
-write_config() {
-  CONFIG="$WORK/target.yaml"
-  "$PYTHON" - "$TARGET_CONFIG_FILE" "$CONFIG" "$LIST" <<'PY' || fail "cannot use $TARGET_CONFIG_FILE"
+# What the import job receives besides its secret: the connection, and the deployment's own
+# configuration with this list and the field names of the export.
+write_environment() {
+  local config="$WORK/target.yaml"
+  VARIABLES="$WORK/variables.yaml"
+  "$PYTHON" - "$TARGET_CONFIG_FILE" "$config" "$LIST" "$VARIABLES" "$DATABASE_URL_ENV" \
+    "host=/cloudsql/$CLOUD_SQL_CONNECTION_NAME dbname=$DATABASE_NAME user=$DATABASE_USER" \
+    <<'PY' || fail "cannot use $TARGET_CONFIG_FILE"
 import sys
 
 import yaml
 
-source, copy, name = sys.argv[1:]
+source, copy, name, variables, dsn_env, dsn = sys.argv[1:]
 with open(source, encoding="utf-8") as handle:
     data = yaml.safe_load(handle)
 candidates = data.get("candidates") if isinstance(data, dict) else None
@@ -146,10 +164,13 @@ data["candidates"] = {
     "list": name,
     "import": {"format": "jsonl", "fields": {"id": "id", "form": "form", "partition": "partition"}},
 }
+text = yaml.safe_dump(data, sort_keys=False)
 with open(copy, "w", encoding="utf-8") as handle:
-    yaml.safe_dump(data, handle, sort_keys=False)
+    handle.write(text)
+with open(variables, "w", encoding="utf-8") as handle:
+    yaml.safe_dump({dsn_env: dsn, "IMPORT_CONFIG": text}, handle)
 PY
-  "$CHT_PURGE" check-config --config "$CONFIG" >/dev/null ||
+  "$CHT_PURGE" check-config --config "$config" >/dev/null ||
     fail "the target configuration $TARGET_CONFIG_FILE is invalid (see above)"
 }
 
@@ -205,50 +226,76 @@ export_table() {
     fail "cannot export $TABLE to $EXPORT/"
 }
 
-# A Unix socket in a folder of this run: it cannot reach a proxy left open for another database.
-start_proxy() {
-  local socket="$WORK/$CLOUD_SQL_CONNECTION_NAME/.s.PGSQL.5432" waited=0
-  step "connecting to database $DATABASE_NAME on $CLOUD_SQL_CONNECTION_NAME"
-  cloud-sql-proxy --quiet --unix-socket "$WORK" "$CLOUD_SQL_CONNECTION_NAME" >&2 &
-  PROXY_PID=$!
-  until [[ -S "$socket" ]]; do
-    kill -0 "$PROXY_PID" 2>/dev/null || fail "cloud-sql-proxy stopped (see above)"
-    ((waited++ < PROXY_START_SECONDS * 5)) || fail "cloud-sql-proxy did not open $socket"
-    sleep 0.2
-  done
+# The image has the tool but not this configuration: the job writes it to its own /tmp first.
+start_import() {
+  local image execution script
+  image="$(gcloud run jobs describe "$JOB_NAME" --project "$PROJECT_ID" --region "$REGION" \
+    --format="value(spec.template.spec.template.spec.containers[0].image)")" && [[ -n "$image" ]] ||
+    fail "cannot read the image of job $JOB_NAME; to retry without exporting: --export $EXPORT/"
+  script="printf '%s' \"\$IMPORT_CONFIG\" > /tmp/target.yaml && exec cht-purge import-candidates"
+  script+=" --config /tmp/target.yaml --log-format json --source $EXPORT/ --expected-total $TOTAL"
+  step "deploying job $IMPORT_JOB (the job $JOB_NAME is left as it is)"
+  gcloud run jobs deploy "$IMPORT_JOB" --project "$PROJECT_ID" --region "$REGION" \
+    --image "$image" \
+    --service-account "$JOB_SERVICE_ACCOUNT" \
+    --tasks 1 --parallelism 1 --max-retries 0 \
+    --task-timeout "$TASK_TIMEOUT" \
+    --cpu "$JOB_CPU" --memory "$JOB_MEMORY" \
+    --set-cloudsql-instances "$CLOUD_SQL_CONNECTION_NAME" \
+    --env-vars-file "$VARIABLES" \
+    --set-secrets "$DATABASE_PASSWORD_ENV=$DATABASE_PASSWORD_SECRET:latest" \
+    --command=sh --args="-c,$script" >&2 ||
+    fail "cannot deploy $IMPORT_JOB; to retry without exporting: --export $EXPORT/"
+  execution="$(gcloud run jobs execute "$IMPORT_JOB" --project "$PROJECT_ID" --region "$REGION" \
+    --async --format="value(metadata.name)")" && [[ -n "$execution" ]] ||
+    fail "cannot start $IMPORT_JOB; to retry without exporting: --export $EXPORT/"
+  step "import $execution started; it runs on Google Cloud, this machine is no longer needed"
+  step "once it has ended, compare the counts with:"
+  echo "./import-bigquery.sh $ENVIRONMENT --table $TABLE --check $execution$OTHER_OPTIONS"
 }
 
-# Shows the tool's messages as they come and keeps what each partition received.
-FOLLOW='
+log_of() {
+  gcloud logging read --project "$PROJECT_ID" --freshness 30d --order desc --limit "$1" \
+    "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"$IMPORT_JOB\" AND labels.\"run.googleapis.com/execution_name\"=\"$EXECUTION\"$2" \
+    --format "$3"
+}
+
+COUNTS='
 import json, sys
 
-for line in sys.stdin:
-    try:
-        event = json.loads(line)
-    except ValueError:
-        print(line, end="", file=sys.stderr)
-        continue
-    print(event.get("message", ""), file=sys.stderr, flush=True)
-    if event.get("event") == "import_finished":
-        with open(sys.argv[1], "w", encoding="utf-8") as counts:
-            for partition, c in event["partitions"].items():
-                print(partition, c["rows"], c["new"] + c["known"], sep=",", file=counts)
+for entry in json.load(sys.stdin):
+    event = entry["jsonPayload"]
+    print("source", event["source"], int(event["exit_code"]), sep=",")
+    for partition, c in event["partitions"].items():
+        print(partition, int(c["rows"]), int(c["new"]) + int(c["known"]), sep=",")
 '
 
-import_export() {
-  local counts="$WORK/counts.csv" partition exported imported status=0
-  step "importing $EXPORT/ into list $LIST"
-  env "$DATABASE_URL_ENV=host=$WORK/$CLOUD_SQL_CONNECTION_NAME dbname=$DATABASE_NAME user=$DATABASE_USER" \
-    "$CHT_PURGE" import-candidates --config "$CONFIG" --log-format json \
-    --source "$EXPORT/" --expected-total "$TOTAL" | "$PYTHON" -c "$FOLLOW" "$counts" || status=$?
-  # A mismatch also ends with an error, after its counts: compare_counts then reports it.
-  [[ -f "$counts" ]] ||
-    fail "the import failed (see above); once fixed, resume it with --export $EXPORT/ in place of --staging"
+read_import() {
+  local ended counts partition exported imported
+  ended="$(gcloud run jobs executions describe "$EXECUTION" --project "$PROJECT_ID" \
+    --region "$REGION" --format="value(status.completionTime)")" ||
+    fail "no execution $EXECUTION in $PROJECT_ID/$REGION"
+  if [[ -z "$ended" ]]; then
+    step "$EXECUTION is still running; its last messages:"
+    log_of 3 "" "value(jsonPayload.message)" >&2
+    exit "$STILL_RUNNING"
+  fi
+  counts="$(log_of 1 " AND jsonPayload.event=\"import_finished\" AND jsonPayload.list=\"$LIST\"" json |
+    "$PYTHON" -c "$COUNTS")" || fail "cannot read the log of $EXECUTION"
+  if [[ -z "$counts" ]]; then
+    step "the last messages of $EXECUTION:"
+    log_of 10 "" "value(jsonPayload.message,textPayload)" >&2
+    fail "$EXECUTION ended without importing everything into list $LIST (if it has just ended, check again in a minute); once fixed, resume it with --export and the folder of its export"
+  fi
   while IFS=, read -r partition exported imported; do
+    if [[ "$partition" == source ]]; then
+      EXPORT="${exported%/}"
+      IMPORT_STATUS="$imported"
+      continue
+    fi
     EXPORTED["$partition"]="$exported"
     IMPORTED["$partition"]="$imported"
-  done <"$counts"
-  IMPORT_STATUS="$status"
+  done <<<"$counts"
 }
 
 compare_counts() {
@@ -270,35 +317,28 @@ compare_counts() {
   printf "$format" total "$TOTAL" "$total_e" "$total_i" ""
   ((mismatch == 0 && TOTAL == total_e && TOTAL == total_i)) ||
     fail "the counts do not match: the table, its export $EXPORT/ and list $LIST differ"
-  ((IMPORT_STATUS == 0)) || fail "the import ended with an error (see above)"
+  ((IMPORT_STATUS == 0)) || fail "the import ended with an error: see the log of $EXECUTION"
 }
 
 main() {
   parse_arguments "$@"
   load_constants
   check_tools
+  if [[ -n "$EXECUTION" ]]; then
+    read_import
+    count_table
+    compare_counts
+    step "list $LIST of $ENVIRONMENT holds the $TOTAL candidates of $TABLE"
+    return
+  fi
+
   trap cleanup EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
-  # Short on purpose: the path of a Unix socket is limited to about 100 characters.
-  WORK="$(mktemp -d /tmp/cht-import.XXXXXX)"
-  write_config
+  WORK="$(mktemp -d)"
+  write_environment
   step "deployment $ENVIRONMENT, candidate list $LIST"
-
-  gcloud auth application-default print-access-token >/dev/null ||
-    fail "no application default credentials: run 'gcloud auth application-default login'"
-  local password
-  password="$(gcloud secrets versions access latest --secret "$DATABASE_PASSWORD_SECRET" \
-    --project "$PROJECT_ID")" || fail "cannot read secret $DATABASE_PASSWORD_SECRET in $PROJECT_ID"
-  [[ -n "$password" ]] || fail "secret $DATABASE_PASSWORD_SECRET is empty"
-
   count_table
   export_table
-  start_proxy
-  export "$DATABASE_PASSWORD_ENV=$password"
-  import_export
-  compare_counts
-  step "list $LIST of $ENVIRONMENT holds the $TOTAL candidates of $TABLE"
+  start_import
 }
 
 main "$@"

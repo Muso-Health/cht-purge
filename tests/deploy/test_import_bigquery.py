@@ -1,7 +1,8 @@
-"""import-bigquery.sh against fakes of bq, gcloud and cloud-sql-proxy that record their calls.
+"""import-bigquery.sh against fakes of bq and gcloud that record their calls.
 
-The tool itself is the real one: its command line, configuration, file reader and mapping. Only
-the place it reads (a local folder for gs://) and its database are replaced."""
+Starting the import job runs its command, here, with the real tool: its command line,
+configuration, file reader and mapping. Only the place it reads (a local folder for gs://) and its
+database are replaced."""
 
 import json
 import os
@@ -15,12 +16,13 @@ import pytest
 import yaml
 
 from tests.cli.sample_config import several_targets_data
-from tests.deploy.test_release import ROOT, SEPARATOR, constants
+from tests.deploy.test_release import ROOT, SEPARATOR, constants, flag
 
 SCRIPT = ROOT / "import-bigquery.sh"
 TABLE = "my-project.my_dataset.to_purge"
 STAGING = "gs://my-bucket/task/"
-PASSWORD = "not-a-real-password"
+EXECUTION = "cht-purge-example-import-abcde"
+IMAGE = "registry/cht-purge@sha256:" + "a" * 64
 LONG_ID = (
     "task~org.couchdb.user:someuser~3f0f1c9e-5a0b-4f57-9b0e-2f6f0c1d7a11~"
     "daily_report_2009-12-29~daily_report~1262584530394"
@@ -38,13 +40,44 @@ with open(os.environ["CALLS"], "a", encoding="utf-8") as log:
     log.write({SEPARATOR!r}.join([name, *sys.argv[1:]]) + "\\n")
 """
 
+# A deployed job is kept as its flags; an execution runs its command and keeps its log.
 FAKE_GCLOUD = f"""{FAKE_COMMON}
-if name in os.environ.get("FAILING", "").split(","):
-    sys.exit(1)
-if sys.argv[1:4] == ["secrets", "versions", "access"]:
-    print({PASSWORD!r})
-else:
-    print("token")
+import pathlib, subprocess, yaml
+args = sys.argv[1:]
+state = pathlib.Path(os.environ["STATE"])
+if os.environ.get("FAILING") == " ".join(args[:3]):
+    sys.exit("permission denied")
+def flag(name):
+    for i, arg in enumerate(args):
+        if arg == name:
+            return args[i + 1]
+        if arg.startswith(name + "="):
+            return arg.split("=", 1)[1]
+if args[:3] == ["run", "jobs", "describe"]:
+    print({IMAGE!r})
+elif args[:3] == ["run", "jobs", "deploy"]:
+    variables = yaml.safe_load(pathlib.Path(flag("--env-vars-file")).read_text())
+    job = {{"command": [flag("--command"), *flag("--args").split(",")], "env": variables}}
+    state.write_text(json.dumps(job))
+elif args[:3] == ["run", "jobs", "execute"]:
+    job = json.loads(state.read_text())
+    command = [c.replace("/tmp/target.yaml", str(state) + ".yaml") for c in job["command"]]
+    env = {{**os.environ, **job["env"]}}
+    done = subprocess.run(command, env=env, capture_output=True, text=True)
+    pathlib.Path(str(state) + ".log").write_text(done.stdout + done.stderr)
+    print({EXECUTION!r})
+elif args[:4] == ["run", "jobs", "executions", "describe"]:
+    print("" if os.environ.get("RUNNING") else "2026-01-01T00:00:00Z")
+elif args[:2] == ["logging", "read"]:
+    events = []
+    for line in pathlib.Path(str(state) + ".log").read_text().splitlines():
+        events.append(json.loads(line) if line.startswith("{{") else {{"message": line}})
+    if flag("--format") == "json":
+        finished = [e for e in events if e.get("event") == "import_finished"]
+        finished = [e for e in finished if f'jsonPayload.list="{{e["list"]}}"' in args[-3]]
+        print(json.dumps([{{"jsonPayload": e}} for e in finished]))
+    else:
+        print("\\n".join(e["message"] for e in events))
 """
 
 # Answers the two counts and writes the export, as the queries say: id and partition, as text.
@@ -74,21 +107,8 @@ else:
     print(f"{{len(rows)}},{{len(set(ids))}},{{no_id}},{{sum(1 for _, p in rows if p is None)}}")
 """
 
-FAKE_PROXY = f"""{FAKE_COMMON}
-import pathlib, signal, socket
-if "cloud-sql-proxy" in os.environ.get("FAILING", ""):
-    sys.exit("no permission")
-pathlib.Path(os.environ["PROXY_PID_FILE"]).write_text(str(os.getpid()))
-folder = pathlib.Path(sys.argv[sys.argv.index("--unix-socket") + 1], sys.argv[-1])
-folder.mkdir()
-listener = socket.socket(socket.AF_UNIX)
-listener.bind(str(folder / ".s.PGSQL.5432"))
-listener.listen()
-signal.pause()
-"""
-
 TOOL = f"""{FAKE_COMMON}
-import contextlib, pathlib
+import contextlib
 from cht_purge.adapters.local_files import LocalCandidateFiles
 from cht_purge.adapters.memory import InMemoryCandidateLoader
 from cht_purge.application.use_cases.import_candidates import ImportCandidates
@@ -101,16 +121,9 @@ class Buckets(LocalCandidateFiles):
 if "cht-purge" in os.environ.get("FAILING", "") and sys.argv[1] != "check-config":
     sys.exit("error: database unreachable")
 if sys.argv[1] == "import-candidates":
-    config = sys.argv[sys.argv.index("--config") + 1]
-    pathlib.Path(os.environ["SEEN"]).write_text(json.dumps({{
-        "config": pathlib.Path(config).read_text(encoding="utf-8"),
-        "dsn": os.environ["CHT_PURGE_DATABASE_URL"],
-        "password": os.environ["CHT_PURGE_DATABASE_PASSWORD"],
-    }}))
     composition.candidate_files = lambda location: Buckets()
     if "REAL_DSN" in os.environ:
         os.environ["CHT_PURGE_DATABASE_URL"] = os.environ["REAL_DSN"]
-        del os.environ["CHT_PURGE_DATABASE_PASSWORD"]
         composition.read_database_password = lambda *_: None
     else:
         loader = InMemoryCandidateLoader()
@@ -125,11 +138,10 @@ class Script:
         self.tmp_path = tmp_path
         self.log = tmp_path / "calls.log"
         self.log.touch()
-        self.seen = tmp_path / "seen.json"
-        self.proxy_pid = tmp_path / "proxy.pid"
+        self.state = tmp_path / "job.json"
         binaries = tmp_path / "bin"
         binaries.mkdir()
-        fakes = {"gcloud": FAKE_GCLOUD, "bq": FAKE_BQ, "cloud-sql-proxy": FAKE_PROXY}
+        fakes = {"gcloud": FAKE_GCLOUD, "bq": FAKE_BQ}
         for name, text in {**fakes, "cht-purge": TOOL}.items():
             (binaries / name).write_text(text, encoding="utf-8")
             (binaries / name).chmod(0o755)
@@ -154,8 +166,7 @@ class Script:
             "CHT_PURGE": str(binaries / "cht-purge"),
             "RELEASE_CONFIG_DIR": str(tmp_path),
             "CALLS": str(self.log),
-            "SEEN": str(self.seen),
-            "PROXY_PID_FILE": str(self.proxy_pid),
+            "STATE": str(self.state),
             "BUCKETS": str(tmp_path / "buckets"),
             "ROWS": json.dumps(ROWS),
         }
@@ -176,6 +187,9 @@ class Script:
     def load(self, *args: str) -> subprocess.CompletedProcess[str]:
         return self.run("test", "--table", TABLE, "--staging", STAGING, *args)
 
+    def check(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return self.run("test", "--table", TABLE, "--check", EXECUTION, *args)
+
     def calls(self, name: str = "") -> list[list[str]]:
         calls = [c.split(SEPARATOR) for c in self.log.read_text(encoding="utf-8").splitlines()]
         return [c for c in calls if not name or c[0] == name]
@@ -187,12 +201,13 @@ class Script:
         (folder,) = (self.tmp_path / "buckets" / "my-bucket" / "task").iterdir()
         return f"{STAGING}{folder.name}/"
 
-    def imported(self) -> dict[str, Any]:
-        seen: dict[str, Any] = json.loads(self.seen.read_text(encoding="utf-8"))
-        return seen
+    def job(self) -> dict[str, Any]:
+        job: dict[str, Any] = json.loads(self.state.read_text(encoding="utf-8"))
+        return job
 
-    def proxy_runs(self) -> bool:
-        return Path(f"/proc/{self.proxy_pid.read_text()}").exists()
+    def deployed(self) -> list[str]:
+        (call,) = [c for c in self.calls("gcloud") if c[1:4] == ["run", "jobs", "deploy"]]
+        return call
 
 
 @pytest.fixture
@@ -216,8 +231,9 @@ def table_of(result: subprocess.CompletedProcess[str]) -> list[list[str]]:
         (("other", "--table", TABLE, "--staging", STAGING), "no constants file"),
         (("test", "--table", "dataset.table", "--staging", STAGING), "project.dataset.table"),
         (("test", "--table", "p.d.t` x", "--staging", STAGING), "project.dataset.table"),
-        (("test", "--table", TABLE), "either --staging or --export"),
-        (("test", "--table", TABLE, "--staging", STAGING, "--export", STAGING), "either"),
+        (("test", "--table", TABLE), "give one of"),
+        (("test", "--table", TABLE, "--staging", STAGING, "--export", STAGING), "give one of"),
+        (("test", "--table", TABLE, "--check", "a b"), "name of an execution"),
         (("test", "--table", TABLE, "--staging", "/tmp/x"), "gs://bucket/folder/"),
         (("test", "--table", TABLE, "--staging", "gs://bucket"), "gs://bucket/folder/"),
         (("test", "--table", TABLE, "--staging", STAGING, "--id-column", "a b"), "column name"),
@@ -243,8 +259,16 @@ def test_missing_constants_and_csv_candidates_stop_before_any_cloud_call(script:
     assert script.calls() == []
 
 
-def test_loads_every_row_and_compares_the_counts(script: Script) -> None:
+def test_starts_the_import_and_returns_the_command_that_checks_it(script: Script) -> None:
     result = script.load()
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"./import-bigquery.sh test --table {TABLE} --check {EXECUTION}\n"
+
+
+def test_the_check_compares_every_partition(script: Script) -> None:
+    assert script.load().returncode == 0
+    script.log.write_text("", encoding="utf-8")
+    result = script.check()
     assert result.returncode == 0, result.stderr
     assert table_of(result) == [
         ["partition", "table", "exported", "imported"],
@@ -252,8 +276,38 @@ def test_loads_every_row_and_compares_the_counts(script: Script) -> None:
         ["2010", "2", "2", "2"],
         ["total", "3", "3", "3"],
     ]
-    assert "already known 0" in result.stderr
-    assert not script.proxy_runs()
+    assert not any("EXPORT DATA" in q for q in script.queries())
+    assert not any(c[3] in ("deploy", "execute") for c in script.calls("gcloud"))
+
+
+def test_the_check_command_repeats_the_options(script: Script) -> None:
+    result = script.load("--list", "other", "--id-column", "doc", "--partition-column", "day")
+    options = " --id-column doc --partition-column day --list other\n"
+    assert result.stdout.endswith(f"--check {EXECUTION}{options}")
+    assert script.check(*options.split()).returncode == 0
+    assert script.check().returncode == 1  # the execution loaded another list
+
+
+def test_a_running_import_is_not_compared(script: Script) -> None:
+    assert script.load().returncode == 0
+    script.env["RUNNING"] = "1"
+    result = script.check()
+    assert (result.returncode, result.stdout) == (3, "")
+    assert "still running" in result.stderr
+
+
+def test_the_import_job_is_separate_from_the_purge_job(script: Script) -> None:
+    assert script.load().returncode == 0
+    job = script.deployed()
+    assert job[4] == "cht-purge-example-import"
+    assert flag(job, "--image") == IMAGE
+    assert flag(job, "--set-cloudsql-instances") == "my-project:europe-west1:cht-purge"
+    assert flag(job, "--set-secrets") == (
+        "CHT_PURGE_DATABASE_PASSWORD=cht-purge-example-database-password:latest"
+    )
+    changing = [c for c in script.calls("gcloud") if c[3] in ("deploy", "execute", "update")]
+    assert {c[4] for c in changing} == {"cht-purge-example-import"}
+    assert not any("scheduler" in c or "secrets" in c for c in script.calls("gcloud"))
 
 
 def test_the_export_maps_the_id_and_the_year_of_the_date(script: Script) -> None:
@@ -268,7 +322,7 @@ def test_the_export_maps_the_id_and_the_year_of_the_date(script: Script) -> None
 def test_only_the_list_and_the_fields_of_the_configuration_change(script: Script) -> None:
     before = script.config.read_bytes()
     assert script.load("--list", "other").returncode == 0
-    used = yaml.safe_load(script.imported()["config"])
+    used = yaml.safe_load(script.job()["env"]["IMPORT_CONFIG"])
     assert used.pop("candidates") == {
         "type": "postgresql",
         "list": "other",
@@ -284,19 +338,19 @@ def test_only_the_list_and_the_fields_of_the_configuration_change(script: Script
 
 def test_the_default_list_is_task(script: Script) -> None:
     assert script.load().returncode == 0
-    assert yaml.safe_load(script.imported()["config"])["candidates"]["list"] == "task"
+    assert yaml.safe_load(script.job()["env"]["IMPORT_CONFIG"])["candidates"]["list"] == "task"
 
 
-def test_connects_to_the_database_of_the_deployment_without_showing_the_password(
+def test_the_job_gets_the_database_of_the_deployment_and_no_couchdb_credential(
     script: Script,
 ) -> None:
-    result = script.load()
-    seen = script.imported()
-    assert "/my-project:europe-west1:cht-purge dbname=cht_purge user=cht_purge" in seen["dsn"]
-    assert seen["password"] == PASSWORD
-    (secret,) = [c for c in script.calls("gcloud") if c[1] == "secrets"]
-    assert secret[secret.index("--secret") + 1] == "cht-purge-example-database-password"
-    assert PASSWORD not in result.stdout + result.stderr + seen["dsn"] + str(script.calls())
+    assert script.load().returncode == 0
+    variables = script.job()["env"]
+    assert set(variables) == {"CHT_PURGE_DATABASE_URL", "IMPORT_CONFIG"}
+    assert variables["CHT_PURGE_DATABASE_URL"] == (
+        "host=/cloudsql/my-project:europe-west1:cht-purge dbname=cht_purge user=cht_purge"
+    )
+    assert "couch" not in str(script.deployed())
 
 
 def test_runs_no_other_command_of_the_tool(script: Script) -> None:
@@ -321,7 +375,7 @@ def test_an_unusable_table_is_not_exported(
     assert result.returncode == 1
     assert message in result.stderr
     assert len(script.queries()) == 1
-    assert script.calls("cloud-sql-proxy") == []
+    assert script.calls("gcloud") == []
 
 
 def test_shows_the_error_of_a_refused_query(script: Script) -> None:
@@ -342,43 +396,47 @@ def test_different_counts_are_an_error(
     script: Script, exported: list[list[str]], line: list[str]
 ) -> None:
     script.env["EXPORTED_ROWS"] = json.dumps(exported)
-    result = script.load()
+    assert script.load().returncode == 0
+    result = script.check()
     assert result.returncode == 1
     assert line in table_of(result)
     assert "the counts do not match" in result.stderr
 
 
-def test_a_failed_import_says_how_to_resume_from_its_export(script: Script) -> None:
+def test_a_failed_import_is_reported_and_resumes_from_its_export(script: Script) -> None:
     script.env["FAILING"] = "cht-purge"
-    result = script.load()
+    assert script.load().returncode == 0
+    result = script.check()
     assert result.returncode == 1
-    assert f"--export {script.export()}" in result.stderr
-    assert not script.proxy_runs()
+    assert "database unreachable" in result.stderr
+    assert "resume it with --export" in result.stderr
     del script.env["FAILING"]
-    again = script.run("test", "--table", TABLE, "--export", script.export())
-    assert again.returncode == 0, again.stderr
+    assert script.run("test", "--table", TABLE, "--export", script.export()).returncode == 0
+    assert script.check().returncode == 0
     assert sum("EXPORT DATA" in q for q in script.queries()) == 1
 
 
-@pytest.mark.parametrize("failing", ["gcloud", "cloud-sql-proxy"])
-def test_stops_without_credentials_or_proxy(script: Script, failing: str) -> None:
+@pytest.mark.parametrize("failing", ["run jobs describe", "run jobs deploy", "run jobs execute"])
+def test_an_import_that_cannot_start_names_its_export(script: Script, failing: str) -> None:
     script.env["FAILING"] = failing
     result = script.load()
-    assert result.returncode == 1
-    assert not script.seen.exists()
+    assert (result.returncode, result.stdout) == (1, "")
+    assert f"--export {script.export()}" in result.stderr
 
 
 def test_a_second_run_adds_nothing(script: Script, database: Any, database_url: str) -> None:
     script.data["postgresql"]["schema"] = database.schema
     script.write_config()
     script.env["REAL_DSN"] = database_url
-    first = script.load()
+    assert script.load().returncode == 0
+    first = script.check()
     assert first.returncode == 0, first.stderr
-    assert "new candidates 3, already known 0" in first.stderr
     shutil.rmtree(script.tmp_path / "buckets")  # the second export gets a folder of its own
-    second = script.load()
+    assert script.load().returncode == 0
+    second = script.check()
     assert second.returncode == 0, second.stderr
     assert table_of(second) == table_of(first)
+    assert "new candidates 0, already known 3" in (Path(f"{script.state}.log")).read_text()
     stored = database.connection.execute(
         "SELECT list, candidate_id, partition, form FROM candidate ORDER BY partition, candidate_id"
     ).fetchall()

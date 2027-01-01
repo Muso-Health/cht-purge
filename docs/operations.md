@@ -1021,25 +1021,21 @@ are ignored.
 
 ```sh
 gcloud auth login
-gcloud auth application-default login
 ./import-bigquery.sh test --table my-project.my_dataset.my_table --staging gs://my-bucket/task/
 ./import-bigquery.sh prod --table my-project.my_dataset.my_table --staging gs://my-bucket/task/
 ```
 
-The first argument names `config/<env>.env`, which gives the database and the
-secret holding its password. Your account needs to read the table and run
-queries in its project (or in `--bigquery-project`), write to and read from the
-bucket, connect to Cloud SQL (`roles/cloudsql.client`) and read that secret. The
-bucket must be in a location BigQuery can export the dataset to. The schema must
-be up to date: a release applies the migrations.
+The first argument names `config/<env>.env`. The import runs in a Cloud Run Job
+of its own, `<JOB_NAME>-import`, with the image, the service account and the
+database of the purge job. The purge job, its configuration and its schedule are
+left as they are, and the import job has no schedule and no CouchDB credentials.
+Both use the same database server, so a purge run may be slower meanwhile. The
+script returns once the import has started, and prints the command that compares
+the counts once it has ended:
 
-Candidates go into the list `task`, or the one given with `--list`, whatever
-list the target configuration names. The script purges nothing and never contacts
-CHT. Purging that list takes a target configuration of its own, with
-`candidates.list: task` and eligibility rules for those documents.
-
-It ends with the rows of the table, of the export and of the import (new and
-already known candidates) per partition, and exits `1` if they differ:
+```sh
+./import-bigquery.sh test --table my-project.my_dataset.my_table --check cht-purge-example-import-abcde
+```
 
 ```
 partition           table     exported     imported
@@ -1048,15 +1044,31 @@ partition           table     exported     imported
 total                4430         4430         4430
 ```
 
+`imported` counts new and already known candidates. The check exits `1` if the
+counts differ or the import failed, and `3` while it is still running.
+
+Your account needs to read the table, run queries in its project (or in
+`--bigquery-project`), write to the bucket, deploy and execute Cloud Run jobs,
+act as the job's service account and read its logs. That service account needs
+read access to the bucket
+([As a Cloud Run Job execution](#as-a-cloud-run-job-execution)). The bucket must
+be in a location BigQuery can export the dataset to. The purge job must have been
+released, with its migrations.
+
+Candidates go into the list `task`, or the one given with `--list`, whatever
+list the target configuration names. The script purges nothing and never contacts
+CHT. Purging that list takes a target configuration of its own, with
+`candidates.list: task` and eligibility rules for those documents.
+
 - **Refused tables.** An empty table, a row without an id or a date, or an id
   listed twice stops the script before the export.
 - **Running it again** exports to a new folder and adds no candidate twice:
   known candidates are counted as such. An id that moved to another year is
   refused (see [Loading rules](#loading-rules)).
-- **After a failed import**, the script prints the folder of its export. Give it
-  with `--export` in place of `--staging`: files already loaded are skipped.
-- **Exports are not deleted.** They list document ids: remove them from the
-  bucket once every deployment is loaded.
+- **After a failed import**, give the folder of its export with `--export` in
+  place of `--staging`: files already loaded are skipped.
+- **Exports and the import job are not deleted.** Exports list document ids:
+  remove them from the bucket once every deployment is loaded.
 
 ### Running the job by hand
 
